@@ -56,6 +56,17 @@ struct State {
 }
 
 impl State {
+    fn set_availability(&mut self, available: bool, error: Option<AppError>) {
+        self.available = available;
+        self.error = error;
+    }
+
+    fn clear_capture_error(&mut self) {
+        if self.available {
+            self.error = None;
+        }
+    }
+
     fn capture_finished(&mut self, saved: bool) {
         if saved
             || self
@@ -72,6 +83,30 @@ impl State {
             Ok(saved) => self.capture_finished(saved),
             Err(error) => self.error = Some(error),
         }
+    }
+}
+
+#[derive(Default)]
+struct ObservedGeneration {
+    seen: Option<u64>,
+}
+
+impl ObservedGeneration {
+    fn sync(&mut self, generation: Result<u64, AppError>) -> Result<u64, AppError> {
+        self.seen = generation.as_ref().copied().ok();
+        generation
+    }
+
+    fn record(&mut self, observed: u64) {
+        self.seen = Some(observed);
+    }
+
+    fn should_capture(&mut self, observed: u64) -> bool {
+        let Some(seen) = self.seen else {
+            self.seen = Some(observed);
+            return false;
+        };
+        observed != seen
     }
 }
 
@@ -226,11 +261,12 @@ impl ClipboardService {
                 };
                 let marker = uuid::Uuid::new_v4().to_string().into_bytes();
                 let mut enabled = block(core.capture_policy()).is_ok_and(|p| p.enabled);
-                let mut seen = watch.generation().unwrap_or(0);
+                let mut tracker = ObservedGeneration::default();
+                let generation = tracker.sync(watch.generation());
                 let mut read_retry = None;
                 let mut captures = CaptureQueue::default();
                 if let Ok(mut s) = state.lock() {
-                    s.available = true;
+                    s.set_availability(generation.is_ok(), generation.err());
                 }
                 let _ = ready_tx.send(Ok(()));
                 loop {
@@ -242,13 +278,15 @@ impl ClipboardService {
                             if let Ok(policy) = &response {
                                 let was_enabled = enabled;
                                 enabled = policy.enabled;
-                                if !was_enabled || !enabled {
-                                    seen = watch.generation().unwrap_or(seen);
-                                    captures = CaptureQueue::default();
-                                }
                                 read_retry = None;
-                                if let Ok(mut s) = state.lock() {
-                                    s.error = None;
+                                if !was_enabled || !enabled {
+                                    let generation = tracker.sync(watch.generation());
+                                    captures = CaptureQueue::default();
+                                    if let Ok(mut s) = state.lock() {
+                                        s.set_availability(generation.is_ok(), generation.err());
+                                    }
+                                } else if let Ok(mut s) = state.lock() {
+                                    s.clear_capture_error();
                                 }
                             }
                             let _ = reply.send(response);
@@ -399,11 +437,12 @@ impl ClipboardService {
                         }
                     };
                     if !enabled {
-                        seen = observed;
+                        tracker.record(observed);
                         continue;
                     }
-                    if observed == seen
-                        || read_retry.is_some_and(|(generation, at)| generation == observed && Instant::now() < at)
+                    if !tracker.should_capture(observed)
+                        || read_retry
+                            .is_some_and(|(generation, at)| generation == observed && Instant::now() < at)
                     {
                         continue;
                     }
@@ -420,7 +459,7 @@ impl ClipboardService {
                         });
                     match captured {
                         Ok(queued) => {
-                            seen = observed;
+                            tracker.record(observed);
                             read_retry = None;
                             // An empty clipboard confirms access has recovered. Keep content
                             // rejections visible if the clipboard changes without a new save.
@@ -432,7 +471,7 @@ impl ClipboardService {
                         }
                         Err(e) => {
                             if capture_rejected(&e) {
-                                seen = observed;
+                                tracker.record(observed);
                             } else {
                                 read_retry = Some((observed, Instant::now() + CAPTURE_RETRY));
                             }
@@ -701,6 +740,53 @@ mod tests {
 
         state.capture_finished(true);
         assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn availability_updates_and_clear_capture_error_preserve_unavailability() {
+        let mut state = State::default();
+        state.set_availability(false, Some(error()));
+        assert!(!state.available);
+        assert_eq!(state.error.as_ref().unwrap().code, ErrorCode::Clipboard);
+
+        state.clear_capture_error();
+        assert!(!state.available);
+        assert_eq!(state.error.as_ref().unwrap().code, ErrorCode::Clipboard);
+
+        state.set_availability(true, None);
+        assert!(state.available);
+        assert!(state.error.is_none());
+
+        state.error = Some(AppError::new(ErrorCode::LimitExceeded));
+        state.clear_capture_error();
+        assert!(state.available);
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn observed_generation_baselines_after_startup_or_resume_failure() {
+        let mut tracker = ObservedGeneration::default();
+        assert!(tracker.sync(Err(error())).is_err());
+
+        // First observed generation after failure sets baseline instead of capturing pre-existing data.
+        assert!(!tracker.should_capture(42));
+        assert!(!tracker.should_capture(42));
+        assert!(tracker.should_capture(43));
+        // Unrecorded capture attempt does not advance seen.
+        assert!(tracker.should_capture(43));
+        tracker.record(43);
+        assert!(!tracker.should_capture(43));
+
+        // Failed resume clears stale pre-pause seen and re-baselines on recovery.
+        assert!(tracker.sync(Err(error())).is_err());
+        assert!(!tracker.should_capture(99));
+        assert!(tracker.should_capture(100));
+        tracker.record(100);
+
+        // Successful sync establishes baseline directly without skipping the next change.
+        assert_eq!(tracker.sync(Ok(10)).unwrap(), 10);
+        assert!(!tracker.should_capture(10));
+        assert!(tracker.should_capture(11));
     }
 
     #[test]
