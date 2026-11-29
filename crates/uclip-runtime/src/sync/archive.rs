@@ -234,7 +234,7 @@ pub(super) struct ArchiveCache {
 
 struct VerifiedPack {
     revision: FileRevision,
-    verified_at: Instant,
+    recheck_at: Instant,
     members: Arc<HashSet<String>>,
 }
 
@@ -456,7 +456,7 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
                     name.into(),
                     VerifiedPack {
                         revision,
-                        verified_at: Instant::now(),
+                        recheck_at: Instant::now() + PACK_RECHECK_INTERVAL,
                         members: members.clone(),
                     },
                 );
@@ -520,7 +520,7 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
             .and_then(|cache| cache.packs.get(name))
         {
             if verified.revision == revision {
-                if verified.verified_at.elapsed() < PACK_RECHECK_INTERVAL || self.audited_pack {
+                if Instant::now() < verified.recheck_at || self.audited_pack {
                     let present = verified.members.contains(key);
                     self.pack_members
                         .insert(name.to_owned(), Ok(verified.members.clone()));
@@ -2113,7 +2113,7 @@ mod tests {
 
         // An in-place corruption can leave a server's metadata unchanged.
         store.entries.get_mut(&original).unwrap()[0] ^= 1;
-        cache.packs.get_mut(&original).unwrap().verified_at -= PACK_RECHECK_INTERVAL;
+        cache.packs.get_mut(&original).unwrap().recheck_at = Instant::now();
         assert!(round(&mut store, &mut cache));
         let repaired = store
             .entries
