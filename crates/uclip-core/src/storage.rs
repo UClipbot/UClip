@@ -227,6 +227,7 @@ impl Storage {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
+        connection.pragma_update(None, "cache_size", -16384)?;
         let storage = Self { connection };
         storage.capture_policy()?;
         storage.quick_paste_preferences()?;

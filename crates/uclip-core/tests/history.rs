@@ -1017,3 +1017,111 @@ fn manual_creation_uses_shared_rules_but_preserves_distinct_user_identities_whil
         ClipPayload::Text(text)
     );
 }
+
+#[test]
+fn local_batch_deletion_and_restore_tracks_collections_and_deleted_collection_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut storage = Storage::open(&dir.path().join("local-batch-collections.sqlite3")).unwrap();
+    enabled(&mut storage, 2);
+
+    let kept_collection = storage
+        .create_collection(CreateCollection {
+            name: "Kept".into(),
+        })
+        .unwrap();
+    let removed_collection = storage
+        .create_collection(CreateCollection {
+            name: "Removed".into(),
+        })
+        .unwrap();
+
+    let unclassified_a = storage.create_text("needle unclassified a".into()).unwrap();
+    let unclassified_b = storage.create_text("needle unclassified b".into()).unwrap();
+    let kept_a = storage
+        .create_text_in_collection("needle kept a".into(), Some(kept_collection.id.clone()))
+        .unwrap();
+    let removed_a = storage
+        .create_text_in_collection(
+            "needle removed a".into(),
+            Some(removed_collection.id.clone()),
+        )
+        .unwrap();
+
+    // Delete collection `removed_collection` so `removed_a` moves to trash with a deleted collection.
+    assert_eq!(
+        storage
+            .delete_collection(DeleteCollection {
+                id: removed_collection.id,
+                expected_revision: removed_collection.revision,
+            })
+            .unwrap(),
+        1
+    );
+
+    // Batch-delete the remaining active search results.
+    let deleted = storage
+        .change_clip_deletions(vec![
+            ChangeClipDeletion {
+                id: unclassified_a.clone(),
+                expected_revision: "0".into(),
+                deleted: true,
+            },
+            ChangeClipDeletion {
+                id: kept_a.clone(),
+                expected_revision: "0".into(),
+                deleted: true,
+            },
+            ChangeClipDeletion {
+                id: unclassified_b.clone(),
+                expected_revision: "0".into(),
+                deleted: true,
+            },
+        ])
+        .unwrap();
+    assert!(deleted.failure.is_none());
+    assert_eq!(deleted.completed.len(), 3);
+    assert_eq!(storage.history(query("needle")).unwrap().total, 0);
+
+    // Batch-restore:
+    // 1. `unclassified_a` -> unclassified (1/2)
+    // 2. `kept_a` -> Kept collection (1/2)
+    // 3. `removed_a` -> falls back to unclassified because its collection was deleted (2/2)
+    // 4. `unclassified_b` -> exceeds unclassified max_items=2 -> LimitExceeded (rolled back cleanly!)
+    let restored = storage
+        .change_clip_deletions(vec![
+            ChangeClipDeletion {
+                id: unclassified_a.clone(),
+                expected_revision: deleted.completed[0].revision.clone(),
+                deleted: false,
+            },
+            ChangeClipDeletion {
+                id: kept_a.clone(),
+                expected_revision: deleted.completed[1].revision.clone(),
+                deleted: false,
+            },
+            ChangeClipDeletion {
+                id: removed_a.clone(),
+                expected_revision: "1".into(),
+                deleted: false,
+            },
+            ChangeClipDeletion {
+                id: unclassified_b.clone(),
+                expected_revision: deleted.completed[2].revision.clone(),
+                deleted: false,
+            },
+        ])
+        .unwrap();
+    assert_eq!(restored.completed.len(), 3);
+    assert_eq!(restored.failure.unwrap().code, ErrorCode::LimitExceeded);
+    assert!(storage.read_clip(&unclassified_a).is_ok());
+    assert!(storage.read_clip(&kept_a).is_ok());
+    assert!(storage.read_clip(&removed_a).is_ok());
+    assert_eq!(
+        storage.read_clip(&unclassified_b).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        storage.history_window(query(""), true, None).unwrap().total,
+        1
+    );
+}

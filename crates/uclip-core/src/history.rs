@@ -832,7 +832,10 @@ impl Storage {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let policy = read_capture_policy(&tx)?;
-        let changed = Self::set_clip_deletion(&tx, request, policy.max_items)?;
+        let enrolled = crate::replica::enrolled(&tx)?;
+        let mut tracker = LocalDeletionTracker::default();
+        let (changed, _) =
+            Self::set_clip_deletion(&tx, request, policy.max_items, enrolled, &mut tracker)?;
         tx.commit()?;
         Ok(changed)
     }
@@ -848,14 +851,20 @@ impl Storage {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let policy = read_capture_policy(&tx)?;
+        let enrolled = crate::replica::enrolled(&tx)?;
+        let mut tracker = LocalDeletionTracker::default();
         let mut completed = Vec::with_capacity(requests.len());
         let mut failure = None;
         for request in requests {
             // Roll back a failed item while keeping the successful prefix undoable.
             let item = tx.savepoint()?;
-            match Self::set_clip_deletion(&item, request, policy.max_items) {
-                Ok(changed) => {
+            match Self::set_clip_deletion(&item, request, policy.max_items, enrolled, &mut tracker)
+            {
+                Ok((changed, update)) => {
                     item.commit()?;
+                    if let Some(update) = update {
+                        tracker.apply(update);
+                    }
                     completed.push(changed);
                 }
                 Err(error) => {
@@ -873,48 +882,142 @@ impl Storage {
         tx: &Connection,
         request: ChangeClipDeletion,
         max_items: u32,
-    ) -> Result<ClipDeletionSnapshot, AppError> {
+        enrolled: bool,
+        tracker: &mut LocalDeletionTracker,
+    ) -> Result<(ClipDeletionSnapshot, Option<LocalDeletionUpdate>), AppError> {
         if uuid::Uuid::parse_str(&request.id).is_err() {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let revision = mutation_revision(&request.expected_revision)?;
-        let current: Option<(i64, bool)> = tx
-            .query_row(
-                "SELECT revision,deleted FROM clips WHERE id=?1",
-                [&request.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+        let current: Option<(i64, bool, Option<String>)> = tx
+            .prepare_cached("SELECT revision,deleted,collection FROM clips WHERE id=?1")?
+            .query_row([&request.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
-        let (current_revision, deleted) =
+        let (current_revision, deleted, old_collection) =
             current.ok_or_else(|| AppError::new(ErrorCode::NotFound))?;
         if current_revision != revision || deleted == request.deleted {
             return Err(AppError::new(ErrorCode::Conflict));
         }
-        tx.execute(
-            "UPDATE clips SET deleted=?1,revision=revision+1,collection=CASE WHEN ?1=0 AND NOT EXISTS(SELECT 1 FROM collections WHERE id=clips.collection AND deleted=0) THEN NULL ELSE collection END WHERE id=?2 AND revision=?3",
-            params![request.deleted, request.id, revision],
-        )?;
-        if !request.deleted && !crate::replica::enrolled(tx)? {
-            // Undo must never evict another active record to make room.
-            let collection: Option<String> = tx.query_row(
-                "SELECT collection FROM clips WHERE id=?1",
-                [&request.id],
-                |row| row.get(0),
-            )?;
-            ensure_tab_capacity(tx, max_items, collection.as_deref())?;
+        let next_collection = if !request.deleted {
+            match &old_collection {
+                Some(id) => {
+                    let exists: bool = tx
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM collections WHERE id=?1 AND deleted=0)",
+                        )?
+                        .query_row([id], |row| row.get(0))?;
+                    exists.then(|| id.clone())
+                }
+                None => None,
+            }
+        } else {
+            old_collection.clone()
+        };
+        let replica_delta = enrolled
+            .then(|| crate::replica::clip_deletion_capacity_delta(tx, &request.id))
+            .transpose()?;
+        // Pre-populate cached local counts before UPDATE so a rolled-back savepoint never leaves stale counts.
+        let local_before = if !enrolled {
+            let trash = tracker.trash_count(tx)?;
+            let unclassified = tracker.active_count(tx, None)?;
+            let target_active = if !request.deleted {
+                Some(tracker.active_count(tx, next_collection.as_deref())?)
+            } else {
+                None
+            };
+            Some((trash, unclassified, target_active))
+        } else {
+            None
+        };
+        if request.deleted {
+            tx.prepare_cached(
+                "UPDATE clips SET deleted=1,revision=revision+1 WHERE id=?1 AND revision=?2",
+            )?
+            .execute(params![request.id, revision])?;
+        } else {
+            tx.prepare_cached(
+                "UPDATE clips SET deleted=0,revision=revision+1,collection=?3 WHERE id=?1 AND revision=?2",
+            )?
+            .execute(params![request.id, revision, next_collection])?;
         }
-        // Retained deleted payloads have a bounded count.
-        // Keep the record just changed so a successful delete always starts undoable.
-        prune(tx, max_items, Some(&request.id))?;
-        tx.execute(
-            "UPDATE history_meta SET revision=revision+1 WHERE singleton=1",
-            [],
-        )?;
-        Ok(ClipDeletionSnapshot {
-            id: request.id,
-            revision: (revision + 1).to_string(),
-            deleted: request.deleted,
-        })
+        let local_update = if let Some(delta) = replica_delta {
+            if delta.increases_entities || delta.increases_bytes {
+                crate::replica::check_capacity(tx)?;
+            }
+            None
+        } else {
+            let (base_trash, base_unclassified, target_active) =
+                local_before.expect("local counts loaded when not enrolled");
+            if let Some(active) = target_active {
+                // Undo must never evict another active record to make room.
+                if active >= max_items {
+                    return Err(AppError::new(ErrorCode::LimitExceeded));
+                }
+            }
+            let mut next_trash = if request.deleted {
+                base_trash + 1
+            } else {
+                base_trash.saturating_sub(1)
+            };
+            let mut next_unclassified = if request.deleted {
+                base_unclassified.saturating_sub(u32::from(old_collection.is_none()))
+            } else {
+                base_unclassified + u32::from(next_collection.is_none())
+            };
+            // Retained deleted payloads have a bounded count.
+            // Keep the record just changed so a successful delete always starts undoable.
+            let trash_excess = next_trash.saturating_sub(MAX_TRASH_ITEMS);
+            if trash_excess > 0 {
+                let removed = tx
+                    .prepare_cached(
+                        "DELETE FROM clips WHERE id IN (
+                            SELECT id FROM clips WHERE deleted=1 AND id<>?1
+                            ORDER BY sequence,id LIMIT ?2
+                        )",
+                    )?
+                    .execute(params![request.id, trash_excess])?;
+                if removed != trash_excess as usize {
+                    return Err(AppError::new(ErrorCode::LimitExceeded));
+                }
+                next_trash -= removed as u32;
+            }
+            let excess = next_unclassified.saturating_sub(max_items);
+            if excess > 0 {
+                let removed = tx
+                    .prepare_cached(
+                        "DELETE FROM clips WHERE id IN (
+                            SELECT id FROM clips WHERE origin='capture' AND deleted=0 AND pinned=0
+                            AND collection IS NULL AND id<>?1
+                            ORDER BY sequence,id LIMIT ?2
+                        )",
+                    )?
+                    .execute(params![request.id, excess])?;
+                if removed != excess as usize {
+                    return Err(AppError::new(ErrorCode::LimitExceeded));
+                }
+                next_unclassified -= removed as u32;
+            }
+            let collection_change = if request.deleted {
+                old_collection.map(|id| (id, false))
+            } else {
+                next_collection.map(|id| (id, true))
+            };
+            Some(LocalDeletionUpdate {
+                trash_count: next_trash,
+                unclassified_count: next_unclassified,
+                collection_change,
+            })
+        };
+        tx.prepare_cached("UPDATE history_meta SET revision=revision+1 WHERE singleton=1")?
+            .execute([])?;
+        Ok((
+            ClipDeletionSnapshot {
+                id: request.id,
+                revision: (revision + 1).to_string(),
+                deleted: request.deleted,
+            },
+            local_update,
+        ))
     }
 
     pub fn purge_trash(&mut self, request: crate::PurgeTrash) -> Result<u32, AppError> {
@@ -1075,6 +1178,55 @@ impl Storage {
         Ok(())
     }
 }
+#[derive(Default)]
+struct LocalDeletionTracker {
+    trash_count: Option<u32>,
+    active_counts: std::collections::HashMap<Option<String>, u32>,
+}
+
+struct LocalDeletionUpdate {
+    trash_count: u32,
+    unclassified_count: u32,
+    collection_change: Option<(String, bool)>,
+}
+
+impl LocalDeletionTracker {
+    fn trash_count(&mut self, tx: &Connection) -> Result<u32, AppError> {
+        if let Some(count) = self.trash_count {
+            return Ok(count);
+        }
+        let count = trash_count(tx)?;
+        self.trash_count = Some(count);
+        Ok(count)
+    }
+
+    fn active_count(&mut self, tx: &Connection, collection: Option<&str>) -> Result<u32, AppError> {
+        let key = collection.map(str::to_owned);
+        if let Some(&count) = self.active_counts.get(&key) {
+            return Ok(count);
+        }
+        let count: u32 = tx
+            .prepare_cached("SELECT count(*) FROM clips WHERE collection IS ?1 AND deleted=0")?
+            .query_row([collection], |row| row.get(0))?;
+        self.active_counts.insert(key, count);
+        Ok(count)
+    }
+
+    fn apply(&mut self, update: LocalDeletionUpdate) {
+        self.trash_count = Some(update.trash_count);
+        self.active_counts.insert(None, update.unclassified_count);
+        if let Some((collection, added)) = update.collection_change {
+            if let Some(count) = self.active_counts.get_mut(&Some(collection)) {
+                if added {
+                    *count = count.saturating_add(1);
+                } else {
+                    *count = count.saturating_sub(1);
+                }
+            }
+        }
+    }
+}
+
 fn validate_clip_ids(ids: &[String]) -> Result<(), AppError> {
     if ids.is_empty()
         || ids.len() > 100

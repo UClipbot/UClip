@@ -1128,3 +1128,189 @@ fn a_delete_wins_after_both_replicas_restart_in_the_opposite_order() {
         assert_eq!(history_items(store, true)[0].id, id);
     }
 }
+
+#[test]
+fn enrolled_batch_deletion_and_restore_preserves_search_results_and_capacity() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("batch-search-enrolled.sqlite3");
+    let mut store = Storage::open(&path).unwrap();
+    let local_only = store.create_text("needle local only".into()).unwrap();
+    store.save_replica_profile("new-only".into(), true).unwrap();
+    let flushed_id = store.create_text("needle flushed head".into()).unwrap();
+    assert_eq!(entries(&mut store).len(), 1);
+    drop(store);
+
+    // Seed a realistic enrolled library with thousands of rows and large matching items.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    let big_match = format!("needle {}", "A".repeat(256 * 1024));
+    {
+        let mut insert_clip = tx
+            .prepare(
+                "INSERT INTO clips(id,kind,text,data,fingerprint,captured_at,sequence,revision)
+                 VALUES(?1,'text',?2,x'',x'00',?3,?4,1)",
+            )
+            .unwrap();
+        for i in 0..248u32 {
+            let id = format!("00000000-0000-4000-8000-{:012x}", i + 10);
+            let text = if i < 20 {
+                big_match.as_str()
+            } else {
+                "needle compact item"
+            };
+            let seq = i64::from(i) + 10;
+            insert_clip
+                .execute(rusqlite::params![id, text, seq, seq])
+                .unwrap();
+        }
+        for i in 0..4000u32 {
+            let id = format!("00000000-0000-4000-9000-{:012x}", i + 1);
+            let seq = i64::from(i) + 1000;
+            insert_clip
+                .execute(rusqlite::params![id, "background history row", seq, seq])
+                .unwrap();
+        }
+    }
+    tx.execute(
+        "UPDATE history_meta SET revision=10000 WHERE singleton=1",
+        [],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    drop(conn);
+
+    let mut store = Storage::open(&path).unwrap();
+    let before_capacity = store.replica_capacity().unwrap();
+    let revision = store.history_revision().unwrap();
+    let search = uclip_core::HistoryQuery {
+        query: "needle".into(),
+        regex: false,
+        kind: None,
+        pinned_only: false,
+        collection_id: None,
+        offset: 0,
+        expected_revision: Some(revision),
+    };
+    let found = store
+        .history_window(search.clone(), false, Some(300))
+        .unwrap();
+    assert_eq!(found.total, 250);
+    assert_eq!(found.items.len(), 250);
+    assert!(found.items.iter().any(|item| item.id == local_only));
+    assert!(found.items.iter().any(|item| item.id == flushed_id));
+
+    let delete_requests: Vec<_> = found
+        .items
+        .iter()
+        .map(|item| ChangeClipDeletion {
+            id: item.id.clone(),
+            expected_revision: item.revision.clone(),
+            deleted: true,
+        })
+        .collect();
+    let deleted = store.change_clip_deletions(delete_requests).unwrap();
+    assert!(deleted.failure.is_none());
+    assert_eq!(deleted.completed.len(), 250);
+    assert_eq!(
+        store.replica_capacity().unwrap().used_bytes,
+        before_capacity.used_bytes
+    );
+
+    let after_delete = store
+        .history_window(
+            uclip_core::HistoryQuery {
+                expected_revision: None,
+                ..search.clone()
+            },
+            false,
+            None,
+        )
+        .unwrap();
+    assert_eq!(after_delete.total, 0);
+
+    let restore_requests: Vec<_> = deleted
+        .completed
+        .into_iter()
+        .map(|item| ChangeClipDeletion {
+            id: item.id,
+            expected_revision: item.revision,
+            deleted: false,
+        })
+        .collect();
+    let restored = store.change_clip_deletions(restore_requests).unwrap();
+    assert!(restored.failure.is_none());
+    assert_eq!(restored.completed.len(), 250);
+    assert_eq!(
+        store.replica_capacity().unwrap().used_bytes,
+        before_capacity.used_bytes
+    );
+    let after_restore = store
+        .history_window(
+            uclip_core::HistoryQuery {
+                expected_revision: None,
+                ..search
+            },
+            false,
+            None,
+        )
+        .unwrap();
+    assert_eq!(after_restore.total, 250);
+}
+
+#[test]
+fn enrolled_deletion_still_succeeds_at_capacity_and_rejects_untracked_overflow() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("capacity-delete.sqlite3");
+    let mut store = storage(&path);
+    let tracked = store.create_text("tracked item".into()).unwrap();
+    let limit = store.replica_capacity().unwrap().limit_bytes;
+    assert_eq!(entries(&mut store).len(), 1);
+    drop(store);
+
+    // Push recorded bytes to the exact 2 GiB ceiling; deleting an already tracked item must still work.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE replica_heads SET payload_bytes=?1 WHERE id=?2",
+        rusqlite::params![limit, tracked],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut store = Storage::open(&path).unwrap();
+    let removed = store
+        .change_clip_deletion(ChangeClipDeletion {
+            id: tracked.clone(),
+            expected_revision: "0".into(),
+            deleted: true,
+        })
+        .unwrap();
+    assert!(removed.deleted);
+
+    // If a head under-reported bytes and updating it would exceed the 2 GiB limit, reject it.
+    let other = store.create_text("second item".into()).unwrap();
+    assert_eq!(entries(&mut store).len(), 2);
+    drop(store);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE replica_heads SET payload_bytes=?1 WHERE id=?2",
+        rusqlite::params![limit, tracked],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE replica_heads SET payload_bytes=0 WHERE id=?1",
+        rusqlite::params![other],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut store = Storage::open(&path).unwrap();
+    let err = store
+        .change_clip_deletion(ChangeClipDeletion {
+            id: other,
+            expected_revision: "0".into(),
+            deleted: true,
+        })
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::LimitExceeded);
+}

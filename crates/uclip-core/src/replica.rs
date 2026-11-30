@@ -376,6 +376,9 @@ fn sync_payload_bytes(connection: &rusqlite::Connection) -> Result<i64, AppError
 }
 
 pub(crate) fn check_capacity(tx: &rusqlite::Connection) -> Result<(), AppError> {
+    #[cfg(test)]
+    tests::CAPACITY_CHECKS.with(|checks| checks.set(checks.get() + 1));
+
     let entities: u32 = tx.query_row(
         "SELECT (SELECT count(*) FROM replica_entities) + (SELECT count(*) FROM replica_heads)",
         [],
@@ -385,6 +388,54 @@ pub(crate) fn check_capacity(tx: &rusqlite::Connection) -> Result<(), AppError> 
         return Err(AppError::new(ErrorCode::LimitExceeded));
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DeletionCapacityDelta {
+    pub(crate) increases_entities: bool,
+    pub(crate) increases_bytes: bool,
+}
+
+/// Inspect whether updating `clips.deleted` on `id` can increase replicated
+/// entity count or replicated payload bytes. Must be called before the UPDATE.
+pub(crate) fn clip_deletion_capacity_delta(
+    tx: &rusqlite::Connection,
+    id: &str,
+) -> Result<DeletionCapacityDelta, AppError> {
+    let local_only: bool = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM replica_local_clips WHERE id=?1)")?
+        .query_row([id], |row| row.get(0))?;
+    if local_only {
+        return Ok(DeletionCapacityDelta {
+            increases_entities: false,
+            increases_bytes: false,
+        });
+    }
+    let entity_removed: Option<bool> = tx
+        .prepare_cached("SELECT removed FROM replica_entities WHERE kind=1 AND id=?1")?
+        .query_row([id], |row| row.get(0))
+        .optional()?;
+    let head_bytes: Option<i64> = tx
+        .prepare_cached("SELECT payload_bytes FROM replica_heads WHERE kind=1 AND id=?1")?
+        .query_row([id], |row| row.get(0))
+        .optional()?;
+    let increases_entities = entity_removed.is_none() && head_bytes.is_none();
+    let increases_bytes = match (entity_removed, head_bytes) {
+        (Some(false), _) => false,
+        (_, Some(recorded)) => {
+            let actual: i64 = tx
+                .prepare_cached(
+                    "SELECT octet_length(text)+octet_length(data) FROM clips WHERE id=?1",
+                )?
+                .query_row([id], |row| row.get(0))?;
+            actual > recorded
+        }
+        _ => true,
+    };
+    Ok(DeletionCapacityDelta {
+        increases_entities,
+        increases_bytes,
+    })
 }
 
 pub(crate) fn copy_file_reference(
@@ -1288,5 +1339,61 @@ impl Storage {
         let paths: Vec<String> = serde_json::from_str(&paths).map_err(|_| storage_error())?;
         ClipPayload::Files(paths.clone()).validate()?;
         Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use crate::{ChangeClipDeletion, Storage};
+
+    thread_local! {
+        pub(super) static CAPACITY_CHECKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn enrolled_batch_deletion_and_restore_skip_full_capacity_checks() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Storage::open(&directory.path().join("history.sqlite3")).unwrap();
+        let local = store.create_text("local only".into()).unwrap();
+        store.save_replica_profile("new-only".into(), true).unwrap();
+        let pending = store.create_text("pending replica entry".into()).unwrap();
+        let flushed = store.create_text("flushed replica entry".into()).unwrap();
+        let stamp = store
+            .replica_inventory()
+            .unwrap()
+            .into_iter()
+            .find(|stamp| stamp.id.id == flushed)
+            .unwrap();
+        store.replica_entry(&stamp).unwrap().unwrap();
+
+        let requests = [local, pending, flushed]
+            .into_iter()
+            .map(|id| ChangeClipDeletion {
+                id,
+                expected_revision: "0".into(),
+                deleted: true,
+            })
+            .collect();
+        CAPACITY_CHECKS.with(|checks| checks.set(0));
+        let deleted = store.change_clip_deletions(requests).unwrap();
+        assert!(deleted.failure.is_none());
+        assert_eq!(deleted.completed.len(), 3);
+        assert_eq!(CAPACITY_CHECKS.with(Cell::get), 0, "deleting clips");
+
+        let requests = deleted
+            .completed
+            .into_iter()
+            .map(|clip| ChangeClipDeletion {
+                id: clip.id,
+                expected_revision: clip.revision,
+                deleted: false,
+            })
+            .collect();
+        let restored = store.change_clip_deletions(requests).unwrap();
+        assert!(restored.failure.is_none());
+        assert_eq!(restored.completed.len(), 3);
+        assert_eq!(CAPACITY_CHECKS.with(Cell::get), 0, "restoring clips");
     }
 }

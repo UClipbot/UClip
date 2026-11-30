@@ -188,25 +188,39 @@ export function useHistory(
     }),
     [query, regex, pinnedOnly, collectionId, type],
   );
-  const refresh = useCallback(async () => {
-    if (!native || mutation.current) return;
-    const generation = ++statusGeneration.current;
-    const current = () => mounted.current && generation === statusGeneration.current;
-    try {
-      const next = await invoke<ClipboardStatus>('clipboard_status');
-      if (!current()) return;
-      setStatus(next);
-      if (!settingsOnly && collectionsRevision.current !== next.historyRevision) {
-        const categories = await invoke<CollectionsSnapshot>('collections_list');
+  const refresh = useCallback(
+    async (force = false) => {
+      if (!native || (!force && mutation.current)) return;
+      const generation = ++statusGeneration.current;
+      const current = () => mounted.current && generation === statusGeneration.current;
+      const reportError = (error: unknown) => {
+        if (current()) setStatusError(safeError(error).message);
+      };
+      try {
+        const next = await invoke<ClipboardStatus>('clipboard_status');
         if (!current()) return;
-        collectionsRevision.current = categories.revision;
-        setCollections(categories);
+        setStatus(next);
+        if (!settingsOnly && collectionsRevision.current !== next.historyRevision) {
+          const updateCollections = invoke<CollectionsSnapshot>('collections_list')
+            .then((categories) => {
+              if (!current()) return;
+              collectionsRevision.current = categories.revision;
+              setCollections(categories);
+              setStatusError('');
+            })
+            .catch(reportError);
+          // A mutation can release history queries once the new revision arrives.
+          if (!force) await updateCollections;
+        } else {
+          setStatusError('');
+        }
+      } catch (error) {
+        reportError(error);
       }
-      setStatusError('');
-    } catch (error) {
-      if (current()) setStatusError(safeError(error).message);
-    }
-  }, [native, settingsOnly]);
+    },
+    [native, settingsOnly],
+  );
+  const refreshStatus = useCallback(() => refresh(false), [refresh]);
   useEffect(() => {
     mounted.current = true;
     if (!native) return;
@@ -276,16 +290,23 @@ export function useHistory(
         let rows = cacheRows(undefined, head, 0);
         // Refresh the region being read together with the new total, so a
         // recently captured record does not displace the reader's anchor.
-        if (refreshEnd > head.items.length && head.total > head.items.length) {
+        if (
+          refreshEnd > refreshStart &&
+          refreshEnd > head.items.length &&
+          head.total > head.items.length
+        ) {
           const span = Math.min(1000, refreshEnd - refreshStart);
           const offset = Math.max(0, Math.min(refreshStart, head.total - span));
-          const next = await readHistory(
-            { ...queryFields, offset, expectedRevision: head.revision },
-            trash,
-            sequence,
-            Math.min(span, head.total - offset),
-          );
-          rows = cacheRows(rows, next, offset);
+          const count = Math.min(span, head.total - offset);
+          if (count > 0 && offset + count > head.items.length) {
+            const next = await readHistory(
+              { ...queryFields, offset, expectedRevision: head.revision },
+              trash,
+              sequence,
+              count,
+            );
+            rows = cacheRows(rows, next, offset);
+          }
         }
         if (active)
           setResult({
@@ -364,9 +385,12 @@ export function useHistory(
     try {
       await invoke('update_capture_policy', { request });
     } finally {
-      mutation.current = false;
-      if (mounted.current) setMutating(false);
-      await refresh();
+      try {
+        await refresh(true);
+      } finally {
+        mutation.current = false;
+        if (mounted.current) setMutating(false);
+      }
     }
   }
   async function createText(text: string, collectionId: string | null = null) {
@@ -377,12 +401,15 @@ export function useHistory(
     try {
       return await invoke<string>('create_text', { text, collectionId });
     } finally {
-      mutation.current = false;
-      if (mounted.current) {
-        setMutating(false);
-        setQueryEpoch((epoch) => epoch + 1);
+      try {
+        await refresh(true);
+      } finally {
+        mutation.current = false;
+        if (mounted.current) {
+          setMutating(false);
+          setQueryEpoch((epoch) => epoch + 1);
+        }
       }
-      await refresh();
     }
   }
   async function copy(id: string, paste: boolean, fallbackToCopy: boolean, ids?: string[]) {
@@ -404,12 +431,15 @@ export function useHistory(
     try {
       return await invoke<T>(command, { request });
     } finally {
-      mutation.current = false;
-      if (mounted.current) {
-        setMutating(false);
-        setQueryEpoch((epoch) => epoch + 1);
+      try {
+        await refresh(true);
+      } finally {
+        mutation.current = false;
+        if (mounted.current) {
+          setMutating(false);
+          setQueryEpoch((epoch) => epoch + 1);
+        }
       }
-      await refresh();
     }
   }
   async function changeDeletions(
@@ -548,7 +578,7 @@ export function useHistory(
     createText,
     mutating,
     copy,
-    refresh,
+    refresh: refreshStatus,
     retryQuery: () => {
       setFailure(undefined);
       setQueryEpoch((epoch) => epoch + 1);
