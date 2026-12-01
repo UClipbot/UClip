@@ -28,10 +28,6 @@ enum Request {
         Option<crate::sync::StagedFiles>,
         Reply<CopyResult>,
     ),
-    Deletion(
-        uclip_core::ChangeClipDeletion,
-        Reply<uclip_core::ClipDeletionSnapshot>,
-    ),
     Stop(Reply<()>),
 }
 enum CopyRequest {
@@ -395,9 +391,6 @@ impl ClipboardService {
                             })();
                             let _ = reply.send(response);
                         }
-                        Ok(Request::Deletion(request, reply)) => {
-                            let _ = reply.send(block(core.change_clip_deletion(request)));
-                        }
                         Ok(Request::Stop(reply)) => {
                             let stopped = watch.stop();
                             paste.stop();
@@ -584,15 +577,6 @@ impl ClipboardService {
             staged,
             tx,
         ))?;
-        rx.await.map_err(|_| error())?
-    }
-
-    pub async fn change_deletion(
-        &self,
-        request: uclip_core::ChangeClipDeletion,
-    ) -> Result<uclip_core::ClipDeletionSnapshot, AppError> {
-        let (tx, rx) = oneshot::channel();
-        self.submit(Request::Deletion(request, tx))?;
         rx.await.map_err(|_| error())?
     }
 

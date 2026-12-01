@@ -22,6 +22,7 @@ fn main() {
             "change_clip_deletions",
             "purge_trash",
             "change_clip_pin",
+            "update_clip_note",
             "deduplicate_pinned",
             "collections_list",
             "collection_counts",

@@ -124,7 +124,11 @@ fn remote_collection_deletion_keeps_unshared_records_in_active_local_history() {
             [&collection.id, &local],
         )
         .unwrap();
-    legacy.pragma_update(None, "user_version", 20).unwrap();
+    legacy
+        .execute_batch(
+            "DROP TRIGGER replica_clips_UPDATE; ALTER TABLE clips DROP COLUMN note; ALTER TABLE quick_paste_preferences DROP COLUMN item_count; PRAGMA user_version=20;",
+        )
+        .unwrap();
     drop(legacy);
     let migrated = Storage::open(&path).unwrap();
     let active = history_items(&migrated, false);
@@ -603,7 +607,12 @@ fn three_independent_edits_and_new_items_converge_by_item_time() {
     }
     assert_eq!(keys(&mut a), keys(&mut b));
     assert_eq!(keys(&mut b), keys(&mut c));
-    assert_eq!(a.quick_paste_slots(false).unwrap()[0].id, shared);
+    assert_eq!(
+        a.quick_paste_slots(false, uclip_core::QUICK_PASTE_DEFAULT_ITEMS)
+            .unwrap()[0]
+            .id,
+        shared
+    );
 }
 
 fn history_items(store: &Storage, trash: bool) -> Vec<uclip_core::HistoryItem> {
@@ -909,9 +918,21 @@ fn make_legacy_schema(connection: &rusqlite::Connection, version: u32) {
     }
     connection
         .execute_batch(
-            "ALTER TABLE replica_state DROP COLUMN change_time;
+            "UPDATE clips SET data=(SELECT data FROM clip_blobs WHERE clip_blobs.id=clips.id)
+                 WHERE id IN (SELECT id FROM clip_blobs);
+             DROP TABLE clip_blobs;
+             DROP TRIGGER history_usage_insert;
+             DROP TRIGGER history_usage_update;
+             DROP TRIGGER history_usage_delete;
+             DROP TABLE history_usage;
+             DROP TABLE replica_local_clips;
+             ALTER TABLE replica_state DROP COLUMN change_time;
          ALTER TABLE replica_entities DROP COLUMN changed_at;
-         ALTER TABLE replica_heads DROP COLUMN changed_at;",
+         ALTER TABLE replica_heads DROP COLUMN changed_at;
+         DROP TRIGGER replica_clips_UPDATE;
+         ALTER TABLE clips DROP COLUMN note;
+         CREATE TRIGGER replica_clips_UPDATE AFTER UPDATE ON clips BEGIN SELECT 1; END;
+         ALTER TABLE quick_paste_preferences DROP COLUMN item_count;",
         )
         .unwrap();
     if version == 16 {
@@ -962,7 +983,12 @@ fn v17_migration_removes_derived_conflict_rows_and_keeps_independent_items() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("v17");
     let mut local = storage(&path);
-    let id = local.create_text("winner".into()).unwrap();
+    let winner = ClipPayload::Image {
+        width: 1,
+        height: 1,
+        rgba: vec![1, 2, 3, 255],
+    };
+    let id = local.create_clip(winner.clone(), None).unwrap();
     let alias = local.create_text("derived conflict".into()).unwrap();
     let independent = local.create_text("independent record".into()).unwrap();
     let mut stamp = local
@@ -981,8 +1007,9 @@ fn v17_migration_removes_derived_conflict_rows_and_keeps_independent_items() {
     loser.changed_at = 0;
     loser.clock = std::collections::BTreeMap::from([(loser.writer.clone(), 1)]);
     let mut body = entry.body;
-    if let Some(ReplicaBody::Clip { text, .. }) = &mut body {
-        *text = "derived conflict".into();
+    let losing_pixels = vec![4_u8, 5, 6, 255];
+    if let Some(ReplicaBody::Clip { data, .. }) = &mut body {
+        *data = losing_pixels.clone();
     }
     drop(local);
     let connection = rusqlite::Connection::open(&path).unwrap();
@@ -999,7 +1026,7 @@ fn v17_migration_removes_derived_conflict_rows_and_keeps_independent_items() {
     connection
         .execute(
             "INSERT INTO replica_heads(kind,id,key,writer,counter,clock,removed,body,payload_bytes)
-        VALUES(1,?1,?2,?3,1,?4,0,?5,16)",
+        VALUES(1,?1,?2,?3,1,?4,0,?5,4)",
             rusqlite::params![
                 id,
                 loser.key(),
@@ -1012,8 +1039,8 @@ fn v17_migration_removes_derived_conflict_rows_and_keeps_independent_items() {
     // The v17 projection pointed at the competing branch for the original.
     connection
         .execute(
-            "UPDATE clips SET text='derived conflict' WHERE id=?1",
-            [&id],
+            "UPDATE clips SET data=?2 WHERE id=?1",
+            rusqlite::params![id, losing_pixels],
         )
         .unwrap();
     connection
@@ -1030,10 +1057,7 @@ fn v17_migration_removes_derived_conflict_rows_and_keeps_independent_items() {
         .unwrap();
     drop(connection);
     let mut upgraded = Storage::open(&path).unwrap();
-    assert_eq!(
-        upgraded.read_clip(&id).unwrap(),
-        ClipPayload::Text("winner".into())
-    );
+    assert_eq!(upgraded.read_clip(&id).unwrap(), winner);
     assert!(upgraded.read_clip(&alias).is_err());
     assert_eq!(
         upgraded.read_clip(&independent).unwrap(),
@@ -1313,4 +1337,37 @@ fn enrolled_deletion_still_succeeds_at_capacity_and_rejects_untracked_overflow()
         })
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::LimitExceeded);
+}
+
+#[test]
+fn clip_note_updates_replicate_between_devices() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = storage(&dir.path().join("a"));
+    let mut b = storage(&dir.path().join("b"));
+    let id = a.create_text("shared clip".into()).unwrap();
+    transfer(&mut a, &mut b);
+    assert_eq!(history_items(&b, false)[0].note, None);
+
+    let noted = a
+        .update_clip_note(uclip_core::UpdateClipNote {
+            id: id.clone(),
+            expected_revision: "0".into(),
+            note: Some("Deployment checklist".into()),
+        })
+        .unwrap();
+    assert_eq!(noted.note.as_deref(), Some("Deployment checklist"));
+    transfer(&mut a, &mut b);
+    assert_eq!(
+        history_items(&b, false)[0].note.as_deref(),
+        Some("Deployment checklist")
+    );
+
+    b.update_clip_note(uclip_core::UpdateClipNote {
+        id,
+        expected_revision: history_items(&b, false)[0].revision.clone(),
+        note: None,
+    })
+    .unwrap();
+    transfer(&mut b, &mut a);
+    assert_eq!(history_items(&a, false)[0].note, None);
 }

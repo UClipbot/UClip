@@ -27,15 +27,18 @@ export function useQuickPastePreferences(enabled: boolean) {
     void refresh();
   }, [refresh]);
 
-  async function save(update: Partial<Pick<QuickPastePreferences, 'shortcut' | 'includePinned'>>) {
+  async function save(
+    update: Partial<Pick<QuickPastePreferences, 'shortcut' | 'includePinned' | 'itemCount'>>,
+  ) {
     if (!snapshot || changing.current) return;
-    const { shortcut, includePinned, revision } = snapshot.preferences;
+    const { shortcut, includePinned, itemCount, revision } = snapshot.preferences;
     changing.current = true;
     setBusy(true);
     try {
       const saved = await updateQuickPasteSettings({
         shortcut,
         includePinned,
+        itemCount,
         ...update,
         expectedRevision: revision,
       });

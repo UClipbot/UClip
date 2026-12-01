@@ -3,7 +3,7 @@ pub mod messages;
 use std::{env, io, sync::OnceLock};
 
 use clap::error::{ContextKind, ErrorKind};
-use uclip_core::{AppError, ErrorCode, SyncRole};
+use uclip_core::{AppError, ErrorCode, SyncRemoteProgress, SyncRole};
 
 use messages::Message;
 
@@ -119,6 +119,28 @@ pub fn sync_status(role: SyncRole, peers: u32, lan: Option<ErrorCode>, remote: O
     let lan = lan.map_or_else(|| SYNC_NO_ERROR.into(), error_name);
     let remote = remote.map_or_else(|| SYNC_NO_ERROR.into(), error_name);
     eprintln!("uclip: {SYNC_ROLE_LABEL}: {role}, {SYNC_PEERS_LABEL}: {peers}, {SYNC_LAN_ERROR_LABEL}: {lan}, {SYNC_REMOTE_ERROR_LABEL}: {remote}");
+}
+
+pub fn sync_remote_progress(progress: SyncRemoteProgress) {
+    use messages::*;
+    use SyncRemoteProgress::*;
+
+    let (message, processed, total) = match progress {
+        Queued => return notice(SYNC_REMOTE_QUEUED),
+        Connecting => return notice(SYNC_REMOTE_CONNECTING),
+        Checking => return notice(SYNC_REMOTE_CHECKING),
+        Downloading { processed, total } => (SYNC_REMOTE_DOWNLOADING, processed, total),
+        Uploading { processed, total } => (SYNC_REMOTE_UPLOADING, processed, total),
+        Finalizing => return notice(SYNC_REMOTE_FINALIZING),
+    };
+    eprintln!("uclip: {} {processed}/{total}", text(message));
+}
+
+pub fn sync_remote_complete(records: u32) {
+    match current() {
+        Locale::English => eprintln!("uclip: remote sync complete ({records} records in sync)"),
+        Locale::SimplifiedChinese => eprintln!("uclip: 远端同步完成（已同步记录共 {records} 条）"),
+    }
 }
 
 fn localize_help(help: &str) -> String {

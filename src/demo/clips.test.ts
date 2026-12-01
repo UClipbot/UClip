@@ -32,3 +32,17 @@ test('collection and type filters compose and sorting does not mutate the origin
   expect(queryClips(initialClips, 'all', 'all', '', false, true).items[0]?.id).toBe('file-2');
   expect(initialClips.map((clip) => clip.id)).toEqual(before);
 });
+
+test('notes are searchable in both plain and regex queries', () => {
+  const clips = initialClips.map((clip) =>
+    clip.id === 'image-1' ? { ...clip, note: 'Quarterly roadmap diagram' } : clip,
+  );
+  expect(
+    queryClips(clips, 'all', 'all', 'roadmap', false, false).items.map((clip) => clip.id),
+  ).toEqual(['image-1']);
+  expect(
+    queryClips(clips, 'all', 'image', 'quarterly.*diagram', true, false).items.map(
+      (clip) => clip.id,
+    ),
+  ).toEqual(['image-1']);
+});

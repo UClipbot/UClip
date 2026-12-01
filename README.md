@@ -32,7 +32,7 @@ Use Ctrl+C on Windows and Linux or ⌘C on macOS to copy selected records. Right
 
 The desktop app runs as a single instance. Launch it again to bring the existing window forward. The development build from `npm run tauri:dev` can run alongside the installed app. On Linux, single-instance detection requires a session D-Bus.
 
-In **Settings → Shortcuts**, configure the main window and Quick Paste panel under **Global shortcuts**. Edit search, paste and navigation in the **Window shortcuts** group on the same page. In Quick Paste, press **1–5** to select a recent item. Use the main-window shortcut to expand the panel. You can also press the panel shortcut's final key again if it is a letter or another non-digit key. To include pinned items, use **Settings → Desktop → Show pinned items in Quick Paste**.
+In **Settings → Shortcuts**, configure the main window and Quick Paste panel under **Global shortcuts**. Edit search, paste and navigation in the **Window shortcuts** group on the same page. In Quick Paste, press **1–9** to select a recent item (3–9 items, configured in **Settings → Desktop → Items shown in Quick Paste**, default 5). Use the main-window shortcut to expand the panel. You can also press the panel shortcut's final key again if it is a letter or another non-digit key. To include pinned items, use **Settings → Desktop → Show pinned items in Quick Paste**.
 
 File records store references. The original files must still exist when you use them.
 
@@ -96,10 +96,9 @@ The default library follows the desktop installation for the same build profile.
 
 CLI help and diagnostics follow the terminal locale (`LC_ALL`, `LC_MESSAGES`, then `LANG`) or the system display language on Windows and macOS. Chinese locales use Simplified Chinese, and other locales use English. Set `UCLIP_LANG` to `zh-CN` or `en` to choose a language, or to `system` for automatic selection. History output and exit codes are language-independent.
 
-To keep an encrypted sync peer online, initialize a new private library and start the service in the foreground:
+To keep an encrypted sync peer online, configure sync for the default library and start the service in the foreground:
 
 ```bash
-export UCLIP_DATA_DIR="$HOME/.local/share/uclip-server"
 uclip sync create
 uclip sync code
 uclip serve

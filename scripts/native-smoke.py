@@ -461,10 +461,11 @@ def main():
                     desktop=invoke('desktop_status')['value']
                     assert not desktop['shortcutAvailable']
                     quick = invoke('quick_paste_settings')['value']
-                    assert not quick['available'] and quick['preferences']['shortcut'] is None, quick
+                    assert not quick['available'] and quick['preferences']['shortcut'] is None and quick['preferences']['itemCount'] == 5, quick
                     refused = invoke('update_quick_paste_settings', {'request': {
                         'shortcut': 'Control+Alt+V',
                         'includePinned': True,
+                        'itemCount': 5,
                         'expectedRevision': quick['preferences']['revision'],
                     }})
                     assert not refused['ok'] and refused['error']['code'] == 'restricted', refused
@@ -492,9 +493,10 @@ def main():
                     saved = invoke('update_quick_paste_settings', {'request': {
                         'shortcut': quick['preferences']['shortcut'],
                         'includePinned': True,
+                        'itemCount': 7,
                         'expectedRevision': quick['preferences']['revision'],
                     }})
-                    assert saved['ok'] and saved['value']['preferences']['includePinned'], saved
+                    assert saved['ok'] and saved['value']['preferences']['includePinned'] and saved['value']['preferences']['itemCount'] == 7, saved
                     assert saved['value']['preferences']['shortcut'] == quick['preferences']['shortcut'], saved
                     assert not saved['value']['available'] and saved['value']['error'] == quick['error'], saved
                     print('PASS Wayland: pinned preference saved while the existing X11 binding stayed unavailable', flush=True)

@@ -274,17 +274,12 @@ pub async fn change_clip_deletion(
     state: State<'_, AppState>,
     request: uclip_core::ChangeClipDeletion,
 ) -> Result<uclip_core::ClipDeletionSnapshot, AppError> {
-    match &state.clipboard {
-        Ok(service) => service.change_deletion(request).await,
-        Err(_) => {
-            state
-                .core
-                .as_ref()
-                .map_err(Clone::clone)?
-                .change_clip_deletion(request)
-                .await
-        }
-    }
+    state
+        .core
+        .as_ref()
+        .map_err(Clone::clone)?
+        .change_clip_deletion(request)
+        .await
 }
 
 #[tauri::command]
@@ -330,6 +325,19 @@ pub async fn change_clip_pin(
         .as_ref()
         .map_err(Clone::clone)?
         .change_clip_pin(request)
+        .await
+}
+
+#[tauri::command]
+pub async fn update_clip_note(
+    state: State<'_, AppState>,
+    request: uclip_core::UpdateClipNote,
+) -> Result<uclip_core::ClipNoteSnapshot, AppError> {
+    state
+        .core
+        .as_ref()
+        .map_err(Clone::clone)?
+        .update_clip_note(request)
         .await
 }
 
@@ -449,10 +457,16 @@ pub async fn update_quick_paste_settings(
     if existing.preferences.revision != request.expected_revision {
         return Err(AppError::new(ErrorCode::Conflict));
     }
+    if !(uclip_core::QUICK_PASTE_MIN_ITEMS..=uclip_core::QUICK_PASTE_MAX_ITEMS)
+        .contains(&request.item_count)
+    {
+        return Err(AppError::new(ErrorCode::InvalidInput));
+    }
     let quick = app.state::<quick_paste::QuickPasteState>();
-    let include_pinned_only = request.shortcut == existing.preferences.shortcut
-        && request.include_pinned != existing.preferences.include_pinned;
-    if include_pinned_only {
+    let non_shortcut_only = request.shortcut == existing.preferences.shortcut
+        && (request.include_pinned != existing.preferences.include_pinned
+            || request.item_count != existing.preferences.item_count);
+    if non_shortcut_only {
         let saved = core.update_quick_paste_preferences(request).await?;
         quick.cache(saved, existing.available, existing.error);
         let _ = app.emit("settings-changed", ());

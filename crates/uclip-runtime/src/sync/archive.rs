@@ -1662,6 +1662,7 @@ mod tests {
                 sequence: number as i64,
                 source_app: None,
                 file: None,
+                note: None,
             }),
         }
     }

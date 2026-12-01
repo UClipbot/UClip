@@ -77,6 +77,8 @@ pub enum ReplicaBody {
         sequence: i64,
         source_app: Option<String>,
         file: Option<FileTicket>,
+        #[serde(default)]
+        note: Option<String>,
     },
 }
 
@@ -199,7 +201,7 @@ pub(crate) fn migrate_latest(tx: &Transaction<'_>) -> Result<(), AppError> {
             .optional()?;
         if projected.as_deref() != Some(winner.key().as_str()) {
             let entry = read_head(tx, winner.clone())?.ok_or_else(storage_error)?;
-            project_entry(tx, &entry, true)?;
+            project_entry(tx, &entry, true, ClipProjectionSchema::LegacyV18)?;
         }
         tx.execute(
             "DELETE FROM replica_heads WHERE kind=?1 AND id=?2 AND key<>?3",
@@ -213,7 +215,7 @@ pub(crate) fn migrate_latest(tx: &Transaction<'_>) -> Result<(), AppError> {
             [],
         )?;
     }
-    install_latest_triggers(tx, false)?;
+    install_latest_triggers(tx, false, false)?;
     tx.execute_batch(
         "DROP TABLE replica_views;
          DROP INDEX replica_heads_entity;
@@ -229,10 +231,18 @@ pub(crate) fn migrate_local_history(tx: &Transaction<'_>) -> Result<(), AppError
             id TEXT PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE
          ) STRICT;",
     )?;
-    install_latest_triggers(tx, true)
+    install_latest_triggers(tx, true, false)
 }
 
-fn install_latest_triggers(tx: &Transaction<'_>, local_history: bool) -> Result<(), AppError> {
+pub(crate) fn migrate_clip_note(tx: &Transaction<'_>) -> Result<(), AppError> {
+    install_latest_triggers(tx, true, true)
+}
+
+fn install_latest_triggers(
+    tx: &Transaction<'_>,
+    local_history: bool,
+    track_note: bool,
+) -> Result<(), AppError> {
     for (table, kind) in [("collections", 0), ("clips", 1)] {
         for (action, index, removed, changes) in [
             ("INSERT", "NEW", 0, ""),
@@ -242,6 +252,12 @@ fn install_latest_triggers(tx: &Transaction<'_>, local_history: bool) -> Result<
                 0,
                 if kind == 0 {
                     "AND (NEW.name IS NOT OLD.name OR NEW.deleted IS NOT OLD.deleted OR NEW.sequence IS NOT OLD.sequence)"
+                } else if track_note {
+                    "AND (NEW.kind IS NOT OLD.kind OR NEW.fingerprint IS NOT OLD.fingerprint OR
+                      NEW.pinned IS NOT OLD.pinned OR NEW.deleted IS NOT OLD.deleted OR
+                      NEW.collection IS NOT OLD.collection OR NEW.captured_at IS NOT OLD.captured_at OR
+                      NEW.sequence IS NOT OLD.sequence OR NEW.source_app IS NOT OLD.source_app OR
+                      NEW.note IS NOT OLD.note)"
                 } else {
                     "AND (NEW.kind IS NOT OLD.kind OR NEW.fingerprint IS NOT OLD.fingerprint OR
                       NEW.pinned IS NOT OLD.pinned OR NEW.deleted IS NOT OLD.deleted OR
@@ -364,11 +380,11 @@ fn sync_payload_bytes(connection: &rusqlite::Connection) -> Result<i64, AppError
     Ok(connection.query_row(
         "SELECT max(
             (SELECT payload_bytes FROM history_usage WHERE singleton=1) -
-              (SELECT coalesce(sum(octet_length(c.text)+octet_length(c.data)),0)
-                 FROM replica_local_clips l JOIN clips c USING(id)),
+              (SELECT coalesce(sum(octet_length(c.text)+octet_length(c.data)+coalesce(octet_length(b.data),0)),0)
+                 FROM replica_local_clips l JOIN clips c USING(id) LEFT JOIN clip_blobs b ON b.id=c.id),
             (SELECT coalesce(sum(payload_bytes),0) FROM replica_heads) +
-              (SELECT coalesce(sum(octet_length(c.text)+octet_length(c.data)),0)
-                 FROM replica_entities p JOIN clips c USING(id) WHERE p.kind=1 AND p.removed=0)
+              (SELECT coalesce(sum(octet_length(c.text)+octet_length(c.data)+coalesce(octet_length(b.data),0)),0)
+                 FROM replica_entities p JOIN clips c USING(id) LEFT JOIN clip_blobs b ON b.id=c.id WHERE p.kind=1 AND p.removed=0)
          )",
         [],
         |r| r.get(0),
@@ -425,7 +441,8 @@ pub(crate) fn clip_deletion_capacity_delta(
         (_, Some(recorded)) => {
             let actual: i64 = tx
                 .prepare_cached(
-                    "SELECT octet_length(text)+octet_length(data) FROM clips WHERE id=?1",
+                    "SELECT octet_length(c.text)+octet_length(c.data)+coalesce(octet_length(b.data),0)
+                     FROM clips c LEFT JOIN clip_blobs b ON b.id=c.id WHERE c.id=?1",
                 )?
                 .query_row([id], |row| row.get(0))?;
             actual > recorded
@@ -636,6 +653,7 @@ impl ReplicaEntry {
                     sequence,
                     source_app,
                     file,
+                    note,
                     ..
                 }),
             ) => {
@@ -645,6 +663,13 @@ impl ReplicaEntry {
                         name.trim().is_empty()
                             || name.len() > 256
                             || name.chars().any(char::is_control)
+                    })
+                    || note.as_deref().is_some_and(|value| {
+                        crate::history::normalize_note(Some(value))
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            != Some(value)
                     })
                 {
                     return Err(invalid());
@@ -773,12 +798,13 @@ fn entry_for_stamp(
             )?,
             ReplicaType::Clip => {
                 let mut body = conn.query_row(
-                    "SELECT kind,text,data,width,height,origin='manual',pinned,deleted,collection,captured_at,sequence,source_app
-                     FROM clips WHERE id=?1",
+                    "SELECT c.kind,c.text,coalesce(b.data,c.data),c.width,c.height,c.origin='manual',c.pinned,c.deleted,c.collection,c.captured_at,c.sequence,c.source_app,c.note
+                     FROM clips c LEFT JOIN clip_blobs b ON b.id=c.id WHERE c.id=?1",
                     [&stamp.id.id], |r| Ok(ReplicaBody::Clip {
                         kind: r.get(0)?, text: r.get(1)?, data: r.get(2)?, width: r.get(3)?, height: r.get(4)?,
                         manual: r.get(5)?, pinned: r.get(6)?, deleted: r.get(7)?, collection: r.get(8)?,
                         captured_at: r.get(9)?, sequence: r.get(10)?, source_app: r.get(11)?, file: None,
+                        note: r.get(12)?,
                     }),
                 )?;
                 if let ReplicaBody::Clip { kind, text, file, .. } = &mut body {
@@ -897,10 +923,17 @@ pub(crate) fn repair_local_collection_membership(tx: &Transaction<'_>) -> Result
     Ok(())
 }
 
+enum ClipProjectionSchema {
+    /// Schema v18: clips store blobs inline and do not have clip_blobs or clips.note yet.
+    LegacyV18,
+    Current,
+}
+
 fn project_entry(
     tx: &Transaction<'_>,
     entry: &ReplicaEntry,
     previously_projected: bool,
+    schema: ClipProjectionSchema,
 ) -> Result<(), AppError> {
     let id = &entry.stamp.id.id;
     let revision = if previously_projected {
@@ -945,6 +978,7 @@ fn project_entry(
             sequence,
             source_app,
             file,
+            note,
         }) => {
             let (fingerprint, count) = match kind.as_str() {
                 "text" => (ClipPayload::Text(text.clone()).fingerprint(), 0),
@@ -963,18 +997,37 @@ fn project_entry(
                 }
                 _ => return Err(invalid()),
             };
-            tx.execute(
-                "INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,origin,pinned,
-                        deleted,collection,captured_at,sequence,revision,source_app)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?16,?15)
-                 ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,text=excluded.text,data=excluded.data,
-                   width=excluded.width,height=excluded.height,file_count=excluded.file_count,
-                   fingerprint=excluded.fingerprint,origin=excluded.origin,pinned=excluded.pinned,
-                   deleted=excluded.deleted,collection=excluded.collection,captured_at=excluded.captured_at,
-                   sequence=excluded.sequence,source_app=excluded.source_app,revision=clips.revision+1",
-                params![id,kind,text,data,width,height,count,fingerprint,if *manual { "manual" } else { "capture" },
-                    pinned,deleted,collection,captured_at,sequence,source_app,revision],
-            )?;
+            match schema {
+                ClipProjectionSchema::LegacyV18 => {
+                    tx.execute(
+                        "INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,origin,pinned,
+                                deleted,collection,captured_at,sequence,revision,source_app)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?16,?15)
+                         ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,text=excluded.text,data=excluded.data,
+                           width=excluded.width,height=excluded.height,file_count=excluded.file_count,
+                           fingerprint=excluded.fingerprint,origin=excluded.origin,pinned=excluded.pinned,
+                           deleted=excluded.deleted,collection=excluded.collection,captured_at=excluded.captured_at,
+                           sequence=excluded.sequence,source_app=excluded.source_app,revision=clips.revision+1",
+                        params![id,kind,text,data,width,height,count,fingerprint,if *manual { "manual" } else { "capture" },
+                            pinned,deleted,collection,captured_at,sequence,source_app,revision],
+                    )?;
+                }
+                ClipProjectionSchema::Current => {
+                    tx.execute(
+                        "INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,origin,pinned,
+                                deleted,collection,captured_at,sequence,revision,source_app,note)
+                         VALUES(?1,?2,?3,X'',?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?15,?14,?16)
+                         ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,text=excluded.text,data=X'',
+                           width=excluded.width,height=excluded.height,file_count=excluded.file_count,
+                           fingerprint=excluded.fingerprint,origin=excluded.origin,pinned=excluded.pinned,
+                           deleted=excluded.deleted,collection=excluded.collection,captured_at=excluded.captured_at,
+                           sequence=excluded.sequence,source_app=excluded.source_app,note=excluded.note,revision=clips.revision+1",
+                        params![id,kind,text,width,height,count,fingerprint,if *manual { "manual" } else { "capture" },
+                            pinned,deleted,collection,captured_at,sequence,source_app,revision,note],
+                    )?;
+                    crate::history::set_clip_blob(tx, id, data)?;
+                }
+            }
             tx.execute("DELETE FROM replica_files WHERE id=?1", [id])?;
             if let Some(file) = file {
                 // A remote entry can reference an existing grant, but cannot create or change one.
@@ -1277,7 +1330,12 @@ impl Storage {
         )?;
         save_head(&tx, &incoming)?;
         tx.execute("UPDATE replica_state SET applying=1 WHERE singleton=1", [])?;
-        project_entry(&tx, &incoming, current.is_some())?;
+        project_entry(
+            &tx,
+            &incoming,
+            current.is_some(),
+            ClipProjectionSchema::Current,
+        )?;
         if id.kind == ReplicaType::Collection {
             if incoming
                 .body

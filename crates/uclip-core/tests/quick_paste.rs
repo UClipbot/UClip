@@ -9,7 +9,7 @@ fn slots_filter_before_limiting_and_read_the_exact_snapshot_revision() {
     let mut storage = Storage::open(&directory.path().join("quick.sqlite3")).unwrap();
 
     let mut regular = vec![];
-    for index in 0..6 {
+    for index in 0..10 {
         regular.push(storage.create_text(format!("Regular {index}")).unwrap());
     }
     let pin = storage.create_text("Pinned".into()).unwrap();
@@ -21,19 +21,51 @@ fn slots_filter_before_limiting_and_read_the_exact_snapshot_revision() {
         })
         .unwrap();
 
-    let slots = storage.quick_paste_slots(false).unwrap();
+    let slots = storage
+        .quick_paste_slots(false, QUICK_PASTE_DEFAULT_ITEMS)
+        .unwrap();
     assert_eq!(
         slots.iter().map(|slot| &slot.id).collect::<Vec<_>>(),
         regular.iter().rev().take(5).collect::<Vec<_>>()
     );
-    assert_eq!(storage.quick_paste_slots(true).unwrap()[0].id, pin);
+    assert_eq!(
+        storage
+            .quick_paste_slots(false, QUICK_PASTE_MIN_ITEMS)
+            .unwrap()
+            .iter()
+            .map(|slot| &slot.id)
+            .collect::<Vec<_>>(),
+        regular.iter().rev().take(3).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        storage
+            .quick_paste_slots(false, QUICK_PASTE_MAX_ITEMS)
+            .unwrap()
+            .iter()
+            .map(|slot| &slot.id)
+            .collect::<Vec<_>>(),
+        regular.iter().rev().take(9).collect::<Vec<_>>()
+    );
+    for invalid in [0, 2, 10] {
+        assert_eq!(
+            storage.quick_paste_slots(false, invalid).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+    }
+    assert_eq!(
+        storage
+            .quick_paste_slots(true, QUICK_PASTE_DEFAULT_ITEMS)
+            .unwrap()[0]
+            .id,
+        pin
+    );
 
     let chosen = &slots[1];
     assert_eq!(
         storage
             .read_quick_paste_slot(&chosen.id, &chosen.revision)
             .unwrap(),
-        ClipPayload::Text("Regular 4".into())
+        ClipPayload::Text("Regular 8".into())
     );
     storage.mark_used(&chosen.id).unwrap();
     assert_eq!(
@@ -64,7 +96,7 @@ fn upgrade_keeps_main_binding_and_persists_quick_settings() {
     let connection = Connection::open(&path).unwrap();
     common::remove_replica_schema(&connection);
     connection
-        .execute_batch("DROP TABLE quick_paste_preferences; DROP TABLE auxiliary_window_sizes; PRAGMA user_version=13;")
+        .execute_batch("ALTER TABLE clips DROP COLUMN note; DROP TABLE quick_paste_preferences; DROP TABLE auxiliary_window_sizes; PRAGMA user_version=13;")
         .unwrap();
     drop(connection);
 
@@ -72,9 +104,25 @@ fn upgrade_keeps_main_binding_and_persists_quick_settings() {
     let quick = storage.quick_paste_preferences().unwrap();
     assert!(quick.shortcut.is_none());
     assert!(!quick.include_pinned);
+    assert_eq!(quick.item_count, QUICK_PASTE_DEFAULT_ITEMS);
+    for invalid in [0, 2, 10] {
+        assert_eq!(
+            storage
+                .update_quick_paste_preferences(UpdateQuickPastePreferences {
+                    shortcut: Some("Control+1".into()),
+                    include_pinned: true,
+                    item_count: invalid,
+                    expected_revision: quick.revision.clone(),
+                })
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+    }
     let request = UpdateQuickPastePreferences {
         shortcut: Some("Control+1".into()),
         include_pinned: true,
+        item_count: QUICK_PASTE_MAX_ITEMS,
         expected_revision: quick.revision,
     };
     storage
@@ -92,8 +140,50 @@ fn upgrade_keeps_main_binding_and_persists_quick_settings() {
     let saved = storage.quick_paste_preferences().unwrap();
     assert_eq!(saved.shortcut.as_deref(), Some("Control+1"));
     assert!(saved.include_pinned);
+    assert_eq!(saved.item_count, QUICK_PASTE_MAX_ITEMS);
     assert_eq!(
         storage.desktop_preferences().unwrap().shortcut,
         "Control+Alt+K"
     );
+}
+
+#[test]
+fn v21_upgrade_adds_default_quick_paste_item_count_and_preserves_existing_preferences() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("quick-v21.sqlite3");
+    let mut storage = Storage::open(&path).unwrap();
+    let quick = storage.quick_paste_preferences().unwrap();
+    storage
+        .update_quick_paste_preferences(UpdateQuickPastePreferences {
+            shortcut: Some("Control+Alt+V".into()),
+            include_pinned: true,
+            item_count: 7,
+            expected_revision: quick.revision,
+        })
+        .unwrap();
+    drop(storage);
+
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "DROP TRIGGER replica_clips_UPDATE; ALTER TABLE clips DROP COLUMN note; ALTER TABLE quick_paste_preferences DROP COLUMN item_count; PRAGMA user_version=21;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let mut storage = Storage::open(&path).unwrap();
+    let upgraded = storage.quick_paste_preferences().unwrap();
+    assert_eq!(upgraded.shortcut.as_deref(), Some("Control+Alt+V"));
+    assert!(upgraded.include_pinned);
+    assert_eq!(upgraded.item_count, QUICK_PASTE_DEFAULT_ITEMS);
+
+    let updated = storage
+        .update_quick_paste_preferences(UpdateQuickPastePreferences {
+            shortcut: upgraded.shortcut,
+            include_pinned: upgraded.include_pinned,
+            item_count: QUICK_PASTE_MIN_ITEMS,
+            expected_revision: upgraded.revision,
+        })
+        .unwrap();
+    assert_eq!(updated.item_count, QUICK_PASTE_MIN_ITEMS);
 }

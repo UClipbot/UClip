@@ -8,18 +8,22 @@ export function ClipPreview({
   onBack,
   onCopy,
   onPin,
+  onNote,
   onMore,
   error,
   pinDisabled = false,
+  noteDisabled = false,
   collectionName,
 }: {
   clip: Clip;
   error?: string;
   pinDisabled?: boolean;
+  noteDisabled?: boolean;
   collectionName?: string;
   onBack: () => void;
   onCopy: () => void;
   onPin: () => void;
+  onNote?: () => void;
   onMore: (anchor: HTMLElement) => void;
 }) {
   const back = useRef<HTMLButtonElement>(null);
@@ -39,6 +43,17 @@ export function ClipPreview({
           {t('back')}
         </button>
         <span className="preview-type">{clip.language ?? t(typeNames[clip.type])}</span>
+        {onNote && !clip.deleted && (
+          <button
+            className="icon-button"
+            onClick={onNote}
+            disabled={noteDisabled}
+            aria-label={clip.note ? t('edit_note') : t('add_note')}
+            title={clip.note ? t('edit_note') : t('add_note')}
+          >
+            <Icon name="note" size={17} />
+          </button>
+        )}
         <button
           className="icon-button"
           onClick={onPin}
@@ -70,6 +85,25 @@ export function ClipPreview({
               ? ` · ${t(collectionNames[clip.collection])}`
               : ''}
         </p>
+        {clip.note && (
+          <div className="clip-note-card" aria-label={t('note')}>
+            <div className="clip-note-card-header">
+              <Icon name="note" size={13} />
+              <span>{t('note')}</span>
+              {onNote && !clip.deleted && (
+                <button
+                  type="button"
+                  className="text-button"
+                  disabled={noteDisabled}
+                  onClick={onNote}
+                >
+                  {t('edit_note')}
+                </button>
+              )}
+            </div>
+            <p className="clip-note-card-body">{clip.note}</p>
+          </div>
+        )}
         {clip.type === 'file' && <h2 className="record-title">{clip.title}</h2>}
         {clip.type === 'image' ? (
           <>

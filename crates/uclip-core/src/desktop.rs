@@ -108,15 +108,24 @@ impl Storage {
     }
 
     pub fn quick_paste_preferences(&self) -> Result<crate::QuickPastePreferences, AppError> {
-        Ok(self.connection.query_row(
-            "SELECT shortcut,include_pinned,revision FROM quick_paste_preferences WHERE singleton=1",
+        let preferences = self.connection.query_row(
+            "SELECT shortcut,include_pinned,item_count,revision FROM quick_paste_preferences WHERE singleton=1",
             [],
-            |r| Ok(crate::QuickPastePreferences {
-                shortcut: r.get(0)?,
-                include_pinned: r.get(1)?,
-                revision: r.get::<_, i64>(2)?.to_string(),
-            }),
-        )?)
+            |r| {
+                Ok(crate::QuickPastePreferences {
+                    shortcut: r.get(0)?,
+                    include_pinned: r.get(1)?,
+                    item_count: r.get(2)?,
+                    revision: r.get::<_, i64>(3)?.to_string(),
+                })
+            },
+        )?;
+        if !(crate::QUICK_PASTE_MIN_ITEMS..=crate::QUICK_PASTE_MAX_ITEMS)
+            .contains(&preferences.item_count)
+        {
+            return Err(AppError::new(ErrorCode::Storage));
+        }
+        Ok(preferences)
     }
 
     pub fn update_quick_paste_preferences(
@@ -124,15 +133,18 @@ impl Storage {
         request: crate::UpdateQuickPastePreferences,
     ) -> Result<crate::QuickPastePreferences, AppError> {
         let revision = crate::history::mutation_revision(&request.expected_revision)?;
-        if request.shortcut.as_ref().is_some_and(|value| {
-            value.trim().is_empty() || value.len() > 100 || value.chars().any(char::is_control)
-        }) {
+        if !(crate::QUICK_PASTE_MIN_ITEMS..=crate::QUICK_PASTE_MAX_ITEMS)
+            .contains(&request.item_count)
+            || request.shortcut.as_ref().is_some_and(|value| {
+                value.trim().is_empty() || value.len() > 100 || value.chars().any(char::is_control)
+            })
+        {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         if self.connection.execute(
-            "UPDATE quick_paste_preferences SET shortcut=?1,include_pinned=?2,revision=revision+1
-             WHERE singleton=1 AND revision=?3",
-            params![request.shortcut, request.include_pinned, revision],
+            "UPDATE quick_paste_preferences SET shortcut=?1,include_pinned=?2,item_count=?3,revision=revision+1
+             WHERE singleton=1 AND revision=?4",
+            params![request.shortcut, request.include_pinned, request.item_count, revision],
         )? != 1
         {
             return Err(AppError::new(ErrorCode::Conflict));

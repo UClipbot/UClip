@@ -15,6 +15,7 @@ export function showHoverPreview(
     id: clip.id,
     kind: clip.type === 'image' ? 'image' : clip.type === 'file' ? 'files' : 'text',
     source: clip.source,
+    note: clip.note ?? null,
     savedAt: clip.savedAt ?? '0',
     size: clip.size ?? null,
     anchor: { x: box.x, y: box.y, width: box.width, height: box.height },

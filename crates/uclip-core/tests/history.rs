@@ -15,6 +15,20 @@ fn query(text: &str) -> HistoryQuery {
 }
 
 #[test]
+fn history_preview_preserves_nuls_and_limits_unicode_characters() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut storage = Storage::open(&dir.path().join("history.sqlite3")).unwrap();
+    let preview = format!("before\0after!{}", "🦀".repeat(287));
+    let body = format!("{preview}{}tail", "🦀".repeat(20));
+    storage.create_text(body).unwrap();
+
+    let list = storage.history(query("")).unwrap();
+    let search = storage.history(query("tail")).unwrap();
+    assert_eq!(list.items[0].preview, preview);
+    assert_eq!(search.items[0].preview, preview);
+}
+
+#[test]
 fn search_publishes_ordered_rows_before_the_exact_total_and_can_be_superseded() {
     let dir = tempfile::tempdir().unwrap();
     let mut storage = Storage::open(&dir.path().join("search.sqlite3")).unwrap();
@@ -262,7 +276,11 @@ fn capacity_upgrade_replaces_the_old_default_and_preserves_other_preferences() {
                 rusqlite::params![old, if saved { 9 } else { 0 }, !saved, excluded],
             )
             .unwrap();
-        connection.pragma_update(None, "user_version", 18).unwrap();
+        connection
+            .execute_batch(
+                "DROP TRIGGER replica_clips_UPDATE; ALTER TABLE clips DROP COLUMN note; ALTER TABLE quick_paste_preferences DROP COLUMN item_count; PRAGMA user_version=18;",
+            )
+            .unwrap();
         drop(connection);
 
         let storage = Storage::open(&path).unwrap();
@@ -307,9 +325,15 @@ fn local_payload_budget_evicts_old_captures_and_preserves_oversized_libraries_on
         "DROP TRIGGER history_usage_insert;
          DROP TRIGGER history_usage_update;
          DROP TRIGGER history_usage_delete;
+         DROP TRIGGER clip_blobs_usage_insert;
+         DROP TRIGGER clip_blobs_usage_update;
+         DROP TRIGGER clip_blobs_usage_delete;
          DROP TABLE history_usage;
          INSERT INTO clips(id,kind,text,data,fingerprint,captured_at,sequence,revision)
          VALUES('00000000-0000-4000-8000-000000000001','text','legacy overflow',X'',zeroblob(32),0,0,0);
+         DROP TRIGGER replica_clips_UPDATE;
+         ALTER TABLE clips DROP COLUMN note;
+         ALTER TABLE quick_paste_preferences DROP COLUMN item_count;
          PRAGMA user_version=20;",
     ).unwrap();
     drop(legacy);
@@ -421,7 +445,7 @@ fn capture_default_upgrade_only_enables_untouched_policies_once() {
         common::remove_replica_schema(&connection);
         connection
             .execute_batch(
-                "ALTER TABLE settings DROP COLUMN show_search_by_default; DROP TABLE quick_paste_preferences; DROP TABLE auxiliary_window_sizes; PRAGMA user_version=10;",
+                "ALTER TABLE clips DROP COLUMN note; ALTER TABLE settings DROP COLUMN show_search_by_default; DROP TABLE quick_paste_preferences; DROP TABLE auxiliary_window_sizes; PRAGMA user_version=10;",
             )
             .unwrap();
         connection
@@ -887,7 +911,7 @@ fn v2_migration_seeds_current_identities_and_rolls_back_on_failure() {
     drop(storage);
     let conn = Connection::open(&path).unwrap();
     common::remove_replica_schema(&conn);
-    conn.execute_batch("DROP TRIGGER clips_change_insert; DROP TRIGGER clips_change_update; DROP TRIGGER clips_change_delete; DROP TABLE clip_changes; DROP TABLE desktop_preferences; DROP TABLE window_placement; DROP TABLE keyboard_bindings; DROP TABLE collections; DROP TABLE collection_changes; DROP INDEX clips_collection_order; ALTER TABLE clips DROP COLUMN source_app; ALTER TABLE settings DROP COLUMN show_search_by_default; DROP TABLE quick_paste_preferences; DROP TABLE auxiliary_window_sizes; ALTER TABLE settings DROP COLUMN language; PRAGMA user_version=2; CREATE TABLE desktop_preferences(fixture TEXT);").unwrap();
+    conn.execute_batch("DROP TRIGGER clips_change_insert; DROP TRIGGER clips_change_update; DROP TRIGGER clips_change_delete; DROP TABLE clip_changes; DROP TABLE desktop_preferences; DROP TABLE window_placement; DROP TABLE keyboard_bindings; DROP TABLE collections; DROP TABLE collection_changes; DROP INDEX clips_collection_order; ALTER TABLE clips DROP COLUMN source_app; ALTER TABLE clips DROP COLUMN note; ALTER TABLE settings DROP COLUMN show_search_by_default; DROP TABLE quick_paste_preferences; DROP TABLE auxiliary_window_sizes; ALTER TABLE settings DROP COLUMN language; PRAGMA user_version=2; CREATE TABLE desktop_preferences(fixture TEXT);").unwrap();
     drop(conn);
     assert!(Storage::open(&path).is_err());
     let conn = Connection::open(&path).unwrap();
@@ -1124,4 +1148,340 @@ fn local_batch_deletion_and_restore_tracks_collections_and_deleted_collection_fa
         storage.history_window(query(""), true, None).unwrap().total,
         1
     );
+}
+
+#[test]
+fn image_blobs_migrate_out_of_clips_and_metadata_updates_never_rewrite_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("image-blobs.sqlite3");
+    let mut storage = Storage::open(&path).unwrap();
+    let pixels = vec![0x5Au8; 512 * 512 * 4];
+    let image = storage
+        .capture(ClipPayload::Image {
+            width: 512,
+            height: 512,
+            rgba: pixels.clone(),
+        })
+        .unwrap()
+        .unwrap();
+    drop(storage);
+
+    // Simulate a v22 database where image bytes still live inline in clips.data.
+    let legacy = Connection::open(&path).unwrap();
+    legacy
+        .execute(
+            "UPDATE clips SET data=?1 WHERE id=?2",
+            rusqlite::params![&pixels, &image],
+        )
+        .unwrap();
+    legacy
+        .execute_batch(
+            "DROP TRIGGER clip_blobs_usage_insert;
+             DROP TRIGGER clip_blobs_usage_update;
+             DROP TRIGGER clip_blobs_usage_delete;
+             DROP TABLE clip_blobs;
+             UPDATE history_usage SET payload_bytes=(SELECT coalesce(sum(length(CAST(text AS BLOB))+length(data)),0) FROM clips) WHERE singleton=1;
+             UPDATE clip_changes SET ordinal=7 WHERE id=(SELECT id FROM clips LIMIT 1);
+             DROP TRIGGER replica_clips_UPDATE;
+             ALTER TABLE clips DROP COLUMN note;
+             PRAGMA user_version=22;",
+        )
+        .unwrap();
+    drop(legacy);
+
+    let mut storage = Storage::open(&path).unwrap();
+    assert_eq!(
+        storage.read_clip(&image).unwrap(),
+        ClipPayload::Image {
+            width: 512,
+            height: 512,
+            rgba: pixels.clone(),
+        }
+    );
+
+    let inspect = Connection::open(&path).unwrap();
+    let inline_len: i64 = inspect
+        .query_row(
+            "SELECT length(data) FROM clips WHERE id=?1",
+            [&image],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let blob_len: i64 = inspect
+        .query_row(
+            "SELECT length(data) FROM clip_blobs WHERE id=?1",
+            [&image],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let usage: i64 = inspect
+        .query_row(
+            "SELECT payload_bytes FROM history_usage WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let ordinal: i64 = inspect
+        .query_row(
+            "SELECT ordinal FROM clip_changes WHERE id=?1",
+            [&image],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(inline_len, 0);
+    assert_eq!(blob_len, pixels.len() as i64);
+    assert_eq!(usage, pixels.len() as i64);
+    assert_eq!(ordinal, 7);
+
+    // Guard that metadata updates on clips never touch clip_blobs.
+    inspect
+        .execute_batch(
+            "CREATE TRIGGER forbid_blob_rewrite BEFORE UPDATE ON clip_blobs BEGIN
+                SELECT RAISE(ABORT, 'clip_blobs must not be rewritten during metadata updates');
+             END;",
+        )
+        .unwrap();
+
+    let deleted = storage
+        .change_clip_deletion(ChangeClipDeletion {
+            id: image.clone(),
+            expected_revision: "0".into(),
+            deleted: true,
+        })
+        .unwrap();
+    let restored = storage
+        .change_clip_deletion(ChangeClipDeletion {
+            id: image.clone(),
+            expected_revision: deleted.revision,
+            deleted: false,
+        })
+        .unwrap();
+    let pinned = storage
+        .change_clip_pin(ChangeClipPin {
+            id: image.clone(),
+            expected_revision: restored.revision,
+            pinned: true,
+        })
+        .unwrap();
+    let collection = storage
+        .create_collection(CreateCollection {
+            name: "Design".into(),
+        })
+        .unwrap();
+    let moved = storage
+        .transfer_clip(TransferClip {
+            id: image.clone(),
+            expected_revision: pinned.revision,
+            collection_id: Some(collection.id.clone()),
+            mode: TransferMode::Move,
+        })
+        .unwrap();
+    let archive = storage
+        .create_collection(CreateCollection {
+            name: "Archive".into(),
+        })
+        .unwrap();
+    let copied = storage
+        .transfer_clip(TransferClip {
+            id: image.clone(),
+            expected_revision: moved.revision.clone(),
+            collection_id: Some(archive.id),
+            mode: TransferMode::Copy,
+        })
+        .unwrap();
+    assert_eq!(
+        storage.read_clip(&copied.id).unwrap(),
+        ClipPayload::Image {
+            width: 512,
+            height: 512,
+            rgba: pixels.clone(),
+        }
+    );
+    let usage_after_copy: i64 = inspect
+        .query_row(
+            "SELECT payload_bytes FROM history_usage WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(usage_after_copy, (pixels.len() * 2) as i64);
+
+    // Soft-delete both and permanently purge trash; clip_blobs and history_usage must clean up cleanly.
+    storage
+        .change_clip_deletion(ChangeClipDeletion {
+            id: image.clone(),
+            expected_revision: moved.revision,
+            deleted: true,
+        })
+        .unwrap();
+    storage
+        .change_clip_deletion(ChangeClipDeletion {
+            id: copied.id,
+            expected_revision: copied.revision,
+            deleted: true,
+        })
+        .unwrap();
+    let rev = storage.history_revision().unwrap();
+    assert_eq!(
+        storage
+            .purge_trash(PurgeTrash::All(EmptyTrash {
+                expected_revision: rev,
+            }))
+            .unwrap(),
+        2
+    );
+    let remaining_blobs: i64 = inspect
+        .query_row("SELECT count(*) FROM clip_blobs", [], |r| r.get(0))
+        .unwrap();
+    let final_usage: i64 = inspect
+        .query_row(
+            "SELECT payload_bytes FROM history_usage WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_blobs, 0);
+    assert_eq!(final_usage, 0);
+}
+
+#[test]
+fn clip_notes_work_for_all_types_are_searchable_copied_and_survive_v23_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.sqlite3");
+    let mut storage = Storage::open(&path).unwrap();
+
+    let text_id = storage.create_text("plain body".into()).unwrap();
+    let image_id = storage
+        .capture(ClipPayload::Image {
+            width: 4,
+            height: 4,
+            rgba: vec![255; 4 * 4 * 4],
+        })
+        .unwrap()
+        .unwrap();
+
+    // Add note to image and text; verify trimming, newline normalization, revision bump, and no-op idempotency.
+    let saved_image = storage
+        .update_clip_note(UpdateClipNote {
+            id: image_id.clone(),
+            expected_revision: "0".into(),
+            note: Some("  Hero banner\r\nfinal export  ".into()),
+        })
+        .unwrap();
+    assert_eq!(
+        saved_image.note.as_deref(),
+        Some("Hero banner\nfinal export")
+    );
+    assert_eq!(saved_image.revision, "1");
+
+    let noop = storage
+        .update_clip_note(UpdateClipNote {
+            id: image_id.clone(),
+            expected_revision: saved_image.revision.clone(),
+            note: Some("Hero banner\nfinal export".into()),
+        })
+        .unwrap();
+    assert_eq!(noop.revision, saved_image.revision);
+
+    // Reject stale revisions, oversized notes, and control characters.
+    assert_eq!(
+        storage
+            .update_clip_note(UpdateClipNote {
+                id: image_id.clone(),
+                expected_revision: "0".into(),
+                note: Some("stale".into()),
+            })
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(
+        storage
+            .update_clip_note(UpdateClipNote {
+                id: text_id.clone(),
+                expected_revision: "0".into(),
+                note: Some("a".repeat(MAX_CLIP_NOTE_CHARS + 1)),
+            })
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidInput
+    );
+    assert_eq!(
+        storage
+            .update_clip_note(UpdateClipNote {
+                id: text_id.clone(),
+                expected_revision: "0".into(),
+                note: Some("bad\0note".into()),
+            })
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidInput
+    );
+
+    // Search finds the image by its note text (plain and regex).
+    let found = storage.history(query("Hero banner")).unwrap();
+    assert_eq!(found.total, 1);
+    assert_eq!(found.items[0].id, image_id);
+    assert_eq!(
+        found.items[0].note.as_deref(),
+        Some("Hero banner\nfinal export")
+    );
+
+    // Copying to a collection preserves the note.
+    let collection = storage
+        .create_collection(CreateCollection {
+            name: "Assets".into(),
+        })
+        .unwrap();
+    let copied = storage
+        .transfer_clip(TransferClip {
+            id: image_id.clone(),
+            expected_revision: saved_image.revision.clone(),
+            collection_id: Some(collection.id),
+            mode: TransferMode::Copy,
+        })
+        .unwrap();
+    let copied_page = storage
+        .history(HistoryQuery {
+            query: "final export".into(),
+            regex: false,
+            kind: Some(ClipKind::Image),
+            pinned_only: false,
+            collection_id: copied.collection_id,
+            offset: 0,
+            expected_revision: None,
+        })
+        .unwrap();
+    assert_eq!(copied_page.total, 1);
+    assert_eq!(copied_page.items[0].id, copied.id);
+    assert_eq!(
+        copied_page.items[0].note.as_deref(),
+        Some("Hero banner\nfinal export")
+    );
+
+    // Clearing the note with whitespace stores NULL.
+    let cleared = storage
+        .update_clip_note(UpdateClipNote {
+            id: image_id.clone(),
+            expected_revision: saved_image.revision,
+            note: Some("   \n ".into()),
+        })
+        .unwrap();
+    assert!(cleared.note.is_none());
+    assert_eq!(cleared.revision, "2");
+
+    // Verify v23 -> v24 migration adds note column cleanly.
+    drop(storage);
+    let legacy = Connection::open(&path).unwrap();
+    legacy
+        .execute_batch(
+            "DROP TRIGGER replica_clips_UPDATE; ALTER TABLE clips DROP COLUMN note; PRAGMA user_version=23;",
+        )
+        .unwrap();
+    drop(legacy);
+
+    let storage = Storage::open(&path).unwrap();
+    let migrated = storage.history(query("")).unwrap();
+    assert_eq!(migrated.total, 3);
+    assert!(migrated.items.iter().all(|item| item.note.is_none()));
 }

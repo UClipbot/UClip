@@ -364,7 +364,9 @@ async fn activate(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppE
     drop(transition);
 
     // Metadata becomes interactive without waiting for image decoding.
-    let slots = core.quick_paste_slots(preferences.include_pinned).await;
+    let slots = core
+        .quick_paste_slots(preferences.include_pinned, preferences.item_count)
+        .await;
     let thumbs = {
         let mut sessions = state.session.lock().map_err(|_| unavailable())?;
         let Some(session) = sessions.as_mut().filter(|s| s.view.token == token) else {

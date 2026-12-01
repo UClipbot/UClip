@@ -57,10 +57,15 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         assert result['ok'], result
         return result['value']
 
-    def set_quick(binding, pinned=False):
+    def set_quick(binding, pinned=False, item_count=None):
         prefs = action('quick_paste_settings')['preferences']
         return invoke('update_quick_paste_settings', {
-            'request': {'shortcut': binding, 'includePinned': pinned, 'expectedRevision': prefs['revision']}
+            'request': {
+                'shortcut': binding,
+                'includePinned': pinned,
+                'itemCount': prefs['itemCount'] if item_count is None else item_count,
+                'expectedRevision': prefs['revision'],
+            }
         })
 
     def popup(chord, count=5, at_edge=True):

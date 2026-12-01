@@ -44,6 +44,8 @@ pub struct ArchiveClip {
     pub pinned: bool,
     #[serde(default)]
     pub deleted: bool,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 const MAX_TIMESTAMP: i64 = 8_640_000_000_000_000;
@@ -187,10 +189,10 @@ pub fn export_history(
     // Sort only IDs; keep at most one clipboard payload in memory.
     let mut ids = tx.prepare(&format!("SELECT id FROM clips ORDER BY {order},id DESC"))?;
     let mut clips = tx.prepare_cached(
-        "SELECT kind,text,data,width,height,
-             (SELECT id FROM collections WHERE id=clips.collection),
-             captured_at,last_used_at,source_app,origin='manual',pinned,deleted
-         FROM clips WHERE id=?1",
+        "SELECT c.kind,c.text,coalesce(b.data,c.data),c.width,c.height,
+             (SELECT id FROM collections WHERE id=c.collection),
+             c.captured_at,c.last_used_at,c.source_app,c.origin='manual',c.pinned,c.deleted,c.note
+         FROM clips c LEFT JOIN clip_blobs b ON b.id=c.id WHERE c.id=?1",
     )?;
     let mut rows = ids.query([])?;
     while let Some(row) = rows.next()? {
@@ -233,6 +235,7 @@ pub fn export_history(
                 manual: entry.get(9)?,
                 pinned: entry.get(10)?,
                 deleted: entry.get(11)?,
+                note: entry.get(12)?,
             },
             payload,
         ))?;
@@ -441,6 +444,7 @@ fn insert_clip(
     let source_app = clip.source_app.as_deref().filter(|name| {
         !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
     });
+    let note = crate::history::normalize_note(clip.note.as_deref())?;
     let (kind, text, data, width, height, count) = match payload {
         ClipPayload::Text(text) => ("text", Cow::Borrowed(text.as_str()), &[][..], None, None, 0),
         ClipPayload::Files(paths) => (
@@ -468,13 +472,14 @@ fn insert_clip(
     };
     tx.execute(
         "INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,origin,pinned,deleted,collection,
-         captured_at,last_used_at,sequence,revision,source_app)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,
-            (SELECT revision+1 FROM history_meta WHERE singleton=1),0,?15)",
-        params![id, kind, text.as_ref(), data, width, height, count, payload.fingerprint(),
+         captured_at,last_used_at,sequence,revision,source_app,note)
+         VALUES(?1,?2,?3,X'',?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,
+            (SELECT revision+1 FROM history_meta WHERE singleton=1),0,?14,?15)",
+        params![id, kind, text.as_ref(), width, height, count, payload.fingerprint(),
             if clip.manual { "manual" } else { "capture" }, clip.pinned, clip.deleted, collection,
-            clip.captured_at, clip.last_used_at, source_app],
+            clip.captured_at, clip.last_used_at, source_app, note],
     )?;
+    crate::history::set_clip_blob(tx, id, data)?;
     changed(tx, revision)?;
     Ok(kind)
 }

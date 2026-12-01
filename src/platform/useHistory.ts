@@ -3,10 +3,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { safeError } from './client';
 import { useClipDetail } from './useClipDetail';
+import { HISTORY_BATCH, MAX_CACHED_ROWS, missingWindow, type HistoryRange } from './historyWindow';
 import { omitHistoryRows } from './selection';
 import type {
   ChangeClipDeletion,
   ChangeClipPin,
+  ClipNoteSnapshot,
   ClipPinSnapshot,
   DeduplicationSnapshot,
   ClipDeletionBatch,
@@ -29,14 +31,13 @@ import type {
   TransferClip,
   ClipTransferSnapshot,
   UpdateCapturePolicy,
+  UpdateClipNote,
 } from '../generated/contracts';
 import type { Clip, ClipType } from '../demo/clips';
 
-const HISTORY_BATCH = 100;
-const MAX_CACHED_ROWS = 4000;
 let historySequence = 0;
 
-export type HistoryRange = { start: number; end: number };
+export type { HistoryRange };
 const EMPTY_RANGE: HistoryRange = { start: 0, end: 0 };
 
 type HistorySnapshot = {
@@ -56,13 +57,6 @@ type HistoryDeletion = {
   positions: ReadonlyMap<string, number>;
 };
 
-function firstMissing(snapshot: HistorySnapshot, range: HistoryRange) {
-  for (let index = range.start; index < Math.min(range.end, snapshot.total); index++) {
-    if (!snapshot.rows.has(index)) return Math.floor(index / HISTORY_BATCH) * HISTORY_BATCH;
-  }
-  return undefined;
-}
-
 function cacheRows(
   existing: HistorySnapshot['rows'] | undefined,
   page: HistoryPage,
@@ -77,13 +71,13 @@ function cacheRows(
       .sort((a, b) => Math.abs(b - center) - Math.abs(a - center));
     for (const index of evictable.slice(0, rows.size - MAX_CACHED_ROWS)) rows.delete(index);
   }
-  return rows;
+  return new Map([...rows].sort(([a], [b]) => a - b));
 }
 
 async function readHistory(
   request: HistoryQuery,
   trash: boolean,
-  searchSequence: number,
+  searchSequence?: number,
   count?: number,
   onFirstPage?: (page: HistoryPage) => void,
 ) {
@@ -135,6 +129,7 @@ export function useHistory(
   const [collections, setCollections] = useState<CollectionsSnapshot | null>(null);
   const [range, setRange] = useState({ scope: queryScope, ...EMPTY_RANGE });
   const [queryEpoch, setQueryEpoch] = useState(0);
+  const [windowIdleTick, setWindowIdleTick] = useState(0);
   const [failure, setFailure] = useState<{ key: string; message: string }>();
   const [statusError, setStatusError] = useState('');
   const { detail, detailError } = useClipDetail(native, previewId);
@@ -147,20 +142,31 @@ export function useHistory(
   const mutation = useRef(false);
   const mounted = useRef(true);
   const cache = useRef(new Map<string, string>());
+  const baseClipCache = useRef(
+    new WeakMap<HistoryPage['items'][number], { locale: string; trash: boolean; clip: Clip }>(),
+  );
+  const rangeRef = useRef({ scope: queryScope, ...EMPTY_RANGE });
+  const requestKeyRef = useRef('');
+  const windowFetchRef = useRef<{ key: string; token: number } | null>(null);
+  const windowTokenRef = useRef(0);
   const historyRevision = status?.historyRevision;
   const requestKey = JSON.stringify([queryScope, visit.id, historyRevision, queryEpoch]);
   const matching = result?.scope === queryScope ? result : undefined;
+  const sameVisit = matching?.visit === visit.id;
   const fresh = matching?.key === requestKey ? matching : undefined;
   const current = fresh?.partial ? undefined : fresh;
+  requestKeyRef.current = requestKey;
   const queryRange = range.scope === queryScope ? range : EMPTY_RANGE;
-  const windowOffset = current ? firstMissing(current, queryRange) : undefined;
-  const refreshing = !current && matching?.visit === visit.id && !matching.partial;
-  const refreshStart = refreshing ? queryRange.start : 0;
-  const refreshEnd = refreshing ? queryRange.end : 0;
+  const windowTarget = current ? missingWindow(current.rows, current.total, queryRange) : undefined;
+  const { offset: windowOffset, count: windowCount } = windowTarget ?? {};
+  const refreshing = !current && sameVisit && !matching.partial;
   const streamFirstPage = !!query && !refreshing;
-  const loadKey = JSON.stringify([requestKey, windowOffset]);
+  const loadKey = JSON.stringify([requestKey, windowOffset, windowCount]);
+  const loadKeyRef = useRef(loadKey);
+  loadKeyRef.current = loadKey;
   const queryError = failure?.key === loadKey ? failure.message : '';
   const pending = native && !settingsOnly && (mutating || (!fresh && !queryError));
+  const loadingWindow = !!windowTarget && !pending && !queryError;
   const page = matching ?? (!queryError && result?.filters === filterScope ? result : undefined);
   // Keep confirmed removals hidden while the viewport still displays an older snapshot.
   const removedPositions =
@@ -171,7 +177,15 @@ export function useHistory(
       : undefined;
   const displayedScope = page?.scope ?? queryScope;
   const requestRange = useCallback(
-    ({ start, end }: HistoryRange) => setRange({ scope: displayedScope, start, end }),
+    ({ start, end }: HistoryRange) => {
+      const next = { scope: displayedScope, start, end };
+      rangeRef.current = next;
+      setRange((previous) =>
+        previous.scope === next.scope && previous.start === next.start && previous.end === next.end
+          ? previous
+          : next,
+      );
+    },
     [displayedScope],
   );
   const snapshotKey = result?.key;
@@ -239,30 +253,12 @@ export function useHistory(
     };
   }, [native, refresh]);
   useEffect(() => {
-    if (
-      !native ||
-      settingsOnly ||
-      mutating ||
-      queryError ||
-      (current && windowOffset === undefined)
-    )
-      return;
+    if (!native || settingsOnly || mutating || queryError || current) return;
     let active = true;
     let finished = false;
     const load = async () => {
-      const sequence = current?.sequence ?? nextHistorySequence();
+      const sequence = nextHistorySequence();
       try {
-        if (current && windowOffset !== undefined) {
-          const next = await readHistory(
-            { ...queryFields, offset: windowOffset, expectedRevision: current.revision },
-            trash,
-            sequence,
-            Math.min(HISTORY_BATCH, current.total - windowOffset),
-          );
-          if (!next.items.length) throw safeError({ code: 'conflict' });
-          if (active) setResult({ ...current, rows: cacheRows(current.rows, next, windowOffset) });
-          return;
-        }
         const head = await readHistory(
           { ...queryFields, offset: 0, expectedRevision: null },
           trash,
@@ -290,13 +286,15 @@ export function useHistory(
         let rows = cacheRows(undefined, head, 0);
         // Refresh the region being read together with the new total, so a
         // recently captured record does not displace the reader's anchor.
+        const latestRange = rangeRef.current.scope === queryScope ? rangeRef.current : EMPTY_RANGE;
         if (
-          refreshEnd > refreshStart &&
-          refreshEnd > head.items.length &&
+          refreshing &&
+          latestRange.end > latestRange.start &&
+          latestRange.end > head.items.length &&
           head.total > head.items.length
         ) {
-          const span = Math.min(1000, refreshEnd - refreshStart);
-          const offset = Math.max(0, Math.min(refreshStart, head.total - span));
+          const span = Math.min(1000, latestRange.end - latestRange.start);
+          const offset = Math.max(0, Math.min(latestRange.start, head.total - span));
           const count = Math.min(span, head.total - offset);
           if (count > 0 && offset + count > head.items.length) {
             const next = await readHistory(
@@ -328,20 +326,16 @@ export function useHistory(
         if (reason.code === 'conflict') void refresh();
       }
     };
-    const timer = current ? setTimeout(() => void load(), 40) : undefined;
-    if (!current) void load();
+    void load();
     return () => {
       active = false;
-      clearTimeout(timer);
     };
   }, [
     native,
     trash,
     current,
     filterScope,
-    windowOffset,
-    refreshStart,
-    refreshEnd,
+    refreshing,
     mutating,
     queryError,
     queryFields,
@@ -354,7 +348,83 @@ export function useHistory(
     visit.id,
   ]);
   useEffect(() => {
-    if (!native || !page || trash || mutating || !visibleImages.length) return;
+    if (
+      !native ||
+      settingsOnly ||
+      mutating ||
+      queryError ||
+      !current ||
+      windowOffset === undefined ||
+      windowCount === undefined
+    )
+      return;
+    // Keep at most one non-search window read in flight so fast scrollbar drags stream
+    // immediately without piling up stale requests or waiting on a debounce timer.
+    if (windowFetchRef.current?.key === requestKey && !queryFields.query) return;
+    const token = ++windowTokenRef.current;
+    windowFetchRef.current = { key: requestKey, token };
+    const sequence = queryFields.query ? nextHistorySequence() : undefined;
+    const offset = windowOffset;
+    const count = windowCount;
+    void (async () => {
+      try {
+        const next = await readHistory(
+          { ...queryFields, offset, expectedRevision: current.revision },
+          trash,
+          sequence,
+          count,
+        );
+        if (windowFetchRef.current?.token === token) windowFetchRef.current = null;
+        if (!mounted.current || requestKeyRef.current !== requestKey) return;
+        if (windowTokenRef.current !== token && queryFields.query) return;
+        if (
+          !next.items.length ||
+          (next.items.length < count && offset + next.items.length < current.total)
+        )
+          throw safeError({ code: 'conflict' });
+        setResult((previous) =>
+          previous?.key === requestKey
+            ? { ...previous, rows: cacheRows(previous.rows, next, offset) }
+            : previous,
+        );
+      } catch (error) {
+        if (windowFetchRef.current?.token === token) windowFetchRef.current = null;
+        if (
+          !mounted.current ||
+          mutation.current ||
+          requestKeyRef.current !== requestKey ||
+          windowTokenRef.current !== token
+        )
+          return;
+        const reason = safeError(error);
+        if (reason.code === 'conflict') {
+          setFailure({ key: loadKey, message: reason.message });
+          void refresh();
+        } else if (loadKeyRef.current !== loadKey) {
+          // User already scrolled to another uncached window while this read failed; wake up and load it.
+          setWindowIdleTick((tick) => tick + 1);
+        } else {
+          setFailure({ key: loadKey, message: reason.message });
+        }
+      }
+    })();
+  }, [
+    native,
+    settingsOnly,
+    mutating,
+    queryError,
+    current,
+    windowOffset,
+    windowCount,
+    windowIdleTick,
+    queryFields,
+    trash,
+    requestKey,
+    loadKey,
+    refresh,
+  ]);
+  useEffect(() => {
+    if (!native || !page || trash || mutating || loadingWindow || !visibleImages.length) return;
     let active = true;
     void (async () => {
       for (const id of visibleImages) {
@@ -376,7 +446,7 @@ export function useHistory(
     return () => {
       active = false;
     };
-  }, [native, page, trash, mutating, visibleImages]);
+  }, [native, page, trash, mutating, loadingWindow, visibleImages]);
   async function updatePolicy(request: UpdateCapturePolicy) {
     if (mutation.current) throw safeError({ code: 'busy' });
     mutation.current = true;
@@ -442,6 +512,24 @@ export function useHistory(
       }
     }
   }
+  async function changeDeletion(request: ChangeClipDeletion, position?: number) {
+    if (mutation.current) throw safeError({ code: 'busy' });
+    const deletion =
+      position !== undefined && page
+        ? {
+            key: page.key,
+            revision: page.revision,
+            positions: new Map([[request.id, position]]),
+          }
+        : undefined;
+    if (deletion) setHistoryDeletion(deletion);
+    try {
+      return await mutateHistory<ClipDeletionSnapshot>('change_clip_deletion', request);
+    } catch (error) {
+      if (deletion) setHistoryDeletion((current) => (current === deletion ? undefined : current));
+      throw error;
+    }
+  }
   async function changeDeletions(
     request: ChangeClipDeletion[],
     positions?: ReadonlyMap<string, number>,
@@ -469,45 +557,58 @@ export function useHistory(
     }
   }
   const locale = getLocale();
+  const mapBaseItem = useCallback(
+    (item: HistoryPage['items'][number]): Clip => {
+      const cached = baseClipCache.current.get(item);
+      if (cached && cached.locale === locale && cached.trash === trash) return cached.clip;
+      const clip: Clip = {
+        id: item.id,
+        revision: item.revision,
+        savedAt: item.capturedAt,
+        matchRanges: item.matchRanges,
+        native: true,
+        type: item.kind === 'files' ? 'file' : item.kind,
+        title: item.kind === 'files' ? item.preview : '',
+        content:
+          item.kind === 'image'
+            ? t('image_0_1', { 0: item.width ?? 0, 1: item.height ?? 0 })
+            : item.preview,
+        source: item.manual ? t('manually_created') : (item.sourceApp ?? t('unknown_source')),
+        time: formatHistoryTime(Number(item.capturedAt)),
+        day: formatHistoryDate(Number(item.capturedAt)),
+        pinned: item.pinned,
+        deleted: trash,
+        collection: null,
+        collectionId: item.collectionId ?? undefined,
+        size:
+          item.kind === 'image'
+            ? `${item.width} × ${item.height}`
+            : item.kind === 'files'
+              ? t('0_items', { 0: item.fileCount })
+              : undefined,
+        note: item.note ?? undefined,
+      };
+      baseClipCache.current.set(item, { locale, trash, clip });
+      return clip;
+    },
+    [trash, locale],
+  );
   const mapItem = useCallback(
-    (item: HistoryPage['items'][number]): Clip => ({
-      id: item.id,
-      revision: item.revision,
-      savedAt: item.capturedAt,
-      matchRanges: item.matchRanges,
-      native: true,
-      type: item.kind === 'files' ? 'file' : item.kind,
-      title: item.kind === 'files' ? item.preview : '',
-      content:
-        item.kind === 'image'
-          ? t('image_0_1', { 0: item.width ?? 0, 1: item.height ?? 0 })
-          : item.preview,
-      source: item.manual ? t('manually_created') : (item.sourceApp ?? t('unknown_source')),
-      time: formatHistoryTime(Number(item.capturedAt)),
-      day: formatHistoryDate(Number(item.capturedAt)),
-      pinned: item.pinned,
-      deleted: trash,
-      collection: null,
-      collectionId: item.collectionId ?? undefined,
-      size:
-        item.kind === 'image'
-          ? `${item.width} × ${item.height}`
-          : item.kind === 'files'
-            ? t('0_items', { 0: item.fileCount })
-            : undefined,
-      image: trash ? undefined : thumbnails[item.id],
-    }),
-    [trash, thumbnails, locale],
+    (item: HistoryPage['items'][number]): Clip => {
+      const base = mapBaseItem(item);
+      if (trash || item.kind !== 'image') return base;
+      const image = thumbnails[item.id];
+      return image ? { ...base, image } : base;
+    },
+    [mapBaseItem, trash, thumbnails],
   );
-  const cachedItems = useMemo(
-    () =>
-      new Map(
-        [...(page?.rows ?? [])]
-          .sort(([a], [b]) => a - b)
-          .map(([index, item]) => [index, mapItem(item)]),
-      ),
-    [page, mapItem],
-  );
+  const cachedItems = useMemo(() => {
+    const mapped = new Map<number, Clip>();
+    if (page) {
+      for (const [index, item] of page.rows) mapped.set(index, mapItem(item));
+    }
+    return mapped;
+  }, [page, mapItem]);
   const { rows: itemsByPosition, total } = useMemo(
     () =>
       removedPositions
@@ -522,7 +623,7 @@ export function useHistory(
     const window = await readHistory(
       { ...queryFields, offset: start, expectedRevision: current.revision },
       trash,
-      current.sequence,
+      undefined,
       count,
     );
     return window.items.map(mapItem);
@@ -534,12 +635,14 @@ export function useHistory(
     itemsByPosition,
     displayedScope,
     hasSnapshot: !!page,
+    // Rows for this visit remain usable while a newer history revision loads.
+    rowsReady: !mutating && sameVisit,
     partial: !!page?.partial,
     pending,
     counting: !!fresh?.partial && !queryError,
     error: current ? '' : queryError,
     moreError: current ? queryError : '',
-    loadingWindow: windowOffset !== undefined && !pending && !queryError,
+    loadingWindow,
     requestRange,
     readRange,
     retryMore: () => setFailure(undefined),
@@ -553,8 +656,7 @@ export function useHistory(
       ? `${page?.revision}:${removedPositions.size}`
       : page?.revision,
     updatePolicy,
-    changeDeletion: (request: ChangeClipDeletion) =>
-      mutateHistory<ClipDeletionSnapshot>('change_clip_deletion', request),
+    changeDeletion,
     changeDeletions,
     savingDeletions: !!historyDeletion && mutating,
     createCollection: (name: string) =>
@@ -572,6 +674,8 @@ export function useHistory(
       mutateHistory<ClipTransferBatch>('transfer_clips', request),
     changePin: (request: ChangeClipPin) =>
       mutateHistory<ClipPinSnapshot>('change_clip_pin', request),
+    updateNote: (request: UpdateClipNote) =>
+      mutateHistory<ClipNoteSnapshot>('update_clip_note', request),
     deduplicatePinned: (expectedRevision: string) =>
       mutateHistory<DeduplicationSnapshot>('deduplicate_pinned', { expectedRevision }),
     purgeTrash: (request: PurgeTrash) => mutateHistory<number>('purge_trash', request),

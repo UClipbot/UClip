@@ -216,6 +216,7 @@ pub struct HistoryQuery {
 pub struct HistoryItem {
     pub manual: bool,
     pub source_app: Option<String>,
+    pub note: Option<String>,
     pub pinned: bool,
     pub collection_id: Option<String>,
     pub id: String,
@@ -266,6 +267,22 @@ pub enum EditableContent {
 pub struct EditClip {
     pub clip: ClipVersion,
     pub content: EditableContent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateClipNote {
+    pub id: String,
+    pub expected_revision: String,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipNoteSnapshot {
+    pub id: String,
+    pub revision: String,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -484,11 +501,18 @@ pub struct HardwareAcceleration {
     pub enabled_at_startup: bool,
 }
 
+pub const QUICK_PASTE_MIN_ITEMS: u32 = 3;
+pub const QUICK_PASTE_MAX_ITEMS: u32 = 9;
+pub const QUICK_PASTE_DEFAULT_ITEMS: u32 = 5;
+pub const MAX_CLIP_NOTE_CHARS: usize = 500;
+pub const MAX_CLIP_NOTE_BYTES: usize = 2000;
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickPastePreferences {
     pub shortcut: Option<String>,
     pub include_pinned: bool,
+    pub item_count: u32,
     pub revision: String,
 }
 
@@ -497,6 +521,7 @@ pub struct QuickPastePreferences {
 pub struct UpdateQuickPastePreferences {
     pub shortcut: Option<String>,
     pub include_pinned: bool,
+    pub item_count: u32,
     pub expected_revision: String,
 }
 
@@ -553,6 +578,8 @@ pub struct HoverPreviewRequest {
     pub id: String,
     pub kind: ClipKind,
     pub source: String,
+    #[serde(default)]
+    pub note: Option<String>,
     pub saved_at: String,
     pub size: Option<String>,
     pub anchor: PreviewAnchor,

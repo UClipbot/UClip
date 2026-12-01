@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+import argparse
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from urllib.parse import urlsplit
+import warnings
+
+
+def main():
+    parser = argparse.ArgumentParser(description="通过 WebDAV 同步 UClip 剪贴板历史。")
+    parser.add_argument("--configure", action="store_true", help="重新输入 WebDAV 连接信息")
+    setup = parser.add_mutually_exclusive_group()
+    setup.add_argument("--join", action="store_true", help="加入已有的 UClip 同步组（首次运行的默认行为）")
+    setup.add_argument("--create", action="store_true", help="创建一个新的 UClip 同步组")
+    parser.add_argument(
+        "--data-dir", type=Path,
+        help="指定独立历史库（默认使用 uclip list 打开的库）",
+    )
+    args = parser.parse_args()
+    binary = shutil.which("uclip")
+    if binary is None:
+        parser.exit(1, "找不到 uclip 命令。\n")
+    command = [binary]
+    if args.data_dir is not None:
+        command.extend(["--data-dir", str(args.data_dir.expanduser().absolute())])
+
+    status = subprocess.run([*command, "sync", "status"], capture_output=True, text=True)
+    if status.returncode == 3:
+        settings = {}
+    else:
+        if status.returncode != 0:
+            print(status.stderr, end="", file=sys.stderr)
+            return status.returncode
+        settings = json.loads(status.stdout)
+
+    paired = settings.get("paired", False)
+    if paired and (args.join or args.create):
+        parser.error("此历史库已加入同步组。请用 --data-dir 为另一同步组指定独立目录。")
+    remote = settings.get("remote") or {}
+    if (not paired or args.configure or remote.get("kind") != "webdav") and not sys.stdin.isatty():
+        parser.error("首次配置或更改连接信息时，请在交互式终端运行。")
+
+    if not paired:
+        action = "create" if args.create else "join"
+        code = None
+        if action == "join":
+            code = getpass.getpass("UClip sync code（长密钥或 8 位配对码）： ").strip()
+            if not re.fullmatch(r"uclip1-[A-Za-z0-9_-]{43}|[0-9]{8}", code):
+                parser.error("请输入原设备上 uclip sync code 输出的长密钥，或桌面端生成的 8 位配对码。")
+        result = subprocess.run([*command, "sync", action], input=code, text=True,
+                                stdout=subprocess.PIPE, check=True)
+        remote = json.loads(result.stdout).get("remote") or {}
+        subprocess.run([*command, "sync", "lan", "false"], stdout=subprocess.DEVNULL, check=True)
+
+    if args.configure or remote.get("kind") != "webdav":
+        url = input("WebDAV HTTPS 地址： ").strip()
+        try:
+            endpoint = urlsplit(url)
+            valid = endpoint.scheme == "https" and endpoint.hostname and endpoint.username is None
+        except ValueError:
+            valid = False
+        if not valid or "?" in url or "#" in url:
+            parser.error("请输入完整的 WebDAV HTTPS 地址，例如 https://example.org/dav/。")
+        username = input("WebDAV 用户名： ")
+        password = getpass.getpass("WebDAV 密码： ")
+
+        profile = json.dumps({"kind": "webdav", "url": url, "username": username, "password": password})
+        subprocess.run([*command, "sync", "remote"], input=profile, text=True,
+                       stdout=subprocess.DEVNULL, check=True)
+
+    os.execv(binary, [*command, "serve"])
+
+
+if __name__ == "__main__":
+    warnings.simplefilter("error", getpass.GetPassWarning)
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (EOFError, getpass.GetPassWarning):
+        sys.exit("配置输入已中断。")

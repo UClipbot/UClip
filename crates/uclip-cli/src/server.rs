@@ -2,7 +2,8 @@ use std::{io, path::Path, time::Duration};
 
 use clap::Subcommand;
 use uclip_core::{
-    AppError, CoreService, ErrorCode, SyncJoinMode, SyncRemoteInput, SyncStatus, UpdateSync,
+    AppError, CoreService, ErrorCode, SyncJoinMode, SyncRemoteInput, SyncRemoteProgress,
+    SyncStatus, UpdateSync,
 };
 use uclip_runtime::sync::{is_pairing_code, SyncService};
 
@@ -103,6 +104,38 @@ fn report(
     )
 }
 
+fn report_remote_progress(
+    previous: Option<&SyncStatus>,
+    status: &SyncStatus,
+    saw_transfer: &mut bool,
+) {
+    if let Some(progress) = status.remote_progress {
+        *saw_transfer |= matches!(
+            progress,
+            SyncRemoteProgress::Downloading { .. } | SyncRemoteProgress::Uploading { .. }
+        );
+        let first_sync = status.remote_last_sync.is_none() && status.remote_error.is_none();
+        if (*saw_transfer || first_sync)
+            && previous.and_then(|last| last.remote_progress) != Some(progress)
+        {
+            crate::i18n::sync_remote_progress(progress);
+        }
+        return;
+    }
+
+    if let Some(records) = status.remote_synced_records {
+        let completed = previous.and_then(|last| last.remote_last_sync.as_deref())
+            != status.remote_last_sync.as_deref();
+        let changed = previous.is_none_or(|last| {
+            last.remote_synced_records != Some(records) || last.remote_error.is_some()
+        });
+        if completed && (*saw_transfer || changed) {
+            crate::i18n::sync_remote_complete(records);
+        }
+    }
+    *saw_transfer = false;
+}
+
 pub async fn serve(core: &CoreService, directory: &Path) -> Result<(), AppError> {
     let service = match SyncService::start(core.clone(), directory) {
         Ok(service) => service,
@@ -131,7 +164,7 @@ async fn serve_until_signal(service: &SyncService) -> Result<(), AppError> {
     });
     #[cfg(not(unix))]
     let mut stop = interrupt.as_mut();
-    let initial = service.status()?;
+    let initial = service.live_status()?;
     if !initial.paired || (!initial.lan_enabled && initial.remote.is_none()) {
         crate::i18n::notice(messages::SYNC_SETUP_REQUIRED);
         return Err(crate::invalid());
@@ -142,18 +175,22 @@ async fn serve_until_signal(service: &SyncService) -> Result<(), AppError> {
         }
     }
     crate::i18n::notice(messages::SYNC_STARTED);
-    let mut previous = None;
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    let mut previous: Option<SyncStatus> = None;
+    let mut saw_transfer = false;
+    let mut interval = tokio::time::interval(Duration::from_millis(250));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             signal = stop.as_mut() => return signal.map_err(|_| crate::unavailable()),
             _ = interval.tick() => {
-                let current = report(&service.status()?);
-                if previous.as_ref() != Some(&current) {
+                let status = service.live_status()?;
+                let current = report(&status);
+                if previous.as_ref().map(report) != Some(current) {
                     let (role, peers, lan, remote) = current;
                     crate::i18n::sync_status(role, peers, lan, remote);
-                    previous = Some(current);
                 }
+                report_remote_progress(previous.as_ref(), &status, &mut saw_transfer);
+                previous = Some(status);
             }
         }
     }

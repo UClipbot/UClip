@@ -6,6 +6,7 @@ import {
   cancelQuickPaste,
   expandQuickPaste,
   onQuickPasteChanged,
+  quickPasteDigitSlot,
   readQuickPaste,
   selectQuickPaste,
 } from '../platform/quickPaste';
@@ -118,10 +119,9 @@ export function QuickPasteWindow() {
         if (!event.repeat) void act(session, () => expandQuickPaste(session.token));
         return;
       }
-      const digit = /^(?:Digit|Numpad)([1-5])$/.exec(event.code);
-      if (!digit) return;
+      const slot = quickPasteDigitSlot(event.code);
+      if (slot === null) return;
       event.preventDefault();
-      const slot = Number(digit[1]) - 1;
       if (!event.repeat && !session.loading && !session.result && session.items[slot]) {
         void act(session, () => selectQuickPaste(session.token, slot));
       }

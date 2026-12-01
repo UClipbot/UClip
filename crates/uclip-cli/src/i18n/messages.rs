@@ -33,6 +33,12 @@ pub const SYNC_SETUP_REQUIRED: Message = (
     "请先运行 'uclip sync create' 或 'uclip sync join' 配置同步组",
 );
 pub const SYNC_STARTED: Message = ("synchronization service started", "同步服务已启动");
+pub const SYNC_REMOTE_QUEUED: Message = ("remote sync queued", "远端同步已排队");
+pub const SYNC_REMOTE_CONNECTING: Message = ("connecting to remote storage", "正在连接远端存储");
+pub const SYNC_REMOTE_CHECKING: Message = ("checking remote records", "正在检查远端记录");
+pub const SYNC_REMOTE_DOWNLOADING: Message = ("downloading from remote storage", "正在从远端下载");
+pub const SYNC_REMOTE_UPLOADING: Message = ("uploading to remote storage", "正在上传到远端");
+pub const SYNC_REMOTE_FINALIZING: Message = ("finalizing remote sync", "正在完成远端同步");
 pub const DATA_DIR: Message = (
     "Explicit UClip library directory (also supported via UCLIP_DATA_DIR).",
     "显式指定 UClip 数据库目录。也可使用 UCLIP_DATA_DIR。",

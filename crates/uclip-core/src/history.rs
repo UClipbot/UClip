@@ -11,9 +11,11 @@ use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     path::Path,
+    str,
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[derive(Debug)]
 pub struct QuickPasteSlot {
     pub id: String,
     pub revision: String,
@@ -26,6 +28,8 @@ pub const MAX_HISTORY_ITEMS_PER_TAB: u32 = 30_000;
 pub const MAX_HISTORY_ITEMS: u32 =
     MAX_HISTORY_ITEMS_PER_TAB * (crate::collections::MAX_COLLECTIONS + 1);
 pub const PAGE_SIZE: usize = 25;
+const HISTORY_PREVIEW_CHARS: usize = 300;
+const HISTORY_PREVIEW_BYTES: usize = HISTORY_PREVIEW_CHARS * 4;
 pub(crate) const MAX_TRASH_ITEMS: u32 = MAX_HISTORY_ITEMS_PER_TAB;
 const MAX_FULL_HISTORY_RESPONSE_BYTES: i64 = 128 * 1024 * 1024;
 pub(crate) const MAX_LOCAL_HISTORY_BYTES: i64 = 128 * 1024 * 1024;
@@ -303,16 +307,20 @@ impl Storage {
             [],
             |r| r.get(0),
         )?;
+        let is_new = existing.is_none();
         let id = existing.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let previous_bytes = history_payload_bytes(&tx)?;
         let revision: i64 = tx.query_row(
             "INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,captured_at,sequence,origin,collection,revision,source_app)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0,?13)
+             VALUES(?1,?2,?3,X'',?4,?5,?6,?7,?8,?9,?10,?11,0,?12)
              ON CONFLICT(id) DO UPDATE SET captured_at=excluded.captured_at,sequence=excluded.sequence,revision=clips.revision+1,source_app=excluded.source_app
              RETURNING revision",
-            params![id, kind_name(kind), text, data, width, height, count, fingerprint, now(), sequence, if captured {"capture"} else {"manual"}, collection_id, source_app],
+            params![id, kind_name(kind), text, width, height, count, fingerprint, now(), sequence, if captured {"capture"} else {"manual"}, collection_id, source_app],
             |row| row.get(0),
         )?;
+        if is_new {
+            set_clip_blob(&tx, &id, &data)?;
+        }
         if let Some(collection) = collection_id.as_deref() {
             ensure_tab_capacity(&tx, policy.max_items, Some(collection))?;
         }
@@ -382,7 +390,8 @@ impl Storage {
             .into_iter()
             .map(|item| {
                 let size: i64 = snapshot.query_row(
-                    "SELECT length(CAST(text AS BLOB))+length(data) FROM clips WHERE id=?1",
+                    "SELECT length(CAST(c.text AS BLOB))+length(c.data)+coalesce((SELECT length(b.data) FROM clip_blobs b WHERE b.id=c.id),0)
+                     FROM clips c WHERE c.id=?1",
                     [&item.id],
                     |row| row.get(0),
                 )?;
@@ -469,8 +478,18 @@ impl Storage {
         } else {
             ""
         };
+        let text_column = if matcher.is_none() {
+            // SQLite text substr stops at NUL. A byte prefix holds the first
+            // HISTORY_PREVIEW_CHARS UTF-8 characters, including embedded NULs.
+            Cow::Owned(format!(
+                "CASE WHEN kind='text' THEN substr(CAST(text AS BLOB),1,{HISTORY_PREVIEW_BYTES})
+                      WHEN kind='files' THEN text ELSE '' END"
+            ))
+        } else {
+            Cow::Borrowed("text")
+        };
         let mut statement = self.connection.prepare(&format!(
-            "SELECT id,kind,text,captured_at,last_used_at,width,height,file_count,revision,origin,pinned,collection,source_app
+            "SELECT id,kind,{text_column},captured_at,last_used_at,width,height,file_count,revision,origin,pinned,collection,source_app,note
              FROM clips WHERE {filter} ORDER BY pinned DESC,{order} DESC,id {paging}"
         ))?;
         let mut rows = statement.query(params_from_iter(&values))?;
@@ -496,10 +515,23 @@ impl Storage {
                 }
             }
             let kind = parse_kind(&row.get::<_, String>(1)?)?;
-            let text = row
+            let bytes = row
                 .get_ref(2)?
-                .as_str()
+                .as_bytes()
                 .map_err(|_| AppError::new(ErrorCode::Storage))?;
+            let text = match str::from_utf8(bytes) {
+                Err(error)
+                    if matcher.is_none()
+                        && kind == ClipKind::Text
+                        && bytes.len() == HISTORY_PREVIEW_BYTES
+                        && error.error_len().is_none() =>
+                {
+                    // The byte prefix can end partway through a later character.
+                    str::from_utf8(&bytes[..error.valid_up_to()])
+                }
+                result => result,
+            }
+            .map_err(|_| AppError::new(ErrorCode::Storage))?;
             let paths = (kind == ClipKind::Files)
                 .then(|| serde_json::from_str::<Vec<String>>(text))
                 .transpose()
@@ -513,10 +545,10 @@ impl Storage {
                 (_, Some(paths), true) => Cow::Owned(paths.join("\n")),
                 _ => Cow::Borrowed(text),
             };
-            if matcher
-                .as_ref()
-                .is_some_and(|regex| !regex.is_match(&searchable))
-            {
+            let note: Option<String> = row.get(13)?;
+            if matcher.as_ref().is_some_and(|regex| {
+                !regex.is_match(&searchable) && !note.as_deref().is_some_and(|n| regex.is_match(n))
+            }) {
                 continue;
             }
             if matcher.is_none() || (total >= query.offset && items.len() < limit) {
@@ -534,16 +566,17 @@ impl Storage {
                         .collect::<Vec<_>>()
                         .join("、")
                         .chars()
-                        .take(300)
+                        .take(HISTORY_PREVIEW_CHARS)
                         .collect()
                 } else {
-                    searchable.chars().take(300).collect()
+                    searchable.chars().take(HISTORY_PREVIEW_CHARS).collect()
                 };
                 items.push(HistoryItem {
                     id: row.get(0)?,
                     kind,
                     manual: row.get::<_, String>(9)? == "manual",
                     source_app: row.get(12)?,
+                    note,
                     pinned: row.get(10)?,
                     collection_id: row.get(11)?,
                     match_ranges: matcher.as_ref().map_or_else(Vec::new, |regex| {
@@ -578,7 +611,14 @@ impl Storage {
             revision,
         })
     }
-    pub fn quick_paste_slots(&self, include_pinned: bool) -> Result<Vec<QuickPasteSlot>, AppError> {
+    pub fn quick_paste_slots(
+        &self,
+        include_pinned: bool,
+        limit: u32,
+    ) -> Result<Vec<QuickPasteSlot>, AppError> {
+        if !(crate::QUICK_PASTE_MIN_ITEMS..=crate::QUICK_PASTE_MAX_ITEMS).contains(&limit) {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
         let order = if crate::replica::enrolled(&self.connection)? {
             "captured_at"
         } else {
@@ -586,9 +626,9 @@ impl Storage {
         };
         let mut statement = self.connection.prepare(&format!(
             "SELECT id, revision, kind, CASE WHEN kind='text' THEN substr(text,1,300) ELSE '' END, file_count
-             FROM clips WHERE deleted=0 AND (?1 OR pinned=0) ORDER BY {order} DESC,id LIMIT 5",
+             FROM clips WHERE deleted=0 AND (?1 OR pinned=0) ORDER BY {order} DESC,id LIMIT ?2",
         ))?;
-        let slots = statement.query_map([include_pinned], |row| {
+        let slots = statement.query_map(params![include_pinned, limit], |row| {
             Ok(QuickPasteSlot {
                 id: row.get(0)?,
                 revision: row.get::<_, i64>(1)?.to_string(),
@@ -696,6 +736,54 @@ impl Storage {
         Ok(())
     }
 
+    pub fn update_clip_note(
+        &mut self,
+        request: crate::UpdateClipNote,
+    ) -> Result<crate::ClipNoteSnapshot, AppError> {
+        if uuid::Uuid::parse_str(&request.id).is_err() {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        let revision = mutation_revision(&request.expected_revision)?;
+        let note = normalize_note(request.note.as_deref())?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<(i64, Option<String>)> = tx
+            .query_row(
+                "SELECT revision,note FROM clips WHERE id=?1 AND deleted=0",
+                [&request.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (current_revision, existing_note) =
+            current.ok_or_else(|| AppError::new(ErrorCode::NotFound))?;
+        if current_revision != revision {
+            return Err(AppError::new(ErrorCode::Conflict));
+        }
+        if existing_note == note {
+            return Ok(crate::ClipNoteSnapshot {
+                id: request.id,
+                revision: current_revision.to_string(),
+                note,
+            });
+        }
+        tx.execute(
+            "UPDATE clips SET note=?1,revision=revision+1 WHERE id=?2 AND revision=?3",
+            params![note, request.id, revision],
+        )?;
+        check_change_budget(&tx)?;
+        tx.execute(
+            "UPDATE history_meta SET revision=revision+1 WHERE singleton=1",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(crate::ClipNoteSnapshot {
+            id: request.id,
+            revision: (revision + 1).to_string(),
+            note,
+        })
+    }
+
     pub(crate) fn read_active_clip(
         connection: &rusqlite::Connection,
         id: &str,
@@ -706,7 +794,9 @@ impl Storage {
         }
         let row = connection
             .query_row(
-                "SELECT kind,text,data,width,height,revision FROM clips WHERE id=?1 AND deleted=0",
+                "SELECT c.kind,c.text,coalesce(b.data,c.data),c.width,c.height,c.revision
+                 FROM clips c LEFT JOIN clip_blobs b ON b.id=c.id
+                 WHERE c.id=?1 AND c.deleted=0",
                 [id],
                 |r| {
                     Ok((
@@ -1134,7 +1224,9 @@ impl Storage {
                 WHERE keeper.deleted=0 AND keeper.pinned=1
                   AND keeper.fingerprint=candidate.fingerprint
                   AND keeper.kind=candidate.kind AND keeper.text=candidate.text
-                  AND keeper.data=candidate.data AND keeper.width IS candidate.width
+                  AND coalesce((SELECT data FROM clip_blobs WHERE id=keeper.id),keeper.data)
+                    = coalesce((SELECT data FROM clip_blobs WHERE id=candidate.id),candidate.data)
+                  AND keeper.width IS candidate.width
                   AND keeper.height IS candidate.height AND keeper.file_count=candidate.file_count
                   AND (keeper.kind<>'files' OR
                     coalesce((SELECT device FROM replica_files WHERE id=keeper.id),
@@ -1238,6 +1330,26 @@ fn validate_clip_ids(ids: &[String]) -> Result<(), AppError> {
     Ok(())
 }
 
+pub(crate) fn normalize_note(value: Option<&str>) -> Result<Option<String>, AppError> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > crate::MAX_CLIP_NOTE_BYTES
+        || trimmed.chars().count() > crate::MAX_CLIP_NOTE_CHARS
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+    {
+        return Err(AppError::new(ErrorCode::InvalidInput));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 pub(crate) fn mutation_revision(value: &str) -> Result<i64, AppError> {
     let revision: i64 = value
         .parse()
@@ -1272,15 +1384,83 @@ pub(crate) fn migrate_payload_usage(tx: &Transaction<'_>) -> Result<(), AppError
     Ok(())
 }
 
-pub(crate) fn validate_payload_usage(connection: &rusqlite::Connection) -> Result<(), AppError> {
-    history_payload_bytes(connection)?;
-    let triggers: u32 = connection.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type='trigger'
-         AND name IN ('history_usage_insert','history_usage_update','history_usage_delete')",
+pub(crate) fn set_clip_blob(tx: &Connection, id: &str, data: &[u8]) -> Result<(), AppError> {
+    if data.is_empty() {
+        tx.prepare_cached("DELETE FROM clip_blobs WHERE id=?1")?
+            .execute([id])?;
+    } else {
+        tx.prepare_cached(
+            "INSERT INTO clip_blobs(id,data) VALUES(?1,?2)
+             ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+        )?
+        .execute(params![id, data])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn migrate_clip_blobs(tx: &Transaction<'_>) -> Result<(), AppError> {
+    let had_change_trigger: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='clips_change_update')",
         [],
         |row| row.get(0),
     )?;
-    if triggers != 3 {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS clip_blobs (
+            id TEXT PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
+            data BLOB NOT NULL
+         ) STRICT;
+         CREATE TRIGGER IF NOT EXISTS clip_blobs_usage_insert AFTER INSERT ON clip_blobs BEGIN
+            UPDATE history_usage SET payload_bytes=payload_bytes+length(NEW.data) WHERE singleton=1;
+         END;
+         CREATE TRIGGER IF NOT EXISTS clip_blobs_usage_update AFTER UPDATE OF data ON clip_blobs BEGIN
+            UPDATE history_usage SET payload_bytes=payload_bytes+length(NEW.data)-length(OLD.data) WHERE singleton=1;
+         END;
+         CREATE TRIGGER IF NOT EXISTS clip_blobs_usage_delete AFTER DELETE ON clip_blobs BEGIN
+            UPDATE history_usage SET payload_bytes=payload_bytes-length(OLD.data) WHERE singleton=1;
+         END;
+         CREATE INDEX IF NOT EXISTS clips_local_kind_order
+            ON clips(deleted,kind,pinned DESC,sequence DESC,id);
+         CREATE INDEX IF NOT EXISTS clips_replica_kind_order
+            ON clips(deleted,kind,pinned DESC,captured_at DESC,id);
+         CREATE INDEX IF NOT EXISTS clips_replica_collection_order
+            ON clips(collection,deleted,pinned DESC,captured_at DESC,id);",
+    )?;
+    if had_change_trigger {
+        tx.execute_batch("DROP TRIGGER clips_change_update;")?;
+    }
+    tx.execute_batch(
+        "INSERT OR REPLACE INTO clip_blobs(id,data)
+            SELECT id,data FROM clips WHERE length(data)>0;
+         UPDATE clips SET data=X'' WHERE length(data)>0;
+         INSERT OR REPLACE INTO history_usage
+            SELECT 1,
+                coalesce((SELECT sum(length(CAST(text AS BLOB))+length(data)) FROM clips),0)
+                + coalesce((SELECT sum(length(data)) FROM clip_blobs),0);",
+    )?;
+    if had_change_trigger {
+        tx.execute_batch(
+            "CREATE TRIGGER clips_change_update AFTER UPDATE ON clips BEGIN
+                INSERT INTO clip_changes VALUES(NEW.id,NEW.revision,CASE WHEN NEW.deleted=0 THEN 'upsert' ELSE 'delete' END,(SELECT revision+1 FROM history_meta WHERE singleton=1))
+                ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,operation=excluded.operation,ordinal=excluded.ordinal;
+            END;",
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_payload_usage(connection: &rusqlite::Connection) -> Result<(), AppError> {
+    history_payload_bytes(connection)?;
+    connection.prepare("SELECT id,data FROM clip_blobs LIMIT 0")?;
+    let triggers: u32 = connection.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='trigger'
+         AND name IN (
+             'history_usage_insert','history_usage_update','history_usage_delete',
+             'clip_blobs_usage_insert','clip_blobs_usage_update','clip_blobs_usage_delete'
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if triggers != 6 {
         return Err(AppError::new(ErrorCode::Storage));
     }
     Ok(())
@@ -1312,7 +1492,9 @@ pub(crate) fn enforce_local_payload_budget(
     tx.execute(
         "DELETE FROM clips WHERE id IN (
             SELECT id FROM (
-                SELECT id, coalesce(sum(length(CAST(text AS BLOB))+length(data)) OVER (
+                SELECT id, coalesce(sum(
+                    length(CAST(text AS BLOB))+length(data)+coalesce((SELECT length(b.data) FROM clip_blobs b WHERE b.id=clips.id),0)
+                ) OVER (
                     ORDER BY deleted DESC,sequence,id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
                 ),0) AS prior_bytes
                 FROM clips WHERE id<>?1 AND id NOT IN (SELECT value FROM json_each(?2))

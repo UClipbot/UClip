@@ -22,6 +22,7 @@ export interface Clip {
   image?: string;
   language?: string;
   size?: string;
+  note?: string;
 }
 export const collectionNames: Record<Collection, string> = {
   work: 'work',
@@ -191,7 +192,7 @@ export function queryClips(
     const expression = regex ? new RegExp(query, 'iu') : null;
     const needle = query.toLocaleLowerCase();
     matcher = (clip) => {
-      const haystack = `${clip.title}\n${clip.content}\n${clip.source}`;
+      const haystack = `${clip.title}\n${clip.content}\n${clip.source}\n${clip.note ?? ''}`;
       return expression ? expression.test(haystack) : haystack.toLocaleLowerCase().includes(needle);
     };
   } catch {

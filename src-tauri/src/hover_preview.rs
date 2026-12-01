@@ -108,6 +108,10 @@ fn validate(request: &HoverPreviewRequest) -> Result<(), AppError> {
     if uuid::Uuid::parse_str(&request.token).is_err()
         || uuid::Uuid::parse_str(&request.id).is_err()
         || request.source.len() > 512
+        || request
+            .note
+            .as_ref()
+            .is_some_and(|note| note.len() > uclip_core::MAX_CLIP_NOTE_BYTES)
         || request.size.as_ref().is_some_and(|size| size.len() > 128)
         || !request
             .saved_at
@@ -485,6 +489,7 @@ mod tests {
             id: "fixture".into(),
             kind: uclip_core::ClipKind::Text,
             source: "Fixture".into(),
+            note: None,
             saved_at: "1".into(),
             size: None,
             anchor: uclip_core::PreviewAnchor {
@@ -520,6 +525,7 @@ mod tests {
             id: uuid::Uuid::new_v4().to_string(),
             kind: uclip_core::ClipKind::Text,
             source: "Fixture".into(),
+            note: Some("Brief note".into()),
             saved_at: "1234".into(),
             size: None,
             anchor: uclip_core::PreviewAnchor {
@@ -530,6 +536,9 @@ mod tests {
             },
         };
         assert!(validate(&request).is_ok());
+        request.note = Some("x".repeat(uclip_core::MAX_CLIP_NOTE_BYTES + 1));
+        assert!(validate(&request).is_err());
+        request.note = None;
         request.anchor.x = f64::NAN;
         assert!(validate(&request).is_err());
         request.anchor.x = 0.0;

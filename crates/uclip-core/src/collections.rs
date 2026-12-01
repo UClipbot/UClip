@@ -275,8 +275,15 @@ impl Storage {
                 }
                 let id = uuid::Uuid::new_v4().to_string();
                 let previous_bytes = history_payload_bytes(&tx)?;
-                tx.execute("INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,origin,pinned,deleted,collection,captured_at,last_used_at,sequence,revision)
-                    SELECT ?1,kind,text,data,width,height,file_count,fingerprint,'manual',0,0,?2,?3,NULL,(SELECT revision+1 FROM history_meta WHERE singleton=1),0 FROM clips WHERE id=?4", params![id,request.collection_id,now(),request.id])?;
+                tx.execute("INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,origin,pinned,deleted,collection,captured_at,last_used_at,sequence,revision,note)
+                    SELECT ?1,kind,text,X'',width,height,file_count,fingerprint,'manual',0,0,?2,?3,NULL,(SELECT revision+1 FROM history_meta WHERE singleton=1),0,note FROM clips WHERE id=?4", params![id,request.collection_id,now(),request.id])?;
+                tx.execute(
+                    "INSERT INTO clip_blobs(id,data)
+                     SELECT ?1,coalesce((SELECT b.data FROM clip_blobs b WHERE b.id=c.id),c.data)
+                     FROM clips c
+                     WHERE c.id=?2 AND length(coalesce((SELECT b.data FROM clip_blobs b WHERE b.id=c.id),c.data))>0",
+                    params![id, request.id],
+                )?;
                 crate::replica::copy_file_reference(&tx, &request.id, &id)?;
                 // A copy must preserve its source even when capacity is tight.
                 ensure_tab_capacity(&tx, policy.max_items, request.collection_id.as_deref())?;

@@ -22,3 +22,8 @@ export const onQuickPasteUnavailable = (report: (error: { code: ErrorCode }) => 
 export const getQuickPasteSettings = () => invoke<QuickPasteSettings>('quick_paste_settings');
 export const updateQuickPasteSettings = (request: UpdateQuickPastePreferences) =>
   invoke<QuickPasteSettings>('update_quick_paste_settings', { request });
+
+export function quickPasteDigitSlot(code: string): number | null {
+  const match = /^(?:Digit|Numpad)([1-9])$/.exec(code);
+  return match ? Number(match[1]) - 1 : null;
+}

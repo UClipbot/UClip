@@ -259,6 +259,11 @@ function FloatingContent({
         <span className="hover-preview-source">{clip.source}</span>
       </header>
       <div className="hover-preview-content" aria-busy={loading}>
+        {clip.note && (
+          <div className="clip-note-card clip-note-card--compact" aria-label={t('note')}>
+            <p className="clip-note-card-body">{clip.note}</p>
+          </div>
+        )}
         {loading ? (
           <p className="record-context" role="status">
             {t('loading_full_content')}

@@ -41,7 +41,13 @@ import { useDesktop } from './platform/useDesktop';
 import { useQuickPastePreferences } from './platform/useQuickPastePreferences';
 import { safeError } from './platform/client';
 import { useAppearance } from './platform/useAppearance';
-import { MAX_HISTORY_ITEMS_PER_TAB } from './generated/contracts';
+import {
+  MAX_CLIP_NOTE_CHARS,
+  MAX_HISTORY_ITEMS_PER_TAB,
+  QUICK_PASTE_DEFAULT_ITEMS,
+  QUICK_PASTE_MAX_ITEMS,
+  QUICK_PASTE_MIN_ITEMS,
+} from './generated/contracts';
 import type {
   Theme,
   Language,
@@ -62,7 +68,8 @@ type AppModal =
   | 'collection'
   | 'transfer'
   | 'delete-collection'
-  | 'edit';
+  | 'edit'
+  | 'note';
 type SelectionEntry = { clip: Clip; index: number };
 const viewTitles: Record<View, string> = {
   all: 'all_history',
@@ -109,6 +116,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     completed: number;
   } | null>(null);
   const [editingClip, setEditingClip] = useState<Clip | null>(null);
+  const [noteClip, setNoteClip] = useState<Clip | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [noteError, setNoteError] = useState('');
   const [transferTarget, setTransferTarget] = useState('');
   const [transferError, setTransferError] = useState('');
   const [transferUnknown, setTransferUnknown] = useState(false);
@@ -496,7 +506,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       ? '⌘'
       : 'Ctrl';
   const activeKeys = desktop.status?.keyboard.bindings ?? DEFAULT_KEYS;
-  const ready = !result.pending && !result.error;
+  const ready = !result.error && (appearance.native ? live.rowsReady : !result.pending);
+  const historyReady = ready && !result.pending;
 
   function changeClip(id: string, update: Partial<Clip>) {
     setClips((current) => current.map((clip) => (clip.id === id ? { ...clip, ...update } : clip)));
@@ -536,7 +547,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     }
   }
   function confirmTrashPurge(ids?: string[]) {
-    if (!ready || !live.revision || live.mutating || batchLock.current) return;
+    if (!historyReady || !live.revision || live.mutating || batchLock.current) return;
     setTrashPurge(
       ids
         ? { scope: 'selected', ids, expectedRevision: live.revision }
@@ -580,11 +591,14 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         ? ''
         : ((itemsByPosition.get(index + 1) ?? itemsByPosition.get(index - 1))?.id ?? '');
     try {
-      const deleted = await live.changeDeletion({
-        id: clip.id,
-        expectedRevision: clip.revision,
-        deleted: !clip.deleted,
-      });
+      const deleted = await live.changeDeletion(
+        {
+          id: clip.id,
+          expectedRevision: clip.revision,
+          deleted: !clip.deleted,
+        },
+        index,
+      );
       setSelectedId(nextId);
       if (preview) closePreview();
       else requestAnimationFrame(() => list.current?.focus({ preventScroll: true }));
@@ -618,12 +632,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     }
   }
   async function copyClip(clip: Clip, paste = false, fallbackToCopy = false) {
-    if (
-      batchLock.current ||
-      !ready ||
-      ![...result.items, ...selectedClips].some((item) => item.id === clip.id)
-    )
-      return;
+    const inResults = positions.has(clip.id);
+    if (batchLock.current || !ready || (!inResults && !selectedIds.has(clip.id))) return;
     if (clip.deleted) {
       removeClip(clip);
       return;
@@ -636,7 +646,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
           clip.id,
           paste,
           fallbackToCopy,
-          result.items.some((item) => item.id === clip.id) ? undefined : [clip.id],
+          inResults ? undefined : [clip.id],
         );
         setToast({
           message: outcome.warning
@@ -742,6 +752,36 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     setCollectionName(collection?.name ?? '');
     setCollectionError('');
     openModal('collection');
+  }
+  function openNoteEditor(clip: Clip) {
+    setNoteClip(clip);
+    setNoteDraft(clip.note ?? '');
+    setNoteError('');
+    openModal('note');
+  }
+  async function saveNote(override?: string | null) {
+    if (!noteClip || (appearance.native && (live.mutating || !noteClip.revision))) return;
+    const raw = override === undefined ? noteDraft : (override ?? '');
+    const normalized = raw.replace(/\r\n?/g, '\n').trim();
+    const nextNote = normalized ? normalized : null;
+    setNoteError('');
+    if (!appearance.native) {
+      changeClip(noteClip.id, { note: nextNote ?? undefined });
+      closeModal();
+      setToast({ message: t(nextNote ? 'note_saved' : 'note_cleared') });
+      return;
+    }
+    try {
+      await live.updateNote({
+        id: noteClip.id,
+        expectedRevision: noteClip.revision!,
+        note: nextNote,
+      });
+      closeModal();
+      setToast({ message: t(nextNote ? 'note_saved' : 'note_cleared') });
+    } catch (error) {
+      setNoteError(safeError(error).message);
+    }
   }
   function collectionActions(collection: CollectionItem, current = false) {
     return (
@@ -913,7 +953,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   }, [toast]);
   useEffect(() => {
     if (preview && !previewClip && !result.pending) closePreview();
-    if ((menu?.clipId && !menuClip) || (menu?.collectionId && !menuCollection)) setMenu(null);
+    if ((menu?.clipId && (!ready || !menuClip)) || (menu?.collectionId && !menuCollection))
+      setMenu(null);
   });
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -1445,7 +1486,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                         !event.metaKey &&
                         !event.shiftKey
                       )
-                        void copySelected(true, true);
+                        void copyClip(clip, true, true);
                     }}
                   >
                     <span
@@ -1500,6 +1541,15 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                             <span className="clip-collection">
                               {live.collections.find((item) => item.id === clip.collectionId)
                                 ?.name ?? t('collection_unavailable')}
+                            </span>
+                          </>
+                        )}
+                        {clip.note && (
+                          <>
+                            <span>·</span>
+                            <span className="clip-note-badge" title={clip.note}>
+                              <Icon name="note" size={11} />
+                              <span>{clip.note.replace(/\s+/g, ' ')}</span>
                             </span>
                           </>
                         )}
@@ -1599,7 +1649,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               onBack={closePreview}
               onCopy={() => void copyClip(previewClip)}
               onPin={() => void togglePin(previewClip)}
+              onNote={() => openNoteEditor(previewClip)}
               pinDisabled={!ready || live.mutating}
+              noteDisabled={!ready || live.mutating}
               collectionName={
                 previewClip.collectionId
                   ? (live.collections.find((item) => item.id === previewClip.collectionId)?.name ??
@@ -1748,6 +1800,17 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                       {t('edit_record')}
                     </button>
                   )}
+                  {!menuClip.deleted && (
+                    <button
+                      role="menuitem"
+                      data-testid="edit-note"
+                      disabled={!ready || live.mutating}
+                      onClick={() => openNoteEditor(menuClip)}
+                    >
+                      <Icon name="note" size={15} />
+                      {t(menuClip.note ? 'edit_note' : 'add_note')}
+                    </button>
+                  )}
                   <button
                     role="menuitem"
                     data-testid="toggle-pin"
@@ -1841,7 +1904,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   role="menuitem"
                   className="destructive"
                   data-testid="purge-trash-selected"
-                  disabled={!ready || batchBusy || live.mutating || !live.revision}
+                  disabled={!historyReady || batchBusy || live.mutating || !live.revision}
                   onClick={() =>
                     confirmTrashPurge(
                       selectedClips.some((clip) => clip.id === menuClip.id)
@@ -1882,7 +1945,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               {appearance.native && view === 'pinned' && (
                 <button
                   role="menuitem"
-                  disabled={!ready || live.mutating || !live.revision}
+                  disabled={!historyReady || live.mutating || !live.revision}
                   onClick={() => {
                     setMenu(null);
                     setDedupRevision(live.revision!);
@@ -1899,7 +1962,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   role="menuitem"
                   className="destructive"
                   data-testid="empty-trash"
-                  disabled={!ready || batchBusy || live.mutating || !live.revision}
+                  disabled={!historyReady || batchBusy || live.mutating || !live.revision}
                   onClick={() => confirmTrashPurge()}
                 >
                   <Icon name="trash" size={15} />
@@ -2063,6 +2126,87 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
             setToast({ message: t('record_edited') });
           }}
         />
+      )}
+      {modal === 'note' && noteClip && (
+        <Modal
+          title={t(noteClip.note ? 'edit_note' : 'add_note')}
+          description={t('note_hint')}
+          onClose={() => {
+            if (!live.mutating) closeModal();
+          }}
+        >
+          <form
+            className="new-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void saveNote();
+            }}
+          >
+            <label htmlFor="clip-note-input">{t('note')}</label>
+            <textarea
+              id="clip-note-input"
+              data-autofocus
+              rows={4}
+              maxLength={MAX_CLIP_NOTE_CHARS}
+              placeholder={t('note_placeholder')}
+              value={noteDraft}
+              readOnly={live.mutating}
+              onChange={(event) => {
+                setNoteDraft(event.target.value);
+                setNoteError('');
+              }}
+              onKeyDown={(event) => {
+                if (
+                  (event.ctrlKey || event.metaKey) &&
+                  event.key === 'Enter' &&
+                  !event.nativeEvent.isComposing &&
+                  event.keyCode !== 229
+                ) {
+                  event.preventDefault();
+                  void saveNote();
+                }
+              }}
+            />
+            <div className="note-meta">
+              <span>{`${noteDraft.length} / ${MAX_CLIP_NOTE_CHARS}`}</span>
+            </div>
+            {noteError && (
+              <p role="alert" className="settings-feedback">
+                {t(noteError)}
+              </p>
+            )}
+            <div className="form-actions">
+              {noteClip.note && (
+                <button
+                  type="button"
+                  className="text-button"
+                  disabled={live.mutating}
+                  onClick={() => void saveNote(null)}
+                >
+                  {t('clear_note')}
+                </button>
+              )}
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={live.mutating}
+                onClick={closeModal}
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="submit"
+                className="primary-button"
+                disabled={
+                  live.mutating ||
+                  noteDraft.replace(/\r\n?/g, '\n').trim() === (noteClip.note ?? '')
+                }
+              >
+                {t(live.mutating ? 'saving' : 'save_note')}
+              </button>
+            </div>
+          </form>
+        </Modal>
       )}
       {modal === 'transfer' && transfer && (
         <Modal
@@ -2417,6 +2561,29 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                         void windowAction(() => quickPaste.save({ includePinned }));
                       }}
                     />
+                  </label>
+                  <label className="setting-row" htmlFor="quick-paste-item-count">
+                    {t('quick_paste_item_count')}
+                    <select
+                      id="quick-paste-item-count"
+                      value={
+                        quickPaste.snapshot?.preferences.itemCount ?? QUICK_PASTE_DEFAULT_ITEMS
+                      }
+                      disabled={!quickPaste.snapshot || quickPaste.busy || desktop.busy}
+                      onChange={(event) => {
+                        const itemCount = Number(event.currentTarget.value);
+                        void windowAction(() => quickPaste.save({ itemCount }));
+                      }}
+                    >
+                      {Array.from(
+                        { length: QUICK_PASTE_MAX_ITEMS - QUICK_PASTE_MIN_ITEMS + 1 },
+                        (_, index) => QUICK_PASTE_MIN_ITEMS + index,
+                      ).map((count) => (
+                        <option key={count} value={count}>
+                          {count}
+                        </option>
+                      ))}
+                    </select>
                   </label>
                 </section>
               )}

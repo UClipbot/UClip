@@ -116,6 +116,7 @@ pub fn run() {
             commands::change_clip_deletions,
             commands::purge_trash,
             commands::change_clip_pin,
+            commands::update_clip_note,
             commands::deduplicate_pinned,
             commands::collections_list,
             commands::collection_counts,

@@ -33,7 +33,8 @@ export type IconName =
   | 'back'
   | 'restore'
   | 'shield'
-  | 'external';
+  | 'external'
+  | 'note';
 const paths: Record<IconName, React.ReactNode> = {
   minimize: <path d="M5 12h14" />,
   maximize: <rect x="5" y="5" width="14" height="14" rx="1" />,
@@ -174,6 +175,12 @@ const paths: Record<IconName, React.ReactNode> = {
   external: (
     <>
       <path d="M14 3h7v7M21 3l-11 11M10 3H3v18h18v-7" />
+    </>
+  ),
+  note: (
+    <>
+      <path d="M5 4h14v11l-5 5H5V4Z" />
+      <path d="M14 20v-5h5M8 9h8M8 13h4" />
     </>
   ),
 };

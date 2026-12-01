@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
 use crate::{AppError, ErrorCode, Language, SettingsSnapshot, Theme, UpdateSettings};
 
-pub const SCHEMA_VERSION: u32 = 21;
+pub const SCHEMA_VERSION: u32 = 24;
 pub(crate) const APPLICATION_ID: i64 = 0x434c4e58; // Stable database format ID (CLNX), independent of the product name.
 
 /// Owned by one dedicated worker. No Tauri handles or frontend state enter storage.
@@ -223,6 +223,27 @@ impl Storage {
             crate::replica::repair_local_collection_membership(&tx)?;
             tx.pragma_update(None, "user_version", 21)?;
         }
+        if version < 22 {
+            let min = crate::QUICK_PASTE_MIN_ITEMS;
+            let max = crate::QUICK_PASTE_MAX_ITEMS;
+            let default = crate::QUICK_PASTE_DEFAULT_ITEMS;
+            tx.execute_batch(&format!(
+                "ALTER TABLE quick_paste_preferences ADD COLUMN item_count INTEGER NOT NULL DEFAULT {default} CHECK(item_count BETWEEN {min} AND {max});"
+            ))?;
+            tx.pragma_update(None, "user_version", 22)?;
+        }
+        if version < 23 {
+            crate::history::migrate_clip_blobs(&tx)?;
+            tx.pragma_update(None, "user_version", 23)?;
+        }
+        if version < 24 {
+            let max = crate::MAX_CLIP_NOTE_BYTES;
+            tx.execute_batch(&format!(
+                "ALTER TABLE clips ADD COLUMN note TEXT CHECK(note IS NULL OR length(CAST(note AS BLOB)) BETWEEN 1 AND {max});"
+            ))?;
+            crate::replica::migrate_clip_note(&tx)?;
+            tx.pragma_update(None, "user_version", 24)?;
+        }
         tx.commit()?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
@@ -234,7 +255,7 @@ impl Storage {
         storage.auxiliary_window_size(crate::AuxiliaryWindow::Settings)?;
         storage
             .connection
-            .prepare("SELECT source_app FROM clips LIMIT 0")?;
+            .prepare("SELECT source_app,note FROM clips LIMIT 0")?;
         storage.history_revision()?;
         crate::history::validate_payload_usage(&storage.connection)?;
         storage.desktop_preferences()?;

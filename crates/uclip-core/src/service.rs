@@ -343,8 +343,9 @@ impl CoreService {
     pub async fn quick_paste_slots(
         &self,
         include_pinned: bool,
+        limit: u32,
     ) -> Result<Vec<crate::QuickPasteSlot>, AppError> {
-        self.operation(move |s| s.quick_paste_slots(include_pinned))
+        self.operation(move |s| s.quick_paste_slots(include_pinned, limit))
             .await
     }
     pub async fn read_quick_paste_slot(
@@ -427,6 +428,12 @@ impl CoreService {
         request: crate::ChangeClipPin,
     ) -> Result<crate::ClipPinSnapshot, AppError> {
         self.operation(move |s| s.change_clip_pin(request)).await
+    }
+    pub async fn update_clip_note(
+        &self,
+        request: crate::UpdateClipNote,
+    ) -> Result<crate::ClipNoteSnapshot, AppError> {
+        self.operation(move |s| s.update_clip_note(request)).await
     }
     pub async fn deduplicate_pinned(
         &self,

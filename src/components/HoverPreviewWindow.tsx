@@ -110,6 +110,11 @@ export function HoverPreviewWindow() {
         <header className="native-preview-header">{title}</header>
       )}
       <div className="native-preview-scroll" aria-busy={loading}>
+        {request?.note && (
+          <div className="clip-note-card clip-note-card--compact" aria-label={t('note')}>
+            <p className="clip-note-card-body">{request.note}</p>
+          </div>
+        )}
         {failure ? (
           <div className="detail-error" role="alert">
             <p>{t(failure)}</p>

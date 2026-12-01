@@ -24,6 +24,7 @@
     "allow-change-clip-deletions",
     "allow-purge-trash",
     "allow-change-clip-pin",
+    "allow-update-clip-note",
     "allow-deduplicate-pinned",
     "allow-collections-list",
     "allow-collection-counts",
