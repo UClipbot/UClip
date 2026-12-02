@@ -14,7 +14,9 @@ use std::{
         Mutex,
     },
 };
-use tauri::{AppHandle, Manager, Monitor, PhysicalPosition, WebviewWindow};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use tauri::Monitor;
+use tauri::{AppHandle, Manager, PhysicalPosition, WebviewWindow};
 use uclip_core::{AppError, ClipPayload, ErrorCode};
 
 pub const MAX_PINNED_IMAGES: usize = 16;
