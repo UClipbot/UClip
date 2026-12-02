@@ -90,6 +90,8 @@ uclip get latest --raw
 uclip copy --file ./notes.txt
 ```
 
+从 `uclip list` 获取记录 UUID，再用 `uclip delete <UUID>` 将它移入回收站。可以在桌面端的回收站恢复记录。
+
 `get` 支持 UUID、`latest`、从 1 开始的 `--position` 和从 0 开始的 `--index`。在终端中显示文本时会转义换行和制表符以外的控制字符。`--raw` 输出原文本字节且不额外追加换行。图片以 PNG 输出，文件引用以 JSON 路径数组输出。`list` 和 `search` 可按分类名或 UUID 筛选，并用 `--limit` 限制条数。`--full` 从同一历史快照逐行输出包含完整内容的 JSON。`--image` 读取图片，`--file` 读取文本，重复使用 `--reference` 可保存多个路径。`completion bash` 和 `completion zsh` 生成补全脚本。诊断走 stderr。退出码 `0` 表示成功，`1` 表示其他错误，`2` 表示输入无效，`3` 表示数据不存在，`4` 表示冲突或库忙。搜索无匹配时成功并返回零条。
 
 默认使用相同构建配置的桌面库。`--dev` 指向 `tauri:dev` 的库，`--portable` 使用可执行文件旁 `uclip-data` 下的对应配置，`--data-dir` 或 `UCLIP_DATA_DIR` 可指定绝对目录。Unix 上请使用仅当前账户可访问的目录。无桌面也可读写历史。写入系统剪贴板需要受支持的桌面会话，远端文件引用的实际复制继续走桌面端的局域网取回流程。X11 上，超过服务器单次请求大小的内容会返回 `limit_exceeded`。

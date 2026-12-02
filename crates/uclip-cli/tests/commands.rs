@@ -301,6 +301,84 @@ fn commands_round_trip_text_images_and_references_in_a_private_library() {
 }
 
 #[test]
+fn delete_moves_the_selected_record_to_trash_without_removing_its_file() {
+    use uclip_core::{ChangeClipDeletion, ChangeClipPin, HistoryQuery, Storage};
+
+    let temp = tempfile::tempdir().unwrap();
+    let library = temp.path().join("profile");
+    let missing_id = "00000000-0000-4000-8000-000000000000";
+    assert_eq!(
+        run(&library, &["delete", "latest"], b"").status.code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(&library, &["delete", missing_id], b"").status.code(),
+        Some(3)
+    );
+    assert!(!library.exists());
+
+    let keeper = successful(run(&library, &["save", "keep me"], b""));
+    let keeper = std::str::from_utf8(&keeper).unwrap().trim();
+    let source = temp.path().join("reference.txt");
+    std::fs::write(&source, b"file contents").unwrap();
+    let stored = successful(run(
+        &library,
+        &["save", "--reference", source.to_str().unwrap()],
+        b"",
+    ));
+    let id = std::str::from_utf8(&stored).unwrap().trim();
+    let db = library.join("foundation.sqlite3");
+    Storage::open(&db)
+        .unwrap()
+        .change_clip_pin(ChangeClipPin {
+            id: id.into(),
+            expected_revision: "0".into(),
+            pinned: true,
+        })
+        .unwrap();
+
+    assert!(successful(run(&library, &["delete", &id.to_uppercase()], b"")).is_empty());
+    assert_eq!(run(&library, &["get", id], b"").status.code(), Some(3));
+    assert_eq!(run(&library, &["delete", id], b"").status.code(), Some(4));
+    assert_eq!(
+        successful(run(&library, &["get", keeper, "--raw"], b"")),
+        b"keep me"
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), b"file contents");
+
+    let mut storage = Storage::open(&db).unwrap();
+    let trash = storage
+        .history_window(
+            HistoryQuery {
+                query: String::new(),
+                regex: false,
+                kind: None,
+                pinned_only: false,
+                collection_id: None,
+                offset: 0,
+                expected_revision: None,
+            },
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(trash.total, 1);
+    assert_eq!(trash.items[0].id, id);
+    assert!(trash.items[0].pinned);
+    assert_eq!(trash.items[0].revision, "2");
+    storage
+        .change_clip_deletion(ChangeClipDeletion {
+            id: id.into(),
+            expected_revision: trash.items[0].revision.clone(),
+            deleted: false,
+        })
+        .unwrap();
+    let restored = successful(run(&library, &["get", id, "--raw"], b""));
+    let paths: Vec<String> = serde_json::from_slice(&restored).unwrap();
+    assert_eq!(paths, [source.to_str().unwrap()]);
+}
+
+#[test]
 fn an_exact_collection_id_takes_precedence_over_an_older_collection_name() {
     use uclip_core::{CoreService, CreateCollection, RenameCollection};
 

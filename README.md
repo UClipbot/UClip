@@ -90,6 +90,8 @@ uclip get latest --raw
 uclip copy --file ./notes.txt
 ```
 
+Use `uclip delete <UUID>` with a record ID from `uclip list` to move it to Trash. You can restore it from Trash in the desktop app.
+
 `get` accepts a UUID, `latest`, `--position` (one-based), or `--index` (zero-based). Text displayed in a terminal escapes control characters except newlines and tabs. Use `--raw` for the original text bytes with no added newline. Images are read as PNG, and file references are read as a JSON array of paths. `list` and `search` accept `--collection` (name or UUID) and `--limit`. `--full` produces JSON Lines with complete content from one history snapshot. Use `--image` to read an image, `--file` to read text, or repeat `--reference` to save paths. `completion bash` and `completion zsh` generate shell completion scripts. Diagnostics go to stderr. Exit codes are `0` for success, `1` for other errors, `2` for invalid input, `3` for missing data, and `4` for conflicts or a busy library. An empty query result succeeds with zero rows.
 
 The default library follows the desktop installation for the same build profile. `--dev` selects the `tauri:dev` library, `--portable` selects a profile under `uclip-data` beside the executable, and `--data-dir` or `UCLIP_DATA_DIR` selects an absolute library directory. On Unix, use a directory private to the account running UClip. History access works without a GUI. Clipboard writes require a supported desktop session, and copying a remote file reference still requires the desktop's LAN retrieval path. On X11, content that exceeds the server's request size limit returns `limit_exceeded`.

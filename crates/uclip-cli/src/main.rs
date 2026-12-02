@@ -49,6 +49,11 @@ enum Command {
     Copy(history::Copy),
     #[command(about = text(messages::SAVE))]
     Save(history::Save),
+    #[command(about = text(messages::DELETE))]
+    Delete {
+        #[arg(help = text(messages::DELETE_ID), value_name = "UUID")]
+        id: uuid::Uuid,
+    },
     #[command(about = text(messages::IMPORT))]
     Import(archive::Import),
     #[command(about = text(messages::EXPORT))]
@@ -152,6 +157,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
             }
             Command::Copy(args) => history::copy(&core, args).await,
             Command::Save(args) => history::save(&core, args).await,
+            Command::Delete { id } => core.delete_clip(id.to_string()).await.map(|_| ()),
             Command::Import(_) | Command::Export(_) => unreachable!(),
             Command::Sync { command } => server::configure(&core, &location.path, command).await,
             Command::Serve => return server::serve(&core, &location.path).await,

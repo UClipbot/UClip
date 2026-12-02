@@ -65,6 +65,8 @@ pub const SAVE: Message = (
     "Save text, an image, or explicit file references.",
     "保存文本、图片或显式指定的文件引用。",
 );
+pub const DELETE: Message = ("Move a record to Trash.", "将记录移入回收站。");
+pub const DELETE_ID: Message = ("UUID of the record to delete.", "要删除的记录 UUID。");
 pub const IMPORT: Message = (
     "Preview or import a history archive into a standalone library.",
     "预演或向未加入同步组的库导入历史归档。",

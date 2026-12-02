@@ -437,6 +437,9 @@ impl CoreService {
         self.operation(move |s| s.change_clip_deletion(request))
             .await
     }
+    pub async fn delete_clip(&self, id: String) -> Result<crate::ClipDeletionSnapshot, AppError> {
+        self.operation(move |s| s.delete_clip(id)).await
+    }
     pub async fn change_clip_deletions(
         &self,
         requests: Vec<crate::ChangeClipDeletion>,
