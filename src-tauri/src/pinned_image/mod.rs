@@ -130,6 +130,7 @@ impl PinLabels {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeEdge {
     North,
@@ -142,6 +143,7 @@ pub enum ResizeEdge {
     SouthEast,
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitZone {
     Move,
@@ -182,6 +184,7 @@ pub fn close_button_circle(width: f64, height: f64) -> Option<(f64, f64, f64)> {
     Some((cx, cy, radius))
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub fn hit_test(x: f64, y: f64, width: f64, height: f64, close_visible: bool) -> HitZone {
     if close_visible {
         if let Some((cx, cy, radius)) = close_button_circle(width, height) {
@@ -375,7 +378,7 @@ fn size_for_height(height: u32, bounds: SizeConstraints, aspect: f64) -> (u32, u
     (width.clamp(bounds.min_w, bounds.max_w), height)
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "windows", test))]
 pub fn aspect_locked_rect(edge: ResizeEdge, proposed: Rect, bounds: SizeConstraints) -> Rect {
     let aspect = f64::from(bounds.aspect_w.max(1)) / f64::from(bounds.aspect_h.max(1));
     let right = proposed.x + proposed.width as i32;
