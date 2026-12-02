@@ -15,6 +15,7 @@ fn main() {
             "history_query",
             "create_text",
             "clip_detail",
+            "pin_preview_image",
             "clipboard_status",
             "update_capture_policy",
             "copy_clip",

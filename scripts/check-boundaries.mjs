@@ -117,6 +117,7 @@ assert.deepEqual(
     'allow-bootstrap',
     'allow-window-theme-ready',
     'allow-clip-detail',
+    'allow-pin-preview-image',
     'allow-get-hover-preview',
     'allow-hover-preview-presence',
     'allow-hide-hover-preview',

@@ -1,6 +1,7 @@
 import { t } from '../i18n';
 import { useEffect, useRef } from 'react';
 import { Icon } from './Icon';
+import { ImagePreview } from './ImagePreview';
 import { collectionNames, typeNames, type Clip } from '../demo/clips';
 
 export function ClipPreview({
@@ -107,7 +108,13 @@ export function ClipPreview({
         {clip.type === 'file' && <h2 className="record-title">{clip.title}</h2>}
         {clip.type === 'image' ? (
           <>
-            <img className="preview-image" src={clip.image} alt={clip.content || t('image')} />
+            <ImagePreview
+              key={clip.id}
+              className="preview-image"
+              src={clip.image}
+              alt={clip.content || t('image')}
+              pinTarget={clip.native && !clip.deleted ? { id: clip.id } : undefined}
+            />
             <p className="record-context">{clip.size}</p>
           </>
         ) : (

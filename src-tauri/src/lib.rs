@@ -111,6 +111,7 @@ pub fn run() {
             commands::history_query,
             commands::create_text,
             commands::clip_detail,
+            commands::pin_preview_image,
             commands::clipboard_status,
             commands::update_capture_policy,
             commands::copy_clip,

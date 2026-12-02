@@ -196,6 +196,48 @@ pub async fn clip_detail(
         .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?
 }
 #[tauri::command]
+pub async fn pin_preview_image(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+    token: Option<String>,
+) -> Result<(), AppError> {
+    use crate::{hover_preview, pinned_image};
+    use uclip_core::{ClipKind, ErrorCode};
+
+    let app = window.app_handle();
+    let validate_preview = || match (window.label(), token.as_deref()) {
+        ("main", None) => Ok(()),
+        (hover_preview::LABEL, Some(token)) => {
+            let matches = hover_preview::current(app)?.is_some_and(|request| {
+                request.token == token && request.id == id && request.kind == ClipKind::Image
+            });
+            matches
+                .then_some(())
+                .ok_or_else(|| AppError::new(ErrorCode::NotFound))
+        }
+        _ => Err(AppError::new(ErrorCode::InvalidInput)),
+    };
+    validate_preview()?;
+    static PIN_BUDGET: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _permit = PIN_BUDGET
+        .try_acquire()
+        .map_err(|_| AppError::new(ErrorCode::Busy))?;
+    let payload = state
+        .core
+        .as_ref()
+        .map_err(Clone::clone)?
+        .read_clip(id.clone())
+        .await?;
+    let image = pinned_image::PinnedImageData::try_from(payload)?;
+    validate_preview()?;
+    pinned_image::open(&window, image).await?;
+    if let Some(token) = token.as_deref() {
+        let _ = hover_preview::hide(app, Some(token), false);
+    }
+    Ok(())
+}
+#[tauri::command]
 pub async fn clipboard_status(
     app: tauri::AppHandle,
     state: State<'_, AppState>,

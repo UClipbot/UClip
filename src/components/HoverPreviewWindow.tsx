@@ -14,6 +14,7 @@ import {
 } from '../platform/hoverPreview';
 import { WindowTitlebar } from './WindowTitlebar';
 import { WindowResizeHandles } from './WindowResizeHandles';
+import { ImagePreview } from './ImagePreview';
 
 export function HoverPreviewWindow() {
   const appearance = useAppearance();
@@ -57,7 +58,13 @@ export function HoverPreviewWindow() {
         if (!disposed) void refresh();
       });
     const key = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229 || event.key !== 'Escape') return;
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.key !== 'Escape'
+      )
+        return;
       const token = current.current?.token;
       if (token) {
         event.preventDefault();
@@ -134,10 +141,12 @@ export function HoverPreviewWindow() {
             {t('loading_full_content')}
           </p>
         ) : request?.kind === 'image' ? (
-          <img
+          <ImagePreview
+            key={request.token}
             className="native-preview-image"
             src={detail?.imageDataUrl ?? undefined}
             alt={t('image')}
+            pinTarget={{ id: request.id, token: request.token }}
           />
         ) : (
           <pre className="full-content">{detail?.text}</pre>

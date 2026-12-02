@@ -45,6 +45,10 @@ mockIPC((command, args) => {
    if(fixture.mode === 'error') return Promise.reject({code:'not_found', message:'secret'});
    return new Promise((resolve) => fixture.requests.push({ id:args.id, resolve }));
  }
+ if(command === 'pin_preview_image') {
+   if(fixture.pinError) return Promise.reject({code:'limit_exceeded', message:'secret'});
+   return;
+ }
  if(command === 'show_hover_preview') {
    if(args.previousToken && args.previousToken !== fixture.activeToken) return false;
    fixture.activeToken = args.request.token;
@@ -245,13 +249,46 @@ createRoot(document.getElementById('root')).render(<StrictMode>{new URLSearchPar
         'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==',
     }),
   );
-  await page.locator('.native-preview-image').waitFor();
+  const image = page.locator('.native-preview-image');
+  await image.waitFor();
   await page.screenshot({ path: 'docs/previews/detached-preview-dark.png' });
+  const pinMenuItem = page.getByRole('menuitem', { name: '贴图到桌面' });
+  await image.click({ button: 'right' });
+  await pinMenuItem.waitFor();
+  await page.keyboard.press('Escape');
+  await pinMenuItem.waitFor({ state: 'hidden' });
+  assert.equal(await image.evaluate((element) => element === document.activeElement), true);
+  assert.equal(
+    await page.evaluate(() => fixture.calls.some((call) => call.command === 'hide_hover_preview')),
+    false,
+  );
+  await page.evaluate(() => (fixture.pinError = true));
+  await page.keyboard.press('Shift+F10');
+  await pinMenuItem.waitFor();
+  await page.keyboard.press('Enter');
+  const pinError = page.locator('.native-preview-scroll [role="alert"]');
+  await pinError.waitFor();
+  assert.doesNotMatch(await pinError.innerText(), /secret/);
+  await image.waitFor();
+  await page.evaluate(() => (fixture.pinError = false));
+  await image.click({ button: 'right' });
+  await pinMenuItem.click();
+  await pinError.waitFor({ state: 'hidden' });
+  const pins = await page.evaluate(() => ({
+    calls: fixture.calls.filter((call) => call.command === 'pin_preview_image'),
+    id: fixture.current.id,
+    token: fixture.current.token,
+  }));
+  const pinArgs = { id: pins.id, token: pins.token };
+  assert.deepEqual(
+    pins.calls.map((call) => call.args),
+    [pinArgs, pinArgs],
+  );
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => fixture.calls.some((c) => c.command === 'hide_hover_preview'));
   assert.deepEqual(errors, []);
   console.log(
-    'Detached preview adapters passed: delayed opening, fast switching, dismissal, metadata-only requests, standalone layout, full/stale text, safe errors, timeout/retry, image, themes/languages and Escape. IPC mocked; OS windows require native acceptance.',
+    'Detached preview adapters passed: delayed opening, fast switching, dismissal, metadata-only requests, standalone layout, full/stale text, safe errors, timeout/retry, image, pin menu, themes/languages and Escape. IPC mocked; OS windows require native acceptance.',
   );
   await page.close();
 } finally {

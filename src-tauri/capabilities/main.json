@@ -17,6 +17,7 @@
     "allow-set-ui-language",
     "allow-history-query",
     "allow-clip-detail",
+    "allow-pin-preview-image",
     "allow-clipboard-status",
     "allow-update-capture-policy",
     "allow-copy-clip",

@@ -28,7 +28,8 @@ use windows::{
         UI::{
             Controls::WM_MOUSELEAVE,
             Input::KeyboardAndMouse::{
-                TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, VK_ESCAPE, VK_NUMPAD0,
+                TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TRACKMOUSEEVENT_FLAGS,
+                VK_ESCAPE, VK_NUMPAD0,
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
@@ -362,7 +363,7 @@ fn render_layered(hwnd: HWND, state: &PinWindowData) -> bool {
     }
 }
 
-fn update_hover(hwnd: HWND, state: &PinWindowData, non_client: bool) {
+fn update_hover(hwnd: HWND, state: &PinWindowData, tracking: Option<TRACKMOUSEEVENT_FLAGS>) {
     let mut pt = POINT::default();
     let mut rect = RECT::default();
     unsafe {
@@ -378,14 +379,10 @@ fn update_hover(hwnd: HWND, state: &PinWindowData, non_client: bool) {
     let close_now = inside
         && hit_test(logical_x, logical_y, logical_w, logical_h, true) == HitZone::CloseButton;
 
-    if inside {
+    if let Some(flags) = tracking.filter(|_| inside) {
         let mut tme = TRACKMOUSEEVENT {
             cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-            dwFlags: if non_client {
-                TME_LEAVE | TME_NONCLIENT
-            } else {
-                TME_LEAVE
-            },
+            dwFlags: flags,
             hwndTrack: hwnd,
             dwHoverTime: 0,
         };
@@ -567,15 +564,17 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSEMOVE => {
-            update_hover(hwnd, &state, false);
+            update_hover(hwnd, &state, Some(TME_LEAVE));
             LRESULT(0)
         }
         WM_NCMOUSEMOVE => {
-            update_hover(hwnd, &state, true);
+            update_hover(hwnd, &state, Some(TME_LEAVE | TME_NONCLIENT));
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
-            update_hover(hwnd, &state, false);
+            // The cursor can still be over the caption after a native move. Tracking
+            // the client area here posts another leave and can starve the next input.
+            update_hover(hwnd, &state, None);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {

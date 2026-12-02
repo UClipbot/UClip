@@ -766,16 +766,10 @@ pub async fn pin_quick_paste_image(
         )
     };
 
-    let payload = core.read_quick_paste_slot(id, revision).await;
-    let image = match payload {
-        Ok(uclip_core::ClipPayload::Image {
-            width,
-            height,
-            rgba,
-        }) => crate::pinned_image::PinnedImageData::new(width, height, rgba),
-        Ok(_) => Err(AppError::new(ErrorCode::InvalidInput)),
-        Err(error) => Err(error),
-    };
+    let image = core
+        .read_quick_paste_slot(id, revision)
+        .await
+        .and_then(crate::pinned_image::PinnedImageData::try_from);
 
     let _transition = TRANSITION.lock().await;
     if !active.load(Ordering::Acquire) || !window.is_focused().unwrap_or(false) {
@@ -796,25 +790,8 @@ pub async fn pin_quick_paste_image(
         }
     };
 
-    let pointer = app
-        .cursor_position()
-        .ok()
-        .or_else(|| {
-            window
-                .outer_position()
-                .ok()
-                .map(|pos| PhysicalPosition::new(f64::from(pos.x), f64::from(pos.y)))
-        })
-        .unwrap_or(PhysicalPosition::new(0.0, 0.0));
-    let monitor = app
-        .monitor_from_point(pointer.x, pointer.y)
-        .ok()
-        .flatten()
-        .or_else(|| window.current_monitor().ok().flatten())
-        .or_else(|| app.primary_monitor().ok().flatten());
-
-    match crate::pinned_image::open(app, image, pointer, monitor).await {
-        Ok(_pin_id) => {
+    match crate::pinned_image::open(&window, image).await {
+        Ok(()) => {
             close_locked(app, &token)?;
             Ok(())
         }

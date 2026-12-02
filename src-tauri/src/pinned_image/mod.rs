@@ -14,8 +14,8 @@ use std::{
         Mutex,
     },
 };
-use tauri::{AppHandle, Manager, Monitor, PhysicalPosition};
-use uclip_core::{AppError, ErrorCode};
+use tauri::{AppHandle, Manager, Monitor, PhysicalPosition, WebviewWindow};
+use uclip_core::{AppError, ClipPayload, ErrorCode};
 
 pub const MAX_PINNED_IMAGES: usize = 16;
 pub const MIN_WINDOW_SIDE: u32 = 32;
@@ -79,6 +79,21 @@ impl PinnedImageData {
             height,
             rgba,
         })
+    }
+}
+
+impl TryFrom<ClipPayload> for PinnedImageData {
+    type Error = AppError;
+
+    fn try_from(payload: ClipPayload) -> Result<Self, Self::Error> {
+        match payload {
+            ClipPayload::Image {
+                width,
+                height,
+                rgba,
+            } => Self::new(width, height, rgba),
+            _ => Err(AppError::new(ErrorCode::InvalidInput)),
+        }
     }
 }
 
@@ -507,12 +522,24 @@ pub fn resample_premultiplied_bgra(
     }
 }
 
-pub async fn open(
-    app: &AppHandle,
-    image: PinnedImageData,
-    pointer: PhysicalPosition<f64>,
-    monitor: Option<Monitor>,
-) -> Result<u64, AppError> {
+pub async fn open(window: &WebviewWindow, image: PinnedImageData) -> Result<(), AppError> {
+    let app = window.app_handle();
+    let pointer = app
+        .cursor_position()
+        .ok()
+        .or_else(|| {
+            window
+                .outer_position()
+                .ok()
+                .map(|pos| PhysicalPosition::new(f64::from(pos.x), f64::from(pos.y)))
+        })
+        .unwrap_or(PhysicalPosition::new(0.0, 0.0));
+    let monitor = app
+        .monitor_from_point(pointer.x, pointer.y)
+        .ok()
+        .flatten()
+        .or_else(|| window.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten());
     let (id, cascade) = app.state::<PinnedImageState>().reserve()?;
     let labels = PinLabels::for_app(app);
     let (send, recv) = tokio::sync::oneshot::channel();
@@ -551,7 +578,7 @@ pub async fn open(
     if result.is_err() {
         app.state::<PinnedImageState>().release(id);
     }
-    result.map(|()| id)
+    result
 }
 
 pub fn close_all(app: &AppHandle) {

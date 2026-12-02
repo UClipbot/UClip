@@ -4,10 +4,12 @@ import { createPortal } from 'react-dom';
 
 export function ActionMenu({
   anchor,
+  point,
   onClose,
   children,
 }: {
   anchor: HTMLElement;
+  point?: { x: number; y: number };
   onClose: () => void;
   children: ReactNode;
 }) {
@@ -19,9 +21,9 @@ export function ActionMenu({
     const box = anchor.getBoundingClientRect();
     const width = element.offsetWidth;
     const height = element.offsetHeight;
-    element.style.left = `${Math.max(8, Math.min(box.right - width, innerWidth - width - 8))}px`;
-    element.style.top = `${Math.max(8, Math.min(box.bottom + 4, innerHeight - height - 8))}px`;
-  }, [anchor]);
+    element.style.left = `${Math.max(8, Math.min(point?.x ?? box.right - width, innerWidth - width - 8))}px`;
+    element.style.top = `${Math.max(8, Math.min(point?.y ?? box.bottom + 4, innerHeight - height - 8))}px`;
+  }, [anchor, point]);
   useEffect(() => {
     const element = panel.current!;
     const items = () =>

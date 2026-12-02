@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "hover-preview",
-  "description": "The local hover preview may read its current content and close itself.",
+  "description": "The local hover preview may read its current content, pin its current image and close itself.",
   "local": true,
   "windows": [
     "hover-preview"
@@ -12,6 +12,7 @@
     "allow-bootstrap",
     "allow-window-theme-ready",
     "allow-clip-detail",
+    "allow-pin-preview-image",
     "allow-get-hover-preview",
     "allow-hover-preview-presence",
     "allow-hide-hover-preview",
