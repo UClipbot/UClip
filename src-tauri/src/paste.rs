@@ -283,6 +283,7 @@ impl PasteService {
         prepared: PreparedPaste,
         #[cfg(target_os = "windows")] publication: uclip_runtime::clipboard::ClipboardWrite,
         #[cfg(target_os = "linux")] selection_owner: Option<u32>,
+        #[cfg(any(target_os = "windows", target_os = "linux"))] is_text: bool,
     ) -> Result<(), AppError> {
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let _ = prepared;
@@ -293,7 +294,7 @@ impl PasteService {
                 .ok_or_else(|| AppError::new(ErrorCode::Restricted))?
                 .lock()
                 .map_err(|_| AppError::new(ErrorCode::Unavailable))?
-                .paste(prepared.target, publication, self.app.as_ref())
+                .paste(prepared.target, publication, self.app.as_ref(), is_text)
         }
         #[cfg(target_os = "linux")]
         {
@@ -302,7 +303,7 @@ impl PasteService {
                 .ok_or_else(|| AppError::new(ErrorCode::Restricted))?
                 .lock()
                 .map_err(|_| AppError::new(ErrorCode::Unavailable))?
-                .paste(prepared.target, selection_owner)
+                .paste(prepared.target, selection_owner, is_text)
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
@@ -356,8 +357,8 @@ mod x11 {
     fn fail() -> AppError {
         AppError::new(ErrorCode::TargetLost)
     }
-    // Held only around final focus verification and key dispatch: never around
-    // clipboard transfer, window activation, sleeps, storage or another client API.
+    // Holds the server during final focus verification and key dispatch.
+    // Clipboard publication and window activation happen before acquisition.
     struct ServerGuard<'a>(&'a RustConnection);
     impl Drop for ServerGuard<'_> {
         fn drop(&mut self) {
@@ -373,13 +374,14 @@ mod x11 {
         CopyOnly,
     }
 
-    fn paste_shortcut(wm_class: &[u8]) -> PasteShortcut {
+    fn paste_shortcut(wm_class: &[u8], is_text: bool) -> PasteShortcut {
         // WM_CLASS contains two NUL-terminated strings: instance and class.
         let class = wm_class.split(|&byte| byte == 0).nth(1).unwrap_or_default();
         match class.to_ascii_lowercase().as_slice() {
             b"gnome-terminal" | b"konsole" | b"kitty" | b"xfce4-terminal" | b"mate-terminal"
             | b"terminator" | b"tilix" => PasteShortcut::ControlShiftV,
-            b"tabby" => PasteShortcut::ShiftInsert,
+            b"alacritty" | b"org.wezfurlong.wezterm" if is_text => PasteShortcut::ControlShiftV,
+            b"tabby" if is_text => PasteShortcut::ShiftInsert,
             b"xterm" | b"uxterm" | b"rxvt" | b"urxvt" => PasteShortcut::CopyOnly,
             _ => PasteShortcut::ControlV,
         }
@@ -581,14 +583,14 @@ mod x11 {
             }
             Ok((focus == target).then_some(focused))
         }
-        fn shortcut_for(&self, target: Window) -> Result<PasteShortcut, AppError> {
+        fn shortcut_for(&self, target: Window, is_text: bool) -> Result<PasteShortcut, AppError> {
             let class = self
                 .conn
                 .get_property(false, target, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
                 .map_err(|_| fail())?
                 .reply()
                 .map_err(|_| fail())?;
-            Ok(paste_shortcut(&class.value))
+            Ok(paste_shortcut(&class.value, is_text))
         }
         pub fn modifiers_released(&self) -> Result<bool, AppError> {
             let modifiers = u16::from(
@@ -613,13 +615,14 @@ mod x11 {
             &mut self,
             expected: (Window, u32, Instant),
             selection_owner: Option<Window>,
+            is_text: bool,
         ) -> Result<(), AppError> {
             self.validate()?;
             if self.target != Some(expected) || !self.modifiers_released()? {
                 return Err(fail());
             }
             let (target, _, _) = expected;
-            let shortcut = self.shortcut_for(target)?;
+            let shortcut = self.shortcut_for(target, is_text)?;
             if shortcut == PasteShortcut::CopyOnly {
                 return Err(AppError::new(ErrorCode::Restricted));
             }
@@ -711,7 +714,7 @@ mod x11 {
             // Never inject into an arbitrary active window; recheck immediately before dispatch.
             if self.active()? != target
                 || self.property(target, self.pid_atom)? != expected.1
-                || self.shortcut_for(target)? != shortcut
+                || self.shortcut_for(target, is_text)? != shortcut
             {
                 return Err(fail());
             }
@@ -734,8 +737,8 @@ mod x11 {
             Ok(())
         }
 
-        fn fake_key(&self, event: u8, key: u8) -> Result<(), AppError> {
-            xtest::fake_input(&self.conn, event, key, CURRENT_TIME, NONE, 0, 0, 0)
+        fn fake_key(&self, event: u8, key: u8, delay_ms: u32) -> Result<(), AppError> {
+            xtest::fake_input(&self.conn, event, key, delay_ms, NONE, 0, 0, 0)
                 .map_err(|_| fail())?
                 .check()
                 .map_err(|_| fail())
@@ -747,23 +750,29 @@ mod x11 {
             shortcut: PasteShortcut,
             keys: PasteKeys,
         ) -> Result<(), AppError> {
+            // Tabby drops consecutive keyboard events with identical timestamps.
+            let delay_ms = if shortcut == PasteShortcut::ShiftInsert {
+                2
+            } else {
+                0
+            };
             let result = (|| {
                 for key in keys.modifiers.into_iter().flatten() {
-                    self.fake_key(KEY_PRESS_EVENT, key)?;
+                    self.fake_key(KEY_PRESS_EVENT, key, delay_ms)?;
                 }
                 if shortcut == PasteShortcut::ControlShiftV {
                     // Send V to the focused client so the root's global shortcut
                     // cannot intercept it. Some clients also track modifier presses.
                     self.send_terminal_key(focus, keys.key)
                 } else {
-                    let pressed = self.fake_key(KEY_PRESS_EVENT, keys.key);
-                    let released = self.fake_key(KEY_RELEASE_EVENT, keys.key);
+                    let pressed = self.fake_key(KEY_PRESS_EVENT, keys.key, delay_ms);
+                    let released = self.fake_key(KEY_RELEASE_EVENT, keys.key, delay_ms);
                     pressed.and(released)
                 }
             })();
             let mut released = Ok(());
             for key in keys.modifiers.into_iter().rev().flatten() {
-                released = released.and(self.fake_key(KEY_RELEASE_EVENT, key));
+                released = released.and(self.fake_key(KEY_RELEASE_EVENT, key, delay_ms));
             }
             result.and(released)
         }
@@ -836,14 +845,26 @@ mod x11 {
         #[test]
         fn terminal_shortcuts_use_the_window_class_and_the_live_keymap() {
             let symbols = [b'v'.into(), 0xffe3, 0xff63, 0xffe1];
-            let gnome = paste_shortcut(b"gnome-terminal-server\0Gnome-terminal\0");
+            let gnome = paste_shortcut(b"gnome-terminal-server\0Gnome-terminal\0", true);
             let keys = paste_keys(8, 1, &symbols, gnome).unwrap();
             assert_eq!((keys.key, keys.modifiers), (8, [Some(9), Some(11)]));
-            let tabby = paste_shortcut(b"tabby\0Tabby\0");
+            let tabby = paste_shortcut(b"tabby\0Tabby\0", true);
             let keys = paste_keys(8, 1, &symbols, tabby).unwrap();
             assert_eq!((keys.key, keys.modifiers), (10, [None, Some(11)]));
-            assert!(paste_shortcut(b"terminal-in-title\0Firefox\0") == PasteShortcut::ControlV);
-            assert!(paste_shortcut(b"xterm\0XTerm\0") == PasteShortcut::CopyOnly);
+            let tabby_non_text = paste_shortcut(b"tabby\0Tabby\0", false);
+            let keys = paste_keys(8, 1, &symbols, tabby_non_text).unwrap();
+            assert_eq!((keys.key, keys.modifiers), (8, [Some(9), None]));
+            for wm_class in [
+                b"alacritty\0Alacritty\0".as_slice(),
+                b"wezterm\0org.wezfurlong.wezterm\0",
+            ] {
+                assert!(paste_shortcut(wm_class, true) == PasteShortcut::ControlShiftV);
+                assert!(paste_shortcut(wm_class, false) == PasteShortcut::ControlV);
+            }
+            assert!(
+                paste_shortcut(b"terminal-in-title\0Firefox\0", true) == PasteShortcut::ControlV
+            );
+            assert!(paste_shortcut(b"xterm\0XTerm\0", true) == PasteShortcut::CopyOnly);
         }
     }
 }

@@ -81,7 +81,7 @@ impl Context {
         };
         // Resolve metadata after releasing the clipboard lock. The caller also checks its sequence.
         let source_app = owner.and_then(|owner| {
-            let name = process_name(owner.1)?;
+            let name = process_executable_name(owner.1)?;
             (clipboard_owner() == Some(owner)).then_some(name)
         });
         Ok(Some(Captured {
@@ -231,7 +231,7 @@ fn clipboard_owner() -> Option<(HWND, u32)> {
     (thread != 0 && pid != 0).then_some((window, pid))
 }
 
-fn process_name(pid: u32) -> Option<String> {
+pub fn process_executable_name(pid: u32) -> Option<String> {
     // SAFETY: Use a non-inheritable, query-only handle and a bounded writable UTF-16 buffer.
     let process =
         unsafe { Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?) };

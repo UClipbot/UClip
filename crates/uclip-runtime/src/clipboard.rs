@@ -2,10 +2,10 @@
 use std::path::Path;
 use uclip_core::{AppError, ClipPayload, ErrorCode};
 
-#[cfg(target_os = "windows")]
-pub use crate::clipboard_native::ClipboardWrite;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub use crate::clipboard_native::Context;
+#[cfg(target_os = "windows")]
+pub use crate::clipboard_native::{process_executable_name, ClipboardWrite};
 #[cfg(target_os = "linux")]
 use clipboard_rs::{Clipboard, ClipboardContent};
 #[cfg(target_os = "linux")]

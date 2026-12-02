@@ -1,10 +1,11 @@
 use ::windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
+    System::SystemInformation::GetTickCount,
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-            KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
-            VK_SHIFT, VK_V,
+            KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL,
+            VK_INSERT, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
         },
         WindowsAndMessaging::{
             GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
@@ -20,7 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 use uclip_core::{AppError, ErrorCode};
-use uclip_runtime::clipboard::ClipboardWrite;
+use uclip_runtime::clipboard::{process_executable_name, ClipboardWrite};
+
+const CONTROL_V: (VIRTUAL_KEY, VIRTUAL_KEY) = (VK_CONTROL, VK_V);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Window {
@@ -133,6 +136,7 @@ impl Desktop {
         prepared: Prepared,
         publication: ClipboardWrite,
         app: Option<&tauri::AppHandle>,
+        is_text: bool,
     ) -> Result<(), AppError> {
         let Prepared { target, original } = prepared;
         if self.target != Some(target)
@@ -187,7 +191,7 @@ impl Desktop {
         {
             return Err(target_lost());
         }
-        dispatch(target.focus, publication)?;
+        dispatch(target.focus, publication, is_text)?;
         self.target = None;
         self.last_external = None;
         Ok(())
@@ -206,34 +210,66 @@ pub(super) fn modifiers_released() -> bool {
         .all(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } >= 0)
 }
 
-fn dispatch(focus: Focus, publication: ClipboardWrite) -> Result<(), AppError> {
-    let control = focus.control;
+fn window_class(window: Window) -> String {
     let mut class = [0u16; 256];
-    let length = unsafe { GetClassNameW(control.hwnd(), &mut class) };
-    if length > 0 {
-        let class = String::from_utf16_lossy(&class[..length as usize]).to_ascii_lowercase();
-        // Standard Edit and RichEdit controls accept a paste message addressed to the exact control.
-        if class == "edit"
-            || class.starts_with("richedit")
-            || class.starts_with("windowsforms10.edit.")
+    let length = unsafe { GetClassNameW(window.hwnd(), &mut class) };
+    String::from_utf16_lossy(&class[..length as usize]).to_ascii_lowercase()
+}
+
+fn terminal_shortcut(
+    class: &str,
+    is_text: bool,
+    executable_name: impl FnOnce() -> Option<String>,
+) -> Option<(VIRTUAL_KEY, VIRTUAL_KEY)> {
+    match class {
+        "cascadia_hosting_window_class" | "consolewindowclass" => Some(CONTROL_V),
+        "putty" | "putty.ansi" if is_text => Some((VK_SHIFT, VK_INSERT)),
+        class
+            if is_text
+                && class.starts_with("chrome_widgetwin_")
+                && executable_name().is_some_and(|name| name.eq_ignore_ascii_case("tabby")) =>
         {
-            if !publication.is_current()
-                || foreground() != Some(focus.window)
-                || Focus::read(focus.window) != Some(focus)
-            {
-                return Err(target_lost());
-            }
-            return unsafe { PostMessageW(Some(control.hwnd()), WM_PASTE, WPARAM(0), LPARAM(0)) }
-                .map_err(|_| target_lost());
+            Some((VK_SHIFT, VK_INSERT))
         }
+        _ => None,
     }
+}
+
+fn dispatch(focus: Focus, publication: ClipboardWrite, is_text: bool) -> Result<(), AppError> {
+    let control = focus.control;
+    let class = window_class(control);
+    // Standard Edit and RichEdit controls accept a paste message addressed to the exact control.
+    if class == "edit" || class.starts_with("richedit") || class.starts_with("windowsforms10.edit.")
+    {
+        if !publication.is_current()
+            || foreground() != Some(focus.window)
+            || Focus::read(focus.window) != Some(focus)
+        {
+            return Err(target_lost());
+        }
+        return unsafe { PostMessageW(Some(control.hwnd()), WM_PASTE, WPARAM(0), LPARAM(0)) }
+            .map_err(|_| target_lost());
+    }
+    let class = if focus.window == control {
+        class
+    } else {
+        window_class(focus.window)
+    };
+    let (modifier, paste_key) = terminal_shortcut(&class, is_text, || {
+        process_executable_name(focus.window.pid)
+    })
+    .unwrap_or(CONTROL_V);
+    // Tabby drops consecutive events with identical timestamps. Keep the keyboard input in one batch.
+    let start_time =
+        (paste_key == VK_INSERT).then(|| unsafe { GetTickCount() }.saturating_sub(6).max(1));
+    let time = |offset| start_time.map_or(0, |start| start + offset);
     let keys = [
-        key(VK_CONTROL, false),
-        key(VK_V, false),
-        key(VK_V, true),
-        key(VK_CONTROL, true),
+        key(modifier, false, time(0)),
+        key(paste_key, false, time(2)),
+        key(paste_key, true, time(4)),
+        key(modifier, true, time(6)),
     ];
-    if [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_V]
+    if [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, paste_key]
         .into_iter()
         .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
         || !publication.is_current()
@@ -258,17 +294,22 @@ fn foreground() -> Option<Window> {
     Window::from_handle(unsafe { GetForegroundWindow() })
 }
 
-fn key(code: VIRTUAL_KEY, up: bool) -> INPUT {
+fn key(code: VIRTUAL_KEY, up: bool, time: u32) -> INPUT {
+    let mut flags = if up {
+        KEYEVENTF_KEYUP
+    } else {
+        KEYBD_EVENT_FLAGS(0)
+    };
+    if code == VK_INSERT {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: code,
-                dwFlags: if up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    KEYBD_EVENT_FLAGS(0)
-                },
+                dwFlags: flags,
+                time,
                 ..Default::default()
             },
         },
@@ -277,4 +318,27 @@ fn key(code: VIRTUAL_KEY, up: bool) -> INPUT {
 
 fn target_lost() -> AppError {
     AppError::new(ErrorCode::TargetLost)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_shortcuts_use_window_identity_and_only_shift_insert_text() {
+        let shift_insert = Some((VK_SHIFT, VK_INSERT));
+        assert!(terminal_shortcut("consolewindowclass", true, || None) == Some(CONTROL_V));
+        assert!(
+            terminal_shortcut("cascadia_hosting_window_class", true, || None) == Some(CONTROL_V)
+        );
+        assert!(terminal_shortcut("putty", true, || None) == shift_insert);
+        assert!(terminal_shortcut("putty", false, || None).unwrap_or(CONTROL_V) == CONTROL_V);
+        let electron = "chrome_widgetwin_1";
+        assert!(terminal_shortcut(electron, true, || Some("Tabby".into())) == shift_insert);
+        assert!(terminal_shortcut(electron, true, || Some("chrome".into())).is_none());
+        assert!(terminal_shortcut(electron, true, || None).is_none());
+        assert!(
+            terminal_shortcut(electron, false, || unreachable!()).unwrap_or(CONTROL_V) == CONTROL_V
+        );
+    }
 }

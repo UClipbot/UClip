@@ -348,6 +348,8 @@ impl ClipboardService {
                                 if !valid() {
                                     return Err(AppError::new(ErrorCode::TargetLost));
                                 }
+                                #[cfg(any(target_os = "windows", target_os = "linux"))]
+                                let is_text = matches!(&payload, ClipPayload::Text(_));
                                 #[cfg(target_os = "windows")]
                                 let publication = write(&context, payload, MARKER, &marker)?;
                                 #[cfg(not(target_os = "windows"))]
@@ -380,6 +382,8 @@ impl ClipboardService {
                                             publication,
                                             #[cfg(target_os = "linux")]
                                             selection_owner?,
+                                            #[cfg(any(target_os = "windows", target_os = "linux"))]
+                                            is_text,
                                         )
                                     })();
                                     match dispatched {

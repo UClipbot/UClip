@@ -10,9 +10,7 @@ pub use macos::Context;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
-pub use windows::ClipboardWrite;
-#[cfg(target_os = "windows")]
-pub use windows::Context;
+pub use windows::{process_executable_name, ClipboardWrite, Context};
 pub const MAX_ENCODED_IMAGE: usize = 40 * 1024 * 1024;
 fn error() -> AppError {
     AppError::new(ErrorCode::Clipboard)
