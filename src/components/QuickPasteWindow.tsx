@@ -6,8 +6,9 @@ import {
   cancelQuickPaste,
   expandQuickPaste,
   onQuickPasteChanged,
-  quickPasteDigitSlot,
+  pinQuickPasteImage,
   readQuickPaste,
+  resolveQuickPasteDigitAction,
   selectQuickPaste,
 } from '../platform/quickPaste';
 import { useAppearance } from '../platform/useAppearance';
@@ -29,6 +30,7 @@ export function QuickPasteWindow() {
   const appearance = useAppearance();
   const [view, setView] = useState<QuickPasteSnapshot | null>(null);
   const [error, setError] = useState('');
+  const [refreshError, setRefreshError] = useState('');
   const [busy, setBusy] = useState(false);
   const acting = useRef(false);
   const current = useRef(view);
@@ -45,10 +47,11 @@ export function QuickPasteWindow() {
       try {
         const next = await readQuickPaste();
         if (disposed || request !== generation) return;
-        setError('');
+        if (current.current?.token !== next?.token) setError('');
+        setRefreshError('');
         setView(next);
       } catch (failure) {
-        if (!disposed && request === generation) setError(safeError(failure).message);
+        if (!disposed && request === generation) setRefreshError(safeError(failure).message);
       }
     };
     void onQuickPasteChanged(() => void refresh()).then(
@@ -113,17 +116,27 @@ export function QuickPasteWindow() {
         if (!event.repeat) void act(session, () => cancelQuickPaste(session.token));
         return;
       }
+      const digitAction = resolveQuickPasteDigitAction(event.code, mask, session.quickModifiers);
+      if (digitAction) {
+        event.preventDefault();
+        if (event.repeat || session.loading || session.result) return;
+        const item = session.items[digitAction.slot];
+        if (!item) return;
+        if (digitAction.action === 'pin') {
+          if (item.kind !== 'image') {
+            setError('quick_paste_pin_image_only');
+            return;
+          }
+          void act(session, () => pinQuickPasteImage(session.token, digitAction.slot));
+        } else {
+          void act(session, () => selectQuickPaste(session.token, digitAction.slot));
+        }
+        return;
+      }
       if (mask !== 0 && mask !== session.quickModifiers) return;
       if (keyCode === session.finalKey) {
         event.preventDefault();
         if (!event.repeat) void act(session, () => expandQuickPaste(session.token));
-        return;
-      }
-      const slot = quickPasteDigitSlot(event.code);
-      if (slot === null) return;
-      event.preventDefault();
-      if (!event.repeat && !session.loading && !session.result && session.items[slot]) {
-        void act(session, () => selectQuickPaste(session.token, slot));
       }
     };
     window.addEventListener('keydown', handle);
@@ -131,7 +144,8 @@ export function QuickPasteWindow() {
   }, [os]);
 
   const warning = view?.result?.warning;
-  const failure = error || appearance.error || (view?.error && safeError(view.error).message);
+  const failure =
+    error || refreshError || appearance.error || (view?.error && safeError(view.error).message);
   const result = view?.result;
   const finalKey = view?.finalKey?.replace(/^Key/, '') ?? view?.mainShortcut ?? '';
   const feedbackOnly = view?.feedbackOnly ?? false;
@@ -179,7 +193,7 @@ export function QuickPasteWindow() {
           )}
         {warning && <div>{t(safeError(warning).message)}</div>}
         {failure && <div>{t(failure)}</div>}
-        {!failure && !result && (!view || view.loading) && t('searching')}
+        {!failure && !result && view?.loading && t('searching')}
         {view &&
           !view.loading &&
           !view.items.length &&
@@ -199,6 +213,9 @@ export function QuickPasteWindow() {
       {view && !feedbackOnly && (
         <footer className="quick-paste-footer">
           <span>{t('quick_paste_open_main_0', { 0: finalKey })}</span>
+          {view.items.some((item) => item.kind === 'image') && (
+            <span>{t('quick_paste_shift_pin')}</span>
+          )}
           <span>{t('quick_paste_esc_close')}</span>
         </footer>
       )}

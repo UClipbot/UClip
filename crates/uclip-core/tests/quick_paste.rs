@@ -187,3 +187,98 @@ fn v21_upgrade_adds_default_quick_paste_item_count_and_preserves_existing_prefer
         .unwrap();
     assert_eq!(updated.item_count, QUICK_PASTE_MIN_ITEMS);
 }
+
+#[tokio::test]
+async fn quick_paste_reads_preserve_nuls_and_do_not_wait_behind_storage_worker() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("quick-wal.sqlite3");
+    let service = CoreService::open(path).await.unwrap();
+
+    let preview = format!("before\0after!{}", "🦀".repeat(287));
+    let body = format!("{preview}{}tail", "🦀".repeat(20));
+    let id = service.create_text(body.clone()).await.unwrap();
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered = std::sync::Mutex::new(Some(entered_tx));
+    let release = std::sync::Mutex::new(release_rx);
+    let busy = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service
+                .search_history(
+                    HistoryQuery {
+                        query: "tail".into(),
+                        regex: false,
+                        kind: None,
+                        pinned_only: false,
+                        collection_id: None,
+                        offset: 0,
+                        expected_revision: None,
+                    },
+                    false,
+                    None,
+                    Option::<fn(HistoryPage)>::None,
+                    move || {
+                        if let Some(tx) = entered.lock().unwrap().take() {
+                            let _ = tx.send(());
+                            let _ = release.lock().unwrap().recv();
+                        }
+                        false
+                    },
+                )
+                .await
+        }
+    });
+
+    entered_rx.await.unwrap();
+
+    // While the storage writer thread is blocked inside search_history, WAL read-only
+    // Quick Paste queries and settings reads must still complete immediately.
+    let slots = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        service.quick_paste_slots(false, QUICK_PASTE_DEFAULT_ITEMS),
+    )
+    .await
+    .expect("quick_paste_slots stalled behind storage worker")
+    .unwrap();
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].id, id);
+    assert_eq!(slots[0].item.text, preview);
+
+    let payload = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        service.read_quick_paste_slot(slots[0].id.clone(), slots[0].revision.clone()),
+    )
+    .await
+    .expect("read_quick_paste_slot stalled behind storage worker")
+    .unwrap();
+    assert_eq!(payload, ClipPayload::Text(body));
+
+    let settings = tokio::time::timeout(std::time::Duration::from_millis(500), service.settings())
+        .await
+        .expect("settings stalled behind storage worker")
+        .unwrap();
+    assert_eq!(settings.revision, "0");
+
+    let _ = release_tx.send(());
+    let _ = busy.await.unwrap();
+
+    service.shutdown().await.unwrap();
+    assert_eq!(
+        service
+            .quick_paste_slots(false, QUICK_PASTE_DEFAULT_ITEMS)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        service
+            .read_quick_paste_slot(id, "0".into())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Unavailable
+    );
+}

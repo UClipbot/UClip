@@ -14,6 +14,7 @@
     "allow-start-window-resize",
     "allow-quick-paste-snapshot",
     "allow-select-quick-paste",
+    "allow-pin-quick-paste-image",
     "allow-expand-quick-paste",
     "allow-cancel-quick-paste"
   ]

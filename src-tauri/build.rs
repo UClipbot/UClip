@@ -41,6 +41,7 @@ fn main() {
             "update_quick_paste_settings",
             "quick_paste_snapshot",
             "select_quick_paste",
+            "pin_quick_paste_image",
             "expand_quick_paste",
             "cancel_quick_paste",
             "resize_auxiliary_corner",

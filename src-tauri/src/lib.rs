@@ -11,6 +11,7 @@ mod hover_preview;
 mod native_tray_menu;
 mod paste;
 mod paths;
+mod pinned_image;
 mod platform;
 mod quick_paste;
 #[cfg(target_os = "linux")]
@@ -86,6 +87,7 @@ pub fn run() {
         .manage(window_frame::ThemeReadiness::default())
         .manage(hover_preview::PreviewState::default())
         .manage(quick_paste::QuickPasteState::default())
+        .manage(pinned_image::PinnedImageState::default())
         .manage(auxiliary_window::SizeState::default())
         .manage(tray_menu::TrayMenuAnchor::default())
         .on_window_event(|window, event| {
@@ -135,6 +137,7 @@ pub fn run() {
             commands::update_quick_paste_settings,
             quick_paste::quick_paste_snapshot,
             quick_paste::select_quick_paste,
+            quick_paste::pin_quick_paste_image,
             quick_paste::expand_quick_paste,
             quick_paste::cancel_quick_paste,
             auxiliary_window::resize_auxiliary_corner,
@@ -361,6 +364,7 @@ pub(crate) fn shutdown(app: tauri::AppHandle) {
         return;
     }
     tauri::async_runtime::spawn(async move {
+        pinned_image::close_all(&app);
         let _ = desktop::save_placement(&app).await;
         auxiliary_window::save_pending(&app).await;
         let clipboard = app

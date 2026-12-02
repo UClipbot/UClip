@@ -1,7 +1,7 @@
 use std::{fs, path::PathBuf};
 
 use uclip_core::{AppError, CoreService, ErrorCode};
-use uclip_runtime::paths::{self, DATABASE, DATA_PROFILE};
+use uclip_runtime::paths::{self, DATABASE};
 
 pub struct Location {
     pub path: PathBuf,
@@ -19,11 +19,12 @@ impl Location {
             paths::data_dir(true)?
         } else if portable {
             let executable = std::env::current_exe().map_err(|_| crate::storage())?;
-            executable
-                .parent()
-                .ok_or_else(crate::storage)?
-                .join("uclip-data")
-                .join(DATA_PROFILE)
+            paths::profile_dir(
+                executable
+                    .parent()
+                    .ok_or_else(crate::storage)?
+                    .join("uclip-data"),
+            )
         } else if let Some(path) = std::env::var_os("UCLIP_DATA_DIR") {
             path.into()
         } else {

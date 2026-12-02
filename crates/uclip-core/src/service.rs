@@ -1,6 +1,6 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
 
 use crate::{AppError, ErrorCode, SettingsSnapshot, Storage, SyncCapacity, UpdateSettings};
 
@@ -9,27 +9,33 @@ type Operation = Box<dyn FnOnce(Result<&mut Storage, AppError>) + Send>;
 type Reply<T> = oneshot::Sender<Result<T, AppError>>;
 
 enum Request {
-    Settings(Reply<SettingsSnapshot>),
     Update(UpdateSettings, Reply<SettingsSnapshot>),
     Operation(Operation),
     Shutdown(Reply<()>),
 }
 
-/// Bounded admission, one SQLite owner, and replies only after transaction completion.
+/// Bounded admission, one SQLite writer, and a WAL read-only connection for latency-sensitive reads.
 #[derive(Clone)]
 pub struct CoreService {
     sender: mpsc::Sender<Request>,
+    reader: Arc<Mutex<Option<rusqlite::Connection>>>,
+    read_admission: Arc<Semaphore>,
 }
 
 impl CoreService {
     pub async fn open(path: PathBuf) -> Result<Self, AppError> {
         let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
         let (ready_tx, ready_rx) = oneshot::channel();
+        let reader = Arc::new(Mutex::new(None));
+        let worker_reader = reader.clone();
         std::thread::Builder::new()
             .name("uclip-storage".into())
             .spawn(move || {
-                let mut storage = match Storage::open(&path) {
-                    Ok(storage) => {
+                let mut storage = match Storage::open(&path)
+                    .and_then(|storage| Ok((storage, Storage::open_readonly(&path)?)))
+                {
+                    Ok((storage, read_connection)) => {
+                        *worker_reader.blocking_lock() = Some(read_connection);
                         let _ = ready_tx.send(Ok(()));
                         storage
                     }
@@ -41,21 +47,19 @@ impl CoreService {
                 while let Some(request) = receiver.blocking_recv() {
                     match request {
                         Request::Operation(run) => run(Ok(&mut storage)),
-                        Request::Settings(reply) => {
-                            let _ = reply.send(storage.settings());
-                        }
                         Request::Update(input, reply) => {
                             let _ = reply.send(storage.update_settings(input));
                         }
                         Request::Shutdown(reply) => {
                             receiver.close();
+                            *worker_reader.blocking_lock() = None;
                             // Requests admitted behind shutdown are rejected explicitly.
                             while let Some(pending) = receiver.blocking_recv() {
                                 match pending {
                                     Request::Operation(run) => {
                                         run(Err(AppError::new(ErrorCode::Unavailable)))
                                     }
-                                    Request::Settings(r) | Request::Update(_, r) => {
+                                    Request::Update(_, r) => {
                                         let _ = r.send(Err(AppError::new(ErrorCode::Unavailable)));
                                     }
                                     Request::Shutdown(r) => {
@@ -75,7 +79,34 @@ impl CoreService {
         ready_rx
             .await
             .map_err(|_| AppError::new(ErrorCode::Unavailable))??;
-        Ok(Self { sender })
+        Ok(Self {
+            sender,
+            reader,
+            read_admission: Arc::new(Semaphore::new(QUEUE_CAPACITY)),
+        })
+    }
+
+    async fn read_only<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&rusqlite::Connection) -> Result<T, AppError> + Send + 'static,
+    ) -> Result<T, AppError> {
+        let permit = self
+            .read_admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AppError::new(ErrorCode::Busy))?;
+        // Queue behind the connection asynchronously so only one read occupies the blocking pool.
+        let guard = self.reader.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            // Keep admission and connection ownership even if the caller stops waiting.
+            let _permit = permit;
+            let connection = guard
+                .as_ref()
+                .ok_or_else(|| AppError::new(ErrorCode::Unavailable))?;
+            operation(connection)
+        })
+        .await
+        .map_err(|_| AppError::new(ErrorCode::Unavailable))?
     }
 
     fn submit(&self, request: Request) -> Result<(), AppError> {
@@ -88,11 +119,7 @@ impl CoreService {
     }
 
     pub async fn settings(&self) -> Result<SettingsSnapshot, AppError> {
-        let (reply, response) = oneshot::channel();
-        self.submit(Request::Settings(reply))?;
-        response
-            .await
-            .map_err(|_| AppError::new(ErrorCode::Unavailable))?
+        self.read_only(Storage::settings_on).await
     }
 
     pub async fn update_settings(
@@ -345,7 +372,7 @@ impl CoreService {
         include_pinned: bool,
         limit: u32,
     ) -> Result<Vec<crate::QuickPasteSlot>, AppError> {
-        self.operation(move |s| s.quick_paste_slots(include_pinned, limit))
+        self.read_only(move |conn| Storage::quick_paste_slots_on(conn, include_pinned, limit))
             .await
     }
     pub async fn read_quick_paste_slot(
@@ -353,7 +380,7 @@ impl CoreService {
         id: String,
         revision: String,
     ) -> Result<crate::ClipPayload, AppError> {
-        self.operation(move |s| s.read_quick_paste_slot(&id, &revision))
+        self.read_only(move |conn| Storage::read_quick_paste_slot_on(conn, &id, &revision))
             .await
     }
     pub async fn auxiliary_window_size(
@@ -496,13 +523,57 @@ mod tests {
     async fn full_queue_returns_busy_before_accepting_work() {
         // Keep receiver alive without a consumer to test admission deterministically.
         let (sender, _receiver) = mpsc::channel(1);
-        let service = CoreService { sender };
-        let (first, _) = oneshot::channel();
-        service.submit(Request::Settings(first)).unwrap();
-        let (second, _) = oneshot::channel();
+        let service = CoreService {
+            sender,
+            reader: Arc::new(Mutex::new(None)),
+            read_admission: Arc::new(Semaphore::new(QUEUE_CAPACITY)),
+        };
+        let _first = service.submit_operation(|_| Ok(())).unwrap();
         assert_eq!(
-            service.submit(Request::Settings(second)).unwrap_err().code,
+            service.submit_operation(|_| Ok(())).unwrap_err().code,
             ErrorCode::Busy
         );
+    }
+
+    #[test]
+    fn queued_reads_are_bounded_and_leave_the_blocking_pool_free() {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+            time::Duration,
+        };
+
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let directory = tempfile::tempdir().unwrap();
+                let service = CoreService::open(directory.path().join("read.sqlite3"))
+                    .await
+                    .unwrap();
+                let reader = service.reader.lock().await;
+                let mut reads: Vec<_> = (0..QUEUE_CAPACITY)
+                    .map(|_| Box::pin(service.settings()))
+                    .collect();
+                let mut context = Context::from_waker(Waker::noop());
+                for read in &mut reads {
+                    assert!(read.as_mut().poll(&mut context).is_pending());
+                }
+
+                assert_eq!(service.settings().await.unwrap_err().code, ErrorCode::Busy);
+                tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| {}))
+                    .await
+                    .expect("waiting reads should leave the blocking pool free")
+                    .unwrap();
+
+                drop(reads.pop());
+                assert_eq!(service.read_admission.available_permits(), 1);
+                drop(reads);
+                drop(reader);
+                assert_eq!(service.settings().await.unwrap().revision, "0");
+                service.shutdown().await.unwrap();
+            });
     }
 }

@@ -519,19 +519,7 @@ impl Storage {
                 .get_ref(2)?
                 .as_bytes()
                 .map_err(|_| AppError::new(ErrorCode::Storage))?;
-            let text = match str::from_utf8(bytes) {
-                Err(error)
-                    if matcher.is_none()
-                        && kind == ClipKind::Text
-                        && bytes.len() == HISTORY_PREVIEW_BYTES
-                        && error.error_len().is_none() =>
-                {
-                    // The byte prefix can end partway through a later character.
-                    str::from_utf8(&bytes[..error.valid_up_to()])
-                }
-                result => result,
-            }
-            .map_err(|_| AppError::new(ErrorCode::Storage))?;
+            let text = decode_preview_text(bytes, matcher.is_none() && kind == ClipKind::Text)?;
             let paths = (kind == ClipKind::Files)
                 .then(|| serde_json::from_str::<Vec<String>>(text))
                 .transpose()
@@ -616,35 +604,76 @@ impl Storage {
         include_pinned: bool,
         limit: u32,
     ) -> Result<Vec<QuickPasteSlot>, AppError> {
+        Self::quick_paste_slots_on(&self.connection, include_pinned, limit)
+    }
+
+    pub(crate) fn quick_paste_slots_on(
+        connection: &rusqlite::Connection,
+        include_pinned: bool,
+        limit: u32,
+    ) -> Result<Vec<QuickPasteSlot>, AppError> {
         if !(crate::QUICK_PASTE_MIN_ITEMS..=crate::QUICK_PASTE_MAX_ITEMS).contains(&limit) {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
-        let order = if crate::replica::enrolled(&self.connection)? {
+        let snapshot = connection.unchecked_transaction()?;
+        let order = if crate::replica::enrolled(&snapshot)? {
             "captured_at"
         } else {
             "sequence"
         };
-        let mut statement = self.connection.prepare(&format!(
-            "SELECT id, revision, kind, CASE WHEN kind='text' THEN substr(text,1,300) ELSE '' END, file_count
-             FROM clips WHERE deleted=0 AND (?1 OR pinned=0) ORDER BY {order} DESC,id LIMIT ?2",
+        // Separate branches let SQLite seek directly into the (deleted, pinned, order, id) index
+        // when pinned items are excluded instead of scanning past pinned rows.
+        let filter = if include_pinned {
+            "deleted=0"
+        } else {
+            "deleted=0 AND pinned=0"
+        };
+        let mut statement = snapshot.prepare(&format!(
+            "SELECT id, revision, kind,
+                    CASE WHEN kind='text' THEN substr(CAST(text AS BLOB),1,{HISTORY_PREVIEW_BYTES}) ELSE X'' END,
+                    file_count
+             FROM clips WHERE {filter} ORDER BY {order} DESC,id LIMIT ?1",
         ))?;
-        let slots = statement.query_map(params![include_pinned, limit], |row| {
-            Ok(QuickPasteSlot {
+        let mut rows = statement.query([limit])?;
+        let mut slots = Vec::with_capacity(limit as usize);
+        while let Some(row) = rows.next()? {
+            let kind = parse_kind(&row.get::<_, String>(2)?)?;
+            let text = if kind == ClipKind::Text {
+                let bytes = row
+                    .get_ref(3)?
+                    .as_bytes()
+                    .map_err(|_| AppError::new(ErrorCode::Storage))?;
+                decode_preview_text(bytes, true)?
+                    .chars()
+                    .take(HISTORY_PREVIEW_CHARS)
+                    .collect()
+            } else {
+                String::new()
+            };
+            slots.push(QuickPasteSlot {
                 id: row.get(0)?,
                 revision: row.get::<_, i64>(1)?.to_string(),
                 item: crate::QuickPasteItem {
-                    kind: parse_kind(&row.get::<_, String>(2)?)?,
-                    text: row.get(3)?,
+                    kind,
+                    text,
                     file_count: row.get(4)?,
                     thumbnail: None,
                 },
-            })
-        })?;
-        Ok(slots.collect::<Result<_, _>>()?)
+            });
+        }
+        Ok(slots)
     }
 
     pub fn read_quick_paste_slot(&self, id: &str, revision: &str) -> Result<ClipPayload, AppError> {
-        let snapshot = self.connection.unchecked_transaction()?;
+        Self::read_quick_paste_slot_on(&self.connection, id, revision)
+    }
+
+    pub(crate) fn read_quick_paste_slot_on(
+        connection: &rusqlite::Connection,
+        id: &str,
+        revision: &str,
+    ) -> Result<ClipPayload, AppError> {
+        let snapshot = connection.unchecked_transaction()?;
         Self::read_active_clip(&snapshot, id, Some(mutation_revision(revision)?))
     }
 
@@ -1317,6 +1346,21 @@ impl LocalDeletionTracker {
             }
         }
     }
+}
+
+fn decode_preview_text(bytes: &[u8], byte_prefixed: bool) -> Result<&str, AppError> {
+    match str::from_utf8(bytes) {
+        Err(error)
+            if byte_prefixed
+                && bytes.len() == HISTORY_PREVIEW_BYTES
+                && error.error_len().is_none() =>
+        {
+            // The byte prefix can end partway through a later character.
+            str::from_utf8(&bytes[..error.valid_up_to()])
+        }
+        result => result,
+    }
+    .map_err(|_| AppError::new(ErrorCode::Storage))
 }
 
 fn validate_clip_ids(ids: &[String]) -> Result<(), AppError> {

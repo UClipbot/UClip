@@ -234,6 +234,42 @@ fn panel_axis(pointer: i64, origin: i64, extent: i64, size: i64, offset: i64) ->
     desired.clamp(origin, last)
 }
 
+type ThumbnailTarget = (usize, String, String);
+
+fn image_thumbnails(slots: &[QuickPasteSlot]) -> Vec<ThumbnailTarget> {
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| slot.item.kind == ClipKind::Image)
+        .map(|(index, slot)| (index, slot.id.clone(), slot.revision.clone()))
+        .collect()
+}
+
+fn apply_slots(
+    app: &tauri::AppHandle,
+    token: &str,
+    slots: Result<Vec<QuickPasteSlot>, AppError>,
+) -> Result<Option<Vec<ThumbnailTarget>>, AppError> {
+    let state = app.state::<QuickPasteState>();
+    let thumbs = {
+        let mut sessions = state.session.lock().map_err(|_| unavailable())?;
+        let Some(session) = sessions.as_mut().filter(|s| s.view.token == token) else {
+            return Ok(None);
+        };
+        session.view.loading = false;
+        match slots {
+            Ok(slots) => {
+                session.view.items = slots.iter().map(|slot| slot.item.clone()).collect();
+                session.slots = slots;
+            }
+            Err(error) => session.view.error = Some(error),
+        }
+        image_thumbnails(&session.slots)
+    };
+    notify(app);
+    Ok(Some(thumbs))
+}
+
 async fn activate(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppError> {
     let transition = TRANSITION.lock().await;
     let state = app.state::<QuickPasteState>();
@@ -273,6 +309,13 @@ async fn activate(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppE
         .as_ref()
         .map_err(Clone::clone)?
         .clone();
+    // Start reading slot metadata alongside window and target setup for the first frame.
+    let slots_task = tauri::async_runtime::spawn({
+        let core = core.clone();
+        let include_pinned = preferences.include_pinned;
+        let item_count = preferences.item_count;
+        async move { core.quick_paste_slots(include_pinned, item_count).await }
+    });
     let pointer = app.cursor_position().map_err(|_| unavailable())?;
     let monitor = app
         .monitor_from_point(pointer.x, pointer.y)
@@ -289,13 +332,31 @@ async fn activate(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppE
     if state.binding() != Some(shortcut) {
         return Ok(());
     }
+    // Pending slots must not delay native focus or block loading-state keyboard input.
+    let (preloaded, pending_slots) = if slots_task.inner().is_finished() {
+        (
+            Some(slots_task.await.unwrap_or_else(|_| Err(unavailable()))),
+            None,
+        )
+    } else {
+        (None, Some(slots_task))
+    };
+    let (loading, initial_items, initial_slots, initial_error, initial_thumbs) = match preloaded {
+        Some(Ok(slots)) => {
+            let items = slots.iter().map(|slot| slot.item.clone()).collect();
+            let thumbs = image_thumbnails(&slots);
+            (false, items, slots, None, thumbs)
+        }
+        Some(Err(error)) => (false, vec![], vec![], Some(error), vec![]),
+        None => (true, vec![], vec![], None, vec![]),
+    };
     let token = uuid::Uuid::new_v4().to_string();
     let final_key = code(shortcut);
     *state.session.lock().map_err(|_| unavailable())? = Some(Session {
         view: QuickPasteSnapshot {
             token: token.clone(),
-            items: vec![],
-            loading: true,
+            items: initial_items,
+            loading,
             copy_only: target.is_none(),
             feedback_only: false,
             final_key: (!digit_key(&final_key) && final_key != "Escape").then(|| final_key.clone()),
@@ -304,15 +365,25 @@ async fn activate(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppE
             quick_code: final_key,
             main_modifiers: modifiers(main_binding),
             quick_modifiers: modifiers(shortcut),
-            error: None,
+            error: initial_error,
             result: None,
         },
-        slots: vec![],
+        slots: initial_slots,
         target,
         active: Arc::new(AtomicBool::new(true)),
         focused: false,
         executing: false,
         published: false,
+    });
+    // Notify the pre-warmed WebView before showing so ready items can paint on first frame.
+    notify(app);
+    let pending_slots = pending_slots.map(|slots_task| {
+        let app = app.clone();
+        let token = token.clone();
+        tauri::async_runtime::spawn(async move {
+            let slots = slots_task.await.unwrap_or_else(|_| Err(unavailable()));
+            apply_slots(&app, &token, slots)
+        })
     });
     let shown = async {
         crate::hover_preview::hide(app, None, false)?;
@@ -364,31 +435,14 @@ async fn activate(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppE
     drop(transition);
 
     // Metadata becomes interactive without waiting for image decoding.
-    let slots = core
-        .quick_paste_slots(preferences.include_pinned, preferences.item_count)
-        .await;
-    let thumbs = {
-        let mut sessions = state.session.lock().map_err(|_| unavailable())?;
-        let Some(session) = sessions.as_mut().filter(|s| s.view.token == token) else {
+    let thumbs = if let Some(task) = pending_slots {
+        let Some(thumbs) = task.await.map_err(|_| unavailable())?? else {
             return Ok(());
         };
-        session.view.loading = false;
-        match slots {
-            Ok(slots) => {
-                session.view.items = slots.iter().map(|slot| slot.item.clone()).collect();
-                session.slots = slots;
-            }
-            Err(error) => session.view.error = Some(error),
-        }
-        session
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, slot)| slot.item.kind == ClipKind::Image)
-            .map(|(index, slot)| (index, slot.id.clone(), slot.revision.clone()))
-            .collect::<Vec<_>>()
+        thumbs
+    } else {
+        initial_thumbs
     };
-    notify(app);
     for (index, id, revision) in thumbs {
         if snapshot(app)?.is_none_or(|view| view.token != token) {
             break;
@@ -667,6 +721,114 @@ pub async fn select_quick_paste(
         }
     }
     result
+}
+
+#[tauri::command]
+pub async fn pin_quick_paste_image(
+    window: WebviewWindow,
+    token: String,
+    slot: usize,
+) -> Result<(), AppError> {
+    let app = window.app_handle();
+    let core = app
+        .state::<AppState>()
+        .core
+        .as_ref()
+        .map_err(Clone::clone)?
+        .clone();
+    let (id, revision, active) = {
+        let _transition = TRANSITION.lock().await;
+        if !window.is_focused().unwrap_or(false) {
+            return Err(target_lost());
+        }
+        let state = app.state::<QuickPasteState>();
+        let mut sessions = state.session.lock().map_err(|_| unavailable())?;
+        let session = sessions
+            .as_mut()
+            .filter(|s| s.view.token == token && s.active.load(Ordering::Acquire))
+            .ok_or_else(target_lost)?;
+        if session.executing || session.view.loading || session.published {
+            return Err(AppError::new(ErrorCode::Busy));
+        }
+        let item = session
+            .slots
+            .get(slot)
+            .ok_or_else(|| AppError::new(ErrorCode::InvalidInput))?;
+        if item.item.kind != ClipKind::Image {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        session.executing = true;
+        session.view.error = None;
+        (
+            item.id.clone(),
+            item.revision.clone(),
+            session.active.clone(),
+        )
+    };
+
+    let payload = core.read_quick_paste_slot(id, revision).await;
+    let image = match payload {
+        Ok(uclip_core::ClipPayload::Image {
+            width,
+            height,
+            rgba,
+        }) => crate::pinned_image::PinnedImageData::new(width, height, rgba),
+        Ok(_) => Err(AppError::new(ErrorCode::InvalidInput)),
+        Err(error) => Err(error),
+    };
+
+    let _transition = TRANSITION.lock().await;
+    if !active.load(Ordering::Acquire) || !window.is_focused().unwrap_or(false) {
+        let _ = close_locked(app, &token);
+        return Err(target_lost());
+    }
+    let image = match image {
+        Ok(image) => image,
+        Err(error) => {
+            if let Ok(mut sessions) = app.state::<QuickPasteState>().session.lock() {
+                if let Some(session) = sessions.as_mut().filter(|s| s.view.token == token) {
+                    session.executing = false;
+                    session.view.error = Some(error.clone());
+                }
+            }
+            notify(app);
+            return Err(error);
+        }
+    };
+
+    let pointer = app
+        .cursor_position()
+        .ok()
+        .or_else(|| {
+            window
+                .outer_position()
+                .ok()
+                .map(|pos| PhysicalPosition::new(f64::from(pos.x), f64::from(pos.y)))
+        })
+        .unwrap_or(PhysicalPosition::new(0.0, 0.0));
+    let monitor = app
+        .monitor_from_point(pointer.x, pointer.y)
+        .ok()
+        .flatten()
+        .or_else(|| window.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten());
+
+    match crate::pinned_image::open(app, image, pointer, monitor).await {
+        Ok(_pin_id) => {
+            close_locked(app, &token)?;
+            Ok(())
+        }
+        Err(error) => {
+            if let Ok(mut sessions) = app.state::<QuickPasteState>().session.lock() {
+                if let Some(session) = sessions.as_mut().filter(|s| s.view.token == token) {
+                    session.executing = false;
+                    session.view.error = Some(error.clone());
+                }
+            }
+            notify(app);
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]

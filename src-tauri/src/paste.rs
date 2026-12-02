@@ -495,11 +495,17 @@ mod x11 {
             } else {
                 0
             };
-            if active != self.previous {
+            // A window manager can clear _NET_ACTIVE_WINDOW mid-transition. Validation
+            // still requires a concrete foreground window before clipboard publication.
+            if active != NONE && active != self.previous {
                 if pid == std::process::id() {
-                    self.target = self
-                        .last_external
-                        .map(|(window, pid)| (window, pid, Instant::now()));
+                    // Quick Paste can prepare a paste before this observer sees the panel focus.
+                    // Keep the same target identity if it was already captured for this activation.
+                    if self.target.map(|(window, pid, _)| (window, pid)) != self.last_external {
+                        self.target = self
+                            .last_external
+                            .map(|(window, pid)| (window, pid, Instant::now()));
+                    }
                 } else {
                     self.target = None;
                     self.last_external = if pid != 0 { Some((active, pid)) } else { None };
@@ -515,6 +521,8 @@ mod x11 {
             self.last_external = None;
             let active = self.active()?;
             let pid = self.property(active, self.pid_atom)?;
+            // The explicit capture has already processed this focus state.
+            self.previous = active;
             if pid != 0 && pid != std::process::id() {
                 self.target = Some((active, pid, Instant::now()));
                 self.last_external = Some((active, pid));
@@ -639,7 +647,9 @@ mod x11 {
                 if current == target && self.focused_window_in_target(target)?.is_some() {
                     break;
                 }
-                if (current != original && current != target) || Instant::now() >= deadline {
+                if (current != NONE && current != original && current != target)
+                    || Instant::now() >= deadline
+                {
                     return Err(fail());
                 }
                 std::thread::sleep(Duration::from_millis(10));

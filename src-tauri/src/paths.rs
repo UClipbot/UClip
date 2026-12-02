@@ -9,8 +9,7 @@ pub fn data_dir(app: &AppHandle) -> Result<PathBuf, AppError> {
         .path()
         .app_local_data_dir()
         .map_err(|_| AppError::new(ErrorCode::Storage))?;
-    // The identifier and profile both differ from the previous production application.
-    Ok(root.join(DATA_PROFILE))
+    Ok(uclip_runtime::paths::profile_dir(root))
 }
 
 pub fn prepare_directory(path: &std::path::Path) -> Result<(), AppError> {

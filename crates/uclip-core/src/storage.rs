@@ -272,9 +272,23 @@ impl Storage {
         Ok(storage)
     }
 
+    pub(crate) fn open_readonly(path: &Path) -> Result<Connection, AppError> {
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(Duration::from_secs(2))?;
+        connection.pragma_update(None, "query_only", true)?;
+        Ok(connection)
+    }
+
     pub fn settings(&self) -> Result<SettingsSnapshot, AppError> {
+        Self::settings_on(&self.connection)
+    }
+
+    pub(crate) fn settings_on(connection: &Connection) -> Result<SettingsSnapshot, AppError> {
         let (theme, language, revision, show_search): (String, String, i64, i64) =
-            self.connection.query_row(
+            connection.query_row(
                 "SELECT theme, language, revision, show_search_by_default FROM settings WHERE singleton = 1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),

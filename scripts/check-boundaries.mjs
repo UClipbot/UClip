@@ -13,6 +13,7 @@ const windowResizePermissions = ['allow-window-resize-available', 'allow-start-w
 const quickSessionCommands = [
   'quick_paste_snapshot',
   'select_quick_paste',
+  'pin_quick_paste_image',
   'expand_quick_paste',
   'cancel_quick_paste',
 ];
