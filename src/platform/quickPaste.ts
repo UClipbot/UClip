@@ -3,16 +3,19 @@ import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import type {
   CopyResult,
   ErrorCode,
+  QuickPasteItem,
   QuickPasteSettings,
   QuickPasteSnapshot,
   UpdateQuickPastePreferences,
 } from '../generated/contracts';
 
 export const readQuickPaste = () => invoke<QuickPasteSnapshot | null>('quick_paste_snapshot');
-export const selectQuickPaste = (token: string, slot: number) =>
-  invoke<CopyResult>('select_quick_paste', { token, slot });
-export const pinQuickPasteImage = (token: string, slot: number) =>
-  invoke<void>('pin_quick_paste_image', { token, slot });
+export const searchQuickPaste = (token: string, request: number, query: string) =>
+  invoke<QuickPasteItem[]>('search_quick_paste', { token, request, query });
+export const selectQuickPaste = (token: string, slot: number, search?: number) =>
+  invoke<CopyResult>('select_quick_paste', { token, slot, search });
+export const pinQuickPasteImage = (token: string, slot: number, search?: number) =>
+  invoke<void>('pin_quick_paste_image', { token, slot, search });
 export const expandQuickPaste = (token: string) => invoke('expand_quick_paste', { token });
 export const cancelQuickPaste = (token: string) => invoke('cancel_quick_paste', { token });
 export const onQuickPasteChanged = (refresh: () => void) =>

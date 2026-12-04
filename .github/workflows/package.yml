@@ -109,11 +109,11 @@ jobs:
     name: Publish preview
     if: github.event_name == 'push' && (github.ref_type == 'tag' || startsWith(github.ref, 'refs/heads/publish/v'))
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 240
     concurrency:
       group: publish-uclip-${{ github.sha }}
     permissions:
-      actions: read
+      actions: write
       contents: write
     steps:
       - uses: actions/checkout@v4
@@ -156,7 +156,9 @@ jobs:
           import { appendFileSync } from 'node:fs';
           import { watchWorkflow } from './scripts/release-ci.mjs';
           const { GITHUB_REPOSITORY, GITHUB_SHA, GITHUB_OUTPUT } = process.env;
-          const { id } = await watchWorkflow(GITHUB_REPOSITORY, 'main', GITHUB_SHA);
+          const { id } = await watchWorkflow(GITHUB_REPOSITORY, 'main', GITHUB_SHA, {
+            retryUnassignedRunner: true,
+          });
           appendFileSync(GITHUB_OUTPUT, `run=${id}\n`);
           JS
       - name: Download installers from the verified build

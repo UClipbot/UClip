@@ -1,7 +1,13 @@
 mod archive;
+mod cloud_http;
+#[cfg(test)]
+mod cloud_tests;
+mod credentials;
 mod dav;
 mod files;
+mod google_drive;
 mod lan;
+mod one_drive;
 mod pairing;
 mod sftp;
 mod transport;
@@ -11,9 +17,9 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender, TrySendError},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     thread,
     time::{Duration, Instant},
@@ -22,14 +28,22 @@ use std::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use uclip_core::{
-    AppError, CoreService, ErrorCode, FileTicket, SyncJoinMode, SyncJoinPreview, SyncRemoteInput,
-    SyncRemoteProgress, SyncRemoteSettings, SyncRole, SyncStatus, UpdateSync,
+    AppError, CoreService, ErrorCode, FileTicket, SyncArchiveState, SyncJoinMode, SyncJoinPreview,
+    SyncRemoteInput, SyncRemoteProgress, SyncRemoteSettings, SyncRemoteTestResult, SyncRole,
+    SyncStatus, UpdateSync,
 };
 use uuid::Uuid;
 
 use self::{
     archive::{Archive, ArchiveCache, ArchiveStore},
+    cloud_http::{validate_access_token, validate_optional_proxy},
+    credentials::{
+        has_injected_token_source, read_injected_token, CloudProvider, CredentialStore,
+        SystemCredentialStore,
+    },
+    google_drive::GoogleDrive,
     lan::{derive, Lan},
+    one_drive::OneDrive,
     transport::{block, limit, reconcile_with_progress, unavailable},
 };
 
@@ -41,12 +55,249 @@ fn invalid() -> AppError {
     AppError::new(ErrorCode::InvalidInput)
 }
 
+fn derive_archive_params(key: &[u8; 32]) -> Result<(String, [u8; 32]), AppError> {
+    let namespace = format!(
+        "uclip-v1-{}",
+        URL_SAFE_NO_PAD.encode(&derive(key, b"uclip/archive/namespace/v1")?[..18])
+    );
+    let encryption_key = derive(key, b"uclip/archive/encryption/v1")?;
+    Ok((namespace, encryption_key))
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+enum StoredRemote {
+    Webdav {
+        url: String,
+        username: String,
+        password: String,
+    },
+    Sftp {
+        host: String,
+        port: u16,
+        directory: String,
+        username: String,
+        password: String,
+        host_key: String,
+    },
+    GoogleDrive {
+        account_id: String,
+        #[serde(default)]
+        account_label: Option<String>,
+        #[serde(default)]
+        proxy_url: Option<String>,
+        #[serde(default)]
+        credential_ref: Option<String>,
+        #[serde(default)]
+        archive_established: bool,
+    },
+    OneDrive {
+        drive_id: String,
+        app_root_id: String,
+        #[serde(default)]
+        account_label: Option<String>,
+        #[serde(default)]
+        proxy_url: Option<String>,
+        #[serde(default)]
+        credential_ref: Option<String>,
+        #[serde(default)]
+        archive_established: bool,
+    },
+}
+
+impl StoredRemote {
+    fn credential_ref(&self) -> Option<&str> {
+        match self {
+            Self::GoogleDrive { credential_ref, .. } | Self::OneDrive { credential_ref, .. } => {
+                credential_ref.as_deref()
+            }
+            Self::Webdav { .. } | Self::Sftp { .. } => None,
+        }
+    }
+
+    fn archive_established(&self) -> bool {
+        match self {
+            Self::GoogleDrive {
+                archive_established,
+                ..
+            }
+            | Self::OneDrive {
+                archive_established,
+                ..
+            } => *archive_established,
+            Self::Webdav { .. } | Self::Sftp { .. } => false,
+        }
+    }
+
+    fn set_archive_established(&mut self, value: bool) {
+        match self {
+            Self::GoogleDrive {
+                archive_established,
+                ..
+            }
+            | Self::OneDrive {
+                archive_established,
+                ..
+            } => *archive_established = value,
+            Self::Webdav { .. } | Self::Sftp { .. } => {}
+        }
+    }
+
+    fn view(&self) -> SyncRemoteSettings {
+        match self {
+            Self::Webdav { url, username, .. } => SyncRemoteSettings::Webdav {
+                url: url.clone(),
+                username: username.clone(),
+            },
+            Self::Sftp {
+                host,
+                port,
+                directory,
+                username,
+                host_key,
+                ..
+            } => SyncRemoteSettings::Sftp {
+                host: host.clone(),
+                port: *port,
+                directory: directory.clone(),
+                username: username.clone(),
+                host_key: host_key.clone(),
+            },
+            Self::GoogleDrive {
+                account_id,
+                account_label,
+                proxy_url,
+                credential_ref,
+                ..
+            } => SyncRemoteSettings::GoogleDrive {
+                account_id: account_id.clone(),
+                account_label: account_label.clone(),
+                proxy_url: proxy_url.clone(),
+                token_injected: credential_ref.is_none()
+                    || has_injected_token_source(CloudProvider::GoogleDrive),
+            },
+            Self::OneDrive {
+                drive_id,
+                app_root_id,
+                account_label,
+                proxy_url,
+                credential_ref,
+                ..
+            } => SyncRemoteSettings::OneDrive {
+                drive_id: drive_id.clone(),
+                app_root_id: app_root_id.clone(),
+                account_label: account_label.clone(),
+                proxy_url: proxy_url.clone(),
+                token_injected: credential_ref.is_none()
+                    || has_injected_token_source(CloudProvider::OneDrive),
+            },
+        }
+    }
+
+    fn to_legacy_pairing(&self) -> Option<LegacyRemote> {
+        match self {
+            Self::Webdav {
+                url,
+                username,
+                password,
+            } => Some(LegacyRemote::Webdav {
+                url: url.clone(),
+                username: username.clone(),
+                password: password.clone(),
+            }),
+            Self::Sftp {
+                host,
+                port,
+                directory,
+                username,
+                password,
+                host_key,
+            } => Some(LegacyRemote::Sftp {
+                host: host.clone(),
+                port: *port,
+                directory: directory.clone(),
+                username: username.clone(),
+                password: password.clone(),
+                host_key: host_key.clone(),
+            }),
+            // Cloud credentials and proxy config stay on this device; legacy pairing sends group info only.
+            Self::GoogleDrive { .. } | Self::OneDrive { .. } => None,
+        }
+    }
+}
+
+/// Wire-compatible legacy remote configuration for 8-digit LAN pairing.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub(super) enum LegacyRemote {
+    Webdav {
+        url: String,
+        username: String,
+        password: String,
+    },
+    Sftp {
+        host: String,
+        port: u16,
+        directory: String,
+        username: String,
+        password: String,
+        host_key: String,
+    },
+}
+
+impl From<LegacyRemote> for StoredRemote {
+    fn from(remote: LegacyRemote) -> Self {
+        match remote {
+            LegacyRemote::Webdav {
+                url,
+                username,
+                password,
+            } => Self::Webdav {
+                url,
+                username,
+                password,
+            },
+            LegacyRemote::Sftp {
+                host,
+                port,
+                directory,
+                username,
+                password,
+                host_key,
+            } => Self::Sftp {
+                host,
+                port,
+                directory,
+                username,
+                password,
+                host_key,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PairingProfile {
+    pub code: Option<String>,
+    pub lan: bool,
+    pub remote: Option<LegacyRemote>,
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     code: Option<String>,
     lan: bool,
-    remote: Option<SyncRemoteInput>,
+    remote: Option<StoredRemote>,
 }
 
 const CODE_PREFIX: &str = "uclip1-";
@@ -72,25 +323,27 @@ pub fn is_pairing_code(text: &str) -> bool {
     decode_code(text).is_ok()
 }
 
-fn validate_remote(remote: &SyncRemoteInput) -> Result<(), AppError> {
-    let valid =
-        |text: &str, limit: usize| text.len() <= limit && !text.chars().any(char::is_control);
+fn valid_text(text: &str, limit: usize) -> bool {
+    text.len() <= limit && !text.chars().any(char::is_control)
+}
+
+fn validate_stored_remote(remote: &StoredRemote) -> Result<(), AppError> {
     match remote {
-        SyncRemoteInput::Webdav {
+        StoredRemote::Webdav {
             url,
             username,
             password,
         } => {
-            if !valid(url, 2048)
-                || !valid(username, 256)
-                || !valid(password, 2048)
+            if !valid_text(url, 2048)
+                || !valid_text(username, 256)
+                || !valid_text(password, 2048)
                 || (username.is_empty() && !password.is_empty())
             {
                 return Err(invalid());
             }
             dav::endpoint(url)?;
         }
-        SyncRemoteInput::Sftp {
+        StoredRemote::Sftp {
             host,
             port,
             directory,
@@ -99,22 +352,71 @@ fn validate_remote(remote: &SyncRemoteInput) -> Result<(), AppError> {
             host_key,
         } => {
             if host.is_empty()
-                || !valid(host, 253)
+                || !valid_text(host, 253)
                 || host.chars().any(char::is_whitespace)
                 || host.contains(['/', '@', '\\'])
                 || *port == 0
                 || directory.is_empty()
-                || !valid(directory, 2048)
+                || !valid_text(directory, 2048)
                 || !directory.starts_with('/')
                 || directory.split('/').any(|part| matches!(part, "." | ".."))
                 || username.is_empty()
-                || !valid(username, 256)
+                || !valid_text(username, 256)
                 || password.is_empty()
-                || !valid(password, 2048)
+                || !valid_text(password, 2048)
             {
                 return Err(invalid());
             }
             sftp::fingerprint(host_key)?;
+        }
+        StoredRemote::GoogleDrive {
+            account_id,
+            account_label,
+            proxy_url,
+            credential_ref,
+            ..
+        } => {
+            if account_id.is_empty() || !valid_text(account_id, 256) {
+                return Err(invalid());
+            }
+            if let Some(label) = account_label {
+                if !valid_text(label, 256) {
+                    return Err(invalid());
+                }
+            }
+            validate_optional_proxy(proxy_url.as_deref())?;
+            if let Some(reference) = credential_ref {
+                if reference.is_empty() || !valid_text(reference, 128) {
+                    return Err(invalid());
+                }
+            }
+        }
+        StoredRemote::OneDrive {
+            drive_id,
+            app_root_id,
+            account_label,
+            proxy_url,
+            credential_ref,
+            ..
+        } => {
+            if drive_id.is_empty()
+                || !valid_text(drive_id, 256)
+                || app_root_id.is_empty()
+                || !valid_text(app_root_id, 256)
+            {
+                return Err(invalid());
+            }
+            if let Some(label) = account_label {
+                if !valid_text(label, 256) {
+                    return Err(invalid());
+                }
+            }
+            validate_optional_proxy(proxy_url.as_deref())?;
+            if let Some(reference) = credential_ref {
+                if reference.is_empty() || !valid_text(reference, 128) {
+                    return Err(invalid());
+                }
+            }
         }
     }
     Ok(())
@@ -130,7 +432,7 @@ impl Profile {
             return Err(storage());
         }
         if let Some(remote) = &profile.remote {
-            validate_remote(remote)?;
+            validate_stored_remote(remote)?;
         }
         Ok(profile)
     }
@@ -140,26 +442,231 @@ impl Profile {
     }
 
     fn view(&self) -> Option<SyncRemoteSettings> {
-        self.remote.as_ref().map(|remote| match remote {
-            SyncRemoteInput::Webdav { url, username, .. } => SyncRemoteSettings::Webdav {
-                url: url.clone(),
-                username: username.clone(),
-            },
-            SyncRemoteInput::Sftp {
-                host,
-                port,
-                directory,
-                username,
-                host_key,
-                ..
-            } => SyncRemoteSettings::Sftp {
-                host: host.clone(),
-                port: *port,
-                directory: directory.clone(),
-                username: username.clone(),
-                host_key: host_key.clone(),
-            },
-        })
+        self.remote.as_ref().map(StoredRemote::view)
+    }
+
+    fn to_pairing(&self) -> PairingProfile {
+        PairingProfile {
+            code: self.code.clone(),
+            lan: self.lan,
+            remote: self
+                .remote
+                .as_ref()
+                .and_then(StoredRemote::to_legacy_pairing),
+        }
+    }
+}
+
+trait CloudConnector: Send + Sync {
+    fn connect_google_drive(
+        &self,
+        token: &str,
+        proxy_url: Option<&str>,
+        namespace: &str,
+        expected_account_id: Option<&str>,
+    ) -> Result<GoogleDrive, AppError>;
+
+    fn connect_one_drive(
+        &self,
+        token: &str,
+        proxy_url: Option<&str>,
+        namespace: &str,
+        expected_target: Option<(&str, &str)>,
+        read_only: bool,
+        require_established: bool,
+    ) -> Result<OneDrive, AppError>;
+}
+
+struct ProductionCloudConnector;
+
+impl CloudConnector for ProductionCloudConnector {
+    fn connect_google_drive(
+        &self,
+        token: &str,
+        proxy_url: Option<&str>,
+        namespace: &str,
+        expected_account_id: Option<&str>,
+    ) -> Result<GoogleDrive, AppError> {
+        GoogleDrive::connect(token, proxy_url, namespace, expected_account_id)
+    }
+
+    fn connect_one_drive(
+        &self,
+        token: &str,
+        proxy_url: Option<&str>,
+        namespace: &str,
+        expected_target: Option<(&str, &str)>,
+        read_only: bool,
+        require_established: bool,
+    ) -> Result<OneDrive, AppError> {
+        OneDrive::connect(
+            token,
+            proxy_url,
+            namespace,
+            expected_target,
+            read_only,
+            require_established,
+        )
+    }
+}
+
+struct PreflightOutcome {
+    stored_remote: StoredRemote,
+    token_to_store: Option<String>,
+    test_result: SyncRemoteTestResult,
+}
+
+fn resolve_input_token(
+    provider: CloudProvider,
+    access_token: Option<&str>,
+) -> Result<(String, bool), AppError> {
+    if let Some(raw) = access_token.filter(|token| !token.is_empty()) {
+        return Ok((validate_access_token(raw)?, true));
+    }
+    if let Some(injected) = read_injected_token(provider)? {
+        return Ok((injected, false));
+    }
+    Err(AppError::new(ErrorCode::SyncAuthentication))
+}
+
+fn resolve_runtime_token(
+    provider: CloudProvider,
+    credential_ref: Option<&str>,
+    credentials: &dyn CredentialStore,
+) -> Result<String, AppError> {
+    // Explicit deployment-injected token acts as an override source read on start / round.
+    if let Some(injected) = read_injected_token(provider)? {
+        return Ok(injected);
+    }
+    if let Some(reference) = credential_ref {
+        return credentials
+            .load(reference)?
+            .ok_or_else(|| AppError::new(ErrorCode::SyncAuthentication));
+    }
+    Err(AppError::new(ErrorCode::SyncAuthentication))
+}
+
+fn preflight_cloud_remote(
+    group_key: &[u8; 32],
+    current_remote: Option<&StoredRemote>,
+    input: &SyncRemoteInput,
+    connector: &dyn CloudConnector,
+) -> Result<PreflightOutcome, AppError> {
+    let (namespace, encryption_key) = derive_archive_params(group_key)?;
+    match input {
+        SyncRemoteInput::GoogleDrive {
+            access_token,
+            proxy_url,
+        } => {
+            let proxy_url = validate_optional_proxy(proxy_url.as_deref())?;
+            let (token, from_input) =
+                resolve_input_token(CloudProvider::GoogleDrive, access_token.as_deref())?;
+            let store =
+                connector.connect_google_drive(&token, proxy_url.as_deref(), &namespace, None)?;
+            let account = store.account().clone();
+            let inspection = Archive::inspect_only(store, encryption_key)?;
+            let same_target = matches!(
+                current_remote,
+                Some(StoredRemote::GoogleDrive { account_id, .. })
+                    if account_id == &account.permission_id
+            );
+            let replacing_target = current_remote.is_some() && !same_target;
+            let prior_established =
+                same_target && current_remote.is_some_and(StoredRemote::archive_established);
+            if prior_established && inspection.manifest_count == 0 {
+                return Err(AppError::new(ErrorCode::SyncArchiveMissing));
+            }
+            let archive_established = prior_established || inspection.manifest_count > 0;
+            let stored_remote = StoredRemote::GoogleDrive {
+                account_id: account.permission_id,
+                account_label: account.label,
+                proxy_url,
+                credential_ref: None,
+                archive_established,
+            };
+            let mut view = stored_remote.view();
+            if let SyncRemoteSettings::GoogleDrive { token_injected, .. } = &mut view {
+                *token_injected = !from_input;
+            }
+            Ok(PreflightOutcome {
+                stored_remote,
+                token_to_store: from_input.then_some(token),
+                test_result: SyncRemoteTestResult {
+                    remote: view,
+                    archive_state: if inspection.manifest_count > 0 {
+                        SyncArchiveState::Existing
+                    } else {
+                        SyncArchiveState::Empty
+                    },
+                    manifest_count: inspection.manifest_count,
+                    record_count: inspection.record_count,
+                    replacing_target,
+                    same_target,
+                },
+            })
+        }
+        SyncRemoteInput::OneDrive {
+            access_token,
+            proxy_url,
+        } => {
+            let proxy_url = validate_optional_proxy(proxy_url.as_deref())?;
+            let (token, from_input) =
+                resolve_input_token(CloudProvider::OneDrive, access_token.as_deref())?;
+            let store = connector.connect_one_drive(
+                &token,
+                proxy_url.as_deref(),
+                &namespace,
+                None,
+                true,
+                false,
+            )?;
+            let target = store.target().clone();
+            let inspection = Archive::inspect_only(store, encryption_key)?;
+            let same_target = matches!(
+                current_remote,
+                Some(StoredRemote::OneDrive {
+                    drive_id,
+                    app_root_id,
+                    ..
+                }) if drive_id == &target.drive_id && app_root_id == &target.app_root_id
+            );
+            let replacing_target = current_remote.is_some() && !same_target;
+            let prior_established =
+                same_target && current_remote.is_some_and(StoredRemote::archive_established);
+            if prior_established && inspection.manifest_count == 0 {
+                return Err(AppError::new(ErrorCode::SyncArchiveMissing));
+            }
+            let archive_established = prior_established || inspection.manifest_count > 0;
+            let stored_remote = StoredRemote::OneDrive {
+                drive_id: target.drive_id,
+                app_root_id: target.app_root_id,
+                account_label: target.label,
+                proxy_url,
+                credential_ref: None,
+                archive_established,
+            };
+            let mut view = stored_remote.view();
+            if let SyncRemoteSettings::OneDrive { token_injected, .. } = &mut view {
+                *token_injected = !from_input;
+            }
+            Ok(PreflightOutcome {
+                stored_remote,
+                token_to_store: from_input.then_some(token),
+                test_result: SyncRemoteTestResult {
+                    remote: view,
+                    archive_state: if inspection.manifest_count > 0 {
+                        SyncArchiveState::Existing
+                    } else {
+                        SyncArchiveState::Empty
+                    },
+                    manifest_count: inspection.manifest_count,
+                    record_count: inspection.record_count,
+                    replacing_target,
+                    same_target,
+                },
+            })
+        }
+        SyncRemoteInput::Webdav { .. } | SyncRemoteInput::Sftp { .. } => Err(invalid()),
     }
 }
 
@@ -176,18 +683,23 @@ struct RemoteWorker {
     report: Arc<Mutex<RemoteReport>>,
 }
 
+struct RemoteWorkerContext {
+    core: CoreService,
+    runtime: Weak<Mutex<Runtime>>,
+    active_epoch: Arc<AtomicU64>,
+    my_epoch: u64,
+    connector: Arc<dyn CloudConnector>,
+    credentials: Arc<dyn CredentialStore>,
+}
+
 impl RemoteWorker {
     fn start(
-        core: CoreService,
+        context: RemoteWorkerContext,
         key: [u8; 32],
         device: String,
-        settings: SyncRemoteInput,
+        mut settings: StoredRemote,
     ) -> Result<Self, AppError> {
-        let name = format!(
-            "uclip-v1-{}",
-            URL_SAFE_NO_PAD.encode(&derive(&key, b"uclip/archive/namespace/v1")?[..18])
-        );
-        let key = derive(&key, b"uclip/archive/encryption/v1")?;
+        let (name, encryption_key) = derive_archive_params(&key)?;
         let stop = Arc::new(AtomicBool::new(false));
         let report = Arc::new(Mutex::new(RemoteReport {
             progress: Some(SyncRemoteProgress::Queued),
@@ -196,28 +708,51 @@ impl RemoteWorker {
         let (request, wake) = mpsc::sync_channel(1);
         let signal = stop.clone();
         let status = report.clone();
+        let my_epoch = context.my_epoch;
+        let active_epoch = context.active_epoch.clone();
         thread::Builder::new()
             .name("uclip-sync-storage".into())
             .spawn(move || {
                 let mut cache = ArchiveCache::new();
-                while !signal.load(Ordering::Acquire) {
+                let mut consecutive_rate_limits = 0u32;
+                let is_active = || {
+                    !signal.load(Ordering::Acquire)
+                        && active_epoch.load(Ordering::Acquire) == my_epoch
+                };
+                while is_active() {
                     let progress = |stage| {
-                        if let Ok(mut report) = status.lock() {
-                            report.progress = Some(stage);
+                        if is_active() {
+                            if let Ok(mut report) = status.lock() {
+                                report.progress = Some(stage);
+                            }
                         }
                     };
                     progress(SyncRemoteProgress::Connecting);
                     // An explicit request may arrive just as the automatic timer wakes.
                     let _ = wake.try_recv();
+                    let mut retry_hint: Option<Duration> = None;
+                    let mut became_established = false;
                     let result = match &settings {
-                        SyncRemoteInput::Webdav {
+                        StoredRemote::Webdav {
                             url,
                             username,
                             password,
                         } => dav::Dav::connect(url, username, password, &name).and_then(|store| {
-                            archive_round(&core, store, key, &device, &signal, &mut cache, progress)
+                            archive_round(
+                                &context.core,
+                                store,
+                                encryption_key,
+                                &device,
+                                &signal,
+                                &active_epoch,
+                                my_epoch,
+                                &mut cache,
+                                false,
+                                progress,
+                            )
+                            .map(|(records, _)| records)
                         }),
-                        SyncRemoteInput::Sftp {
+                        StoredRemote::Sftp {
                             host,
                             port,
                             directory,
@@ -228,8 +763,149 @@ impl RemoteWorker {
                             host, *port, directory, username, password, host_key, &name,
                         )
                         .and_then(|store| {
-                            archive_round(&core, store, key, &device, &signal, &mut cache, progress)
+                            archive_round(
+                                &context.core,
+                                store,
+                                encryption_key,
+                                &device,
+                                &signal,
+                                &active_epoch,
+                                my_epoch,
+                                &mut cache,
+                                false,
+                                progress,
+                            )
+                            .map(|(records, _)| records)
                         }),
+                        StoredRemote::GoogleDrive {
+                            account_id,
+                            proxy_url,
+                            credential_ref,
+                            archive_established,
+                            ..
+                        } => {
+                            let require_established = *archive_established;
+                            resolve_runtime_token(
+                                CloudProvider::GoogleDrive,
+                                credential_ref.as_deref(),
+                                context.credentials.as_ref(),
+                            )
+                            .and_then(|token| {
+                                context.connector.connect_google_drive(
+                                    &token,
+                                    proxy_url.as_deref(),
+                                    &name,
+                                    Some(account_id.as_str()),
+                                )
+                            })
+                            .and_then(|store| {
+                                let (res, store_retry, established) = archive_round_cloud(
+                                    &context.core,
+                                    store,
+                                    |s| s.retry_after(),
+                                    encryption_key,
+                                    &device,
+                                    &signal,
+                                    &active_epoch,
+                                    my_epoch,
+                                    &mut cache,
+                                    require_established,
+                                    progress,
+                                );
+                                retry_hint = store_retry;
+                                became_established = established && !require_established;
+                                res
+                            })
+                        }
+                        StoredRemote::OneDrive {
+                            drive_id,
+                            app_root_id,
+                            proxy_url,
+                            credential_ref,
+                            archive_established,
+                            ..
+                        } => {
+                            let require_established = *archive_established;
+                            resolve_runtime_token(
+                                CloudProvider::OneDrive,
+                                credential_ref.as_deref(),
+                                context.credentials.as_ref(),
+                            )
+                            .and_then(|token| {
+                                context.connector.connect_one_drive(
+                                    &token,
+                                    proxy_url.as_deref(),
+                                    &name,
+                                    Some((drive_id.as_str(), app_root_id.as_str())),
+                                    false,
+                                    require_established,
+                                )
+                            })
+                            .and_then(|store| {
+                                let (res, store_retry, established) = archive_round_cloud(
+                                    &context.core,
+                                    store,
+                                    |s| s.retry_after(),
+                                    encryption_key,
+                                    &device,
+                                    &signal,
+                                    &active_epoch,
+                                    my_epoch,
+                                    &mut cache,
+                                    require_established,
+                                    progress,
+                                );
+                                retry_hint = store_retry;
+                                became_established = established && !require_established;
+                                res
+                            })
+                        }
+                    };
+                    if became_established
+                        && is_active()
+                        && mark_archive_established(
+                            &context.core,
+                            &context.runtime,
+                            &active_epoch,
+                            my_epoch,
+                        )
+                    {
+                        settings.set_archive_established(true);
+                    }
+                    if !is_active() {
+                        break;
+                    }
+                    let wait = match &result {
+                        Ok(_) => {
+                            consecutive_rate_limits = 0;
+                            Duration::from_secs(6)
+                        }
+                        Err(error) if error.code == ErrorCode::SyncRateLimited => {
+                            consecutive_rate_limits = consecutive_rate_limits.saturating_add(1);
+                            retry_hint.unwrap_or_else(|| {
+                                let backoff = 15u64
+                                    .saturating_mul(1u64 << consecutive_rate_limits.min(4))
+                                    .min(300);
+                                Duration::from_secs(backoff)
+                            })
+                        }
+                        Err(error)
+                            if matches!(
+                                error.code,
+                                ErrorCode::SyncAuthentication
+                                    | ErrorCode::SyncArchiveMissing
+                                    | ErrorCode::SyncConflict
+                                    | ErrorCode::SyncQuotaExceeded
+                                    | ErrorCode::SyncCredentialStore
+                            ) =>
+                        {
+                            consecutive_rate_limits = 0;
+                            Duration::from_secs(30)
+                        }
+                        Err(_) => {
+                            consecutive_rate_limits = 0;
+                            Duration::from_secs(6)
+                        }
                     };
                     if let Ok(mut status) = status.lock() {
                         status.progress = None;
@@ -244,9 +920,7 @@ impl RemoteWorker {
                             Err(error) => status.error = Some(error),
                         }
                     }
-                    if wake.recv_timeout(Duration::from_secs(6))
-                        == Err(mpsc::RecvTimeoutError::Disconnected)
-                    {
+                    if wake.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Disconnected) {
                         break;
                     }
                 }
@@ -273,24 +947,117 @@ impl RemoteWorker {
     }
 }
 
+fn mark_archive_established(
+    core: &CoreService,
+    runtime: &Weak<Mutex<Runtime>>,
+    active_epoch: &AtomicU64,
+    my_epoch: u64,
+) -> bool {
+    let Some(runtime) = runtime.upgrade() else {
+        return false;
+    };
+    let Ok(mut state) = runtime.lock() else {
+        return false;
+    };
+    if active_epoch.load(Ordering::Acquire) != my_epoch {
+        return false;
+    }
+    if state
+        .profile
+        .remote
+        .as_ref()
+        .is_none_or(StoredRemote::archive_established)
+    {
+        return state.profile.remote.is_some();
+    }
+    let mut updated = state.profile.clone();
+    if let Some(remote) = updated.remote.as_mut() {
+        remote.set_archive_established(true);
+    }
+    let Ok(encoded) = serde_json::to_string(&updated) else {
+        return false;
+    };
+    if block(core.save_replica_profile(encoded, false)).is_err() {
+        return false;
+    }
+    state.profile = updated;
+    state.config_version = state.config_version.wrapping_add(1);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn archive_round<S: ArchiveStore>(
     core: &CoreService,
     store: S,
     key: [u8; 32],
     device: &str,
     stop: &AtomicBool,
+    active_epoch: &AtomicU64,
+    my_epoch: u64,
     cache: &mut ArchiveCache,
+    require_established: bool,
     progress: impl FnMut(SyncRemoteProgress),
-) -> Result<Option<u32>, AppError> {
-    let mut remote = Archive::with_cache(ActiveStore(store, stop), key, device.into(), cache);
-    reconcile_with_progress(core, &mut remote, progress)
+) -> Result<(Option<u32>, bool), AppError> {
+    let mut remote = Archive::with_cache(
+        ActiveStore {
+            inner: store,
+            stop,
+            active_epoch,
+            my_epoch,
+        },
+        key,
+        device.into(),
+        cache,
+    );
+    remote.set_require_established(require_established);
+    let result = reconcile_with_progress(core, &mut remote, progress)?;
+    Ok((result, remote.established()))
 }
 
-struct ActiveStore<'a, S>(S, &'a AtomicBool);
+#[allow(clippy::too_many_arguments)]
+fn archive_round_cloud<S: ArchiveStore>(
+    core: &CoreService,
+    store: S,
+    retry_after: impl Fn(&S) -> Option<Duration>,
+    key: [u8; 32],
+    device: &str,
+    stop: &AtomicBool,
+    active_epoch: &AtomicU64,
+    my_epoch: u64,
+    cache: &mut ArchiveCache,
+    require_established: bool,
+    progress: impl FnMut(SyncRemoteProgress),
+) -> (Result<Option<u32>, AppError>, Option<Duration>, bool) {
+    let mut remote = Archive::with_cache(
+        ActiveStore {
+            inner: store,
+            stop,
+            active_epoch,
+            my_epoch,
+        },
+        key,
+        device.into(),
+        cache,
+    );
+    remote.set_require_established(require_established);
+    let res = reconcile_with_progress(core, &mut remote, progress);
+    let established = remote.established();
+    let hint = retry_after(&remote.store().inner);
+    (res, hint, established)
+}
+
+struct ActiveStore<'a, S> {
+    inner: S,
+    stop: &'a AtomicBool,
+    active_epoch: &'a AtomicU64,
+    my_epoch: u64,
+}
 
 impl<S> ActiveStore<'_, S> {
     fn active(&self) -> Result<(), AppError> {
-        if self.1.load(Ordering::Acquire) {
+        if self.stop.load(Ordering::Acquire)
+            || self.active_epoch.load(Ordering::Acquire) != self.my_epoch
+        {
             return Err(unavailable());
         }
         Ok(())
@@ -300,13 +1067,14 @@ impl<S> ActiveStore<'_, S> {
 impl<S: ArchiveStore> ArchiveStore for ActiveStore<'_, S> {
     fn list(&mut self, area: archive::Area) -> Result<Vec<archive::ArchiveFile>, AppError> {
         self.active()?;
-        let result = self.0.list(area)?;
+        let result = self.inner.list(area)?;
         self.active()?;
         Ok(result)
     }
+
     fn object_revision(&mut self, name: &str) -> Result<Option<archive::FileRevision>, AppError> {
         self.active()?;
-        let revision = self.0.object_revision(name)?;
+        let revision = self.inner.object_revision(name)?;
         self.active()?;
         Ok(revision)
     }
@@ -318,13 +1086,27 @@ impl<S: ArchiveStore> ArchiveStore for ActiveStore<'_, S> {
         bound: usize,
     ) -> Result<Option<Vec<u8>>, AppError> {
         self.active()?;
-        let data = self.0.read(area, name, bound)?;
+        let data = self.inner.read(area, name, bound)?;
         self.active()?;
         Ok(data)
     }
-    fn read_batch_size(&self) -> usize {
-        self.0.read_batch_size()
+
+    fn read_candidates(
+        &mut self,
+        area: archive::Area,
+        name: &str,
+        bound: usize,
+    ) -> Result<Vec<Vec<u8>>, AppError> {
+        self.active()?;
+        let data = self.inner.read_candidates(area, name, bound)?;
+        self.active()?;
+        Ok(data)
     }
+
+    fn read_batch_size(&self) -> usize {
+        self.inner.read_batch_size()
+    }
+
     fn read_objects(
         &mut self,
         names: &[String],
@@ -334,7 +1116,25 @@ impl<S: ArchiveStore> ArchiveStore for ActiveStore<'_, S> {
         if self.active().is_err() {
             return names.iter().map(|_| Err(unavailable())).collect();
         }
-        let objects = self.0.read_objects(names, bound, Some(self.1));
+        let objects = self.inner.read_objects(names, bound, Some(self.stop));
+        if self.active().is_err() {
+            return names.iter().map(|_| Err(unavailable())).collect();
+        }
+        objects
+    }
+
+    fn read_object_candidates(
+        &mut self,
+        names: &[String],
+        bound: usize,
+        _: Option<&AtomicBool>,
+    ) -> Vec<archive::CandidateRead> {
+        if self.active().is_err() {
+            return names.iter().map(|_| Err(unavailable())).collect();
+        }
+        let objects = self
+            .inner
+            .read_object_candidates(names, bound, Some(self.stop));
         if self.active().is_err() {
             return names.iter().map(|_| Err(unavailable())).collect();
         }
@@ -343,10 +1143,11 @@ impl<S: ArchiveStore> ArchiveStore for ActiveStore<'_, S> {
 
     fn create(&mut self, area: archive::Area, name: &str, data: Vec<u8>) -> Result<bool, AppError> {
         self.active()?;
-        self.0.create(area, name, data)
+        self.inner.create(area, name, data)
     }
+
     fn object_batch_size(&self) -> usize {
-        self.0.object_batch_size()
+        self.inner.object_batch_size()
     }
 
     fn create_objects(
@@ -354,11 +1155,15 @@ impl<S: ArchiveStore> ArchiveStore for ActiveStore<'_, S> {
         objects: Vec<archive::ObjectUpload>,
         _: Option<&AtomicBool>,
     ) -> Vec<Result<bool, AppError>> {
-        self.0.create_objects(objects, Some(self.1))
+        if self.active().is_err() {
+            return objects.into_iter().map(|_| Err(unavailable())).collect();
+        }
+        self.inner.create_objects(objects, Some(self.stop))
     }
+
     fn remove_manifest(&mut self, name: &str) {
         if self.active().is_ok() {
-            self.0.remove_manifest(name);
+            self.inner.remove_manifest(name);
         }
     }
 }
@@ -372,6 +1177,7 @@ impl Drop for RemoteWorker {
 struct Runtime {
     profile: Profile,
     running: bool,
+    config_version: u64,
     lan: Option<Result<Arc<Lan>, AppError>>,
     remote: Option<Result<RemoteWorker, AppError>>,
     pending_join: Option<PendingJoin>,
@@ -390,6 +1196,7 @@ impl Runtime {
         Self {
             profile,
             running,
+            config_version: 0,
             lan: None,
             remote: None,
             pending_join: None,
@@ -407,10 +1214,26 @@ impl Runtime {
         };
     }
 
-    fn start_remote(&mut self, core: &CoreService, device: Uuid) {
+    fn start_remote(
+        &mut self,
+        core: &CoreService,
+        device: Uuid,
+        runtime: &Arc<Mutex<Runtime>>,
+        active_epoch: &Arc<AtomicU64>,
+        connector: &Arc<dyn CloudConnector>,
+        credentials: &Arc<dyn CredentialStore>,
+    ) {
+        let my_epoch = active_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.remote = self.profile.remote.as_ref().map(|remote| {
             RemoteWorker::start(
-                core.clone(),
+                RemoteWorkerContext {
+                    core: core.clone(),
+                    runtime: Arc::downgrade(runtime),
+                    active_epoch: active_epoch.clone(),
+                    my_epoch,
+                    connector: connector.clone(),
+                    credentials: credentials.clone(),
+                },
                 self.profile.key()?.ok_or_else(invalid)?,
                 device.to_string(),
                 remote.clone(),
@@ -425,6 +1248,10 @@ pub struct SyncService {
     device: Uuid,
     incoming: PathBuf,
     runtime: Arc<Mutex<Runtime>>,
+    remote_epoch: Arc<AtomicU64>,
+    remote_config_lock: Arc<Mutex<()>>,
+    connector: Arc<dyn CloudConnector>,
+    credentials: Arc<dyn CredentialStore>,
     pairing_offer: Arc<Mutex<Option<pairing::Offer>>>,
     preparing_join: Arc<Mutex<()>>,
     transfer: Arc<AtomicBool>,
@@ -463,12 +1290,35 @@ impl StagedFiles {
 
 impl SyncService {
     pub fn start(core: CoreService, data_dir: &Path) -> Result<Self, AppError> {
-        Self::open(core, data_dir, true)
+        Self::open(
+            core,
+            data_dir,
+            true,
+            Arc::new(ProductionCloudConnector),
+            Arc::new(SystemCredentialStore),
+        )
     }
 
     /// Edit a stopped profile without briefly announcing a LAN peer or contacting remote storage.
     pub fn configure(core: CoreService, data_dir: &Path) -> Result<Self, AppError> {
-        Self::open(core, data_dir, false)
+        Self::open(
+            core,
+            data_dir,
+            false,
+            Arc::new(ProductionCloudConnector),
+            Arc::new(SystemCredentialStore),
+        )
+    }
+
+    #[cfg(test)]
+    fn open_for_test(
+        core: CoreService,
+        data_dir: &Path,
+        running: bool,
+        connector: Arc<dyn CloudConnector>,
+        credentials: Arc<dyn CredentialStore>,
+    ) -> Result<Self, AppError> {
+        Self::open(core, data_dir, running, connector, credentials)
     }
 
     pub fn configured_status(core: &CoreService) -> Result<SyncStatus, AppError> {
@@ -499,7 +1349,13 @@ impl SyncService {
         Profile::load(core)?.code.ok_or_else(invalid)
     }
 
-    fn open(core: CoreService, data_dir: &Path, running: bool) -> Result<Self, AppError> {
+    fn open(
+        core: CoreService,
+        data_dir: &Path,
+        running: bool,
+        connector: Arc<dyn CloudConnector>,
+        credentials: Arc<dyn CredentialStore>,
+    ) -> Result<Self, AppError> {
         let lock = lock_profile(data_dir)?;
         let incoming = data_dir.join("received-files");
         if running && fs::symlink_metadata(&incoming).is_ok() && prepare_received(&incoming).is_ok()
@@ -510,17 +1366,32 @@ impl SyncService {
         let device = block(core.replica_device())?
             .parse()
             .map_err(|_| storage())?;
-        let mut runtime = Runtime::new(profile, running);
-        if running && runtime.profile.code.is_some() {
-            block(core.enroll_replica())?;
-            runtime.start_lan(&core, device);
-            runtime.start_remote(&core, device);
+        let runtime = Arc::new(Mutex::new(Runtime::new(profile, running)));
+        let remote_epoch = Arc::new(AtomicU64::new(0));
+        {
+            let mut state = runtime.lock().map_err(|_| storage())?;
+            if running && state.profile.code.is_some() {
+                block(core.enroll_replica())?;
+                state.start_lan(&core, device);
+                state.start_remote(
+                    &core,
+                    device,
+                    &runtime,
+                    &remote_epoch,
+                    &connector,
+                    &credentials,
+                );
+            }
         }
         Ok(Self {
             core,
             device,
             incoming,
-            runtime: Arc::new(Mutex::new(runtime)),
+            runtime,
+            remote_epoch,
+            remote_config_lock: Arc::new(Mutex::new(())),
+            connector,
+            credentials,
             pairing_offer: Arc::new(Mutex::new(None)),
             preparing_join: Arc::new(Mutex::new(())),
             transfer: Arc::new(AtomicBool::new(false)),
@@ -598,7 +1469,163 @@ impl SyncService {
         }
     }
 
+    /// Preflight-tests a cloud storage configuration without changing active settings,
+    /// uploading history, or deleting remote files.
+    pub fn test_remote(&self, remote: SyncRemoteInput) -> Result<SyncRemoteTestResult, AppError> {
+        let (group_key, current_remote) = {
+            let state = self.runtime.lock().map_err(|_| storage())?;
+            let key = state.profile.key()?.ok_or_else(invalid)?;
+            (key, state.profile.remote.clone())
+        };
+        let outcome = preflight_cloud_remote(
+            &group_key,
+            current_remote.as_ref(),
+            &remote,
+            self.connector.as_ref(),
+        )?;
+        Ok(outcome.test_result)
+    }
+
+    fn update_remote(&self, remote: Option<SyncRemoteInput>) -> Result<SyncStatus, AppError> {
+        let _config_guard = self
+            .remote_config_lock
+            .try_lock()
+            .map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => AppError::new(ErrorCode::Busy),
+                std::sync::TryLockError::Poisoned(_) => storage(),
+            })?;
+
+        let (group_key, current_remote, snapshot_version) = {
+            let state = self.runtime.lock().map_err(|_| storage())?;
+            let key = state.profile.key()?.ok_or_else(invalid)?;
+            (key, state.profile.remote.clone(), state.config_version)
+        };
+
+        let mut new_credential_ref: Option<String> = None;
+        let next_remote: Option<StoredRemote> = match remote {
+            None => None,
+            Some(SyncRemoteInput::Webdav {
+                url,
+                username,
+                password,
+            }) => {
+                let stored = StoredRemote::Webdav {
+                    url,
+                    username,
+                    password,
+                };
+                validate_stored_remote(&stored)?;
+                Some(stored)
+            }
+            Some(SyncRemoteInput::Sftp {
+                host,
+                port,
+                directory,
+                username,
+                password,
+                host_key,
+            }) => {
+                let stored = StoredRemote::Sftp {
+                    host,
+                    port,
+                    directory,
+                    username,
+                    password,
+                    host_key,
+                };
+                validate_stored_remote(&stored)?;
+                Some(stored)
+            }
+            Some(
+                cloud @ (SyncRemoteInput::GoogleDrive { .. } | SyncRemoteInput::OneDrive { .. }),
+            ) => {
+                let mut outcome = preflight_cloud_remote(
+                    &group_key,
+                    current_remote.as_ref(),
+                    &cloud,
+                    self.connector.as_ref(),
+                )?;
+                validate_stored_remote(&outcome.stored_remote)?;
+                if let Some(secret) = outcome.token_to_store.take() {
+                    let reference = format!("cloud-{}", Uuid::new_v4().simple());
+                    self.credentials.save(&reference, &secret)?;
+                    match &mut outcome.stored_remote {
+                        StoredRemote::GoogleDrive { credential_ref, .. }
+                        | StoredRemote::OneDrive { credential_ref, .. } => {
+                            *credential_ref = Some(reference.clone());
+                        }
+                        _ => {}
+                    }
+                    new_credential_ref = Some(reference);
+                }
+                Some(outcome.stored_remote)
+            }
+        };
+
+        let old_credential_ref = {
+            let mut state = self.runtime.lock().map_err(|_| storage())?;
+            if state.config_version != snapshot_version {
+                if let Some(ref reference) = new_credential_ref {
+                    let _ = self.credentials.delete(reference);
+                }
+                return Err(AppError::new(ErrorCode::Conflict));
+            }
+            let old_ref = state
+                .profile
+                .remote
+                .as_ref()
+                .and_then(StoredRemote::credential_ref)
+                .map(str::to_owned);
+            let mut next = state.profile.clone();
+            next.remote = next_remote;
+            let encoded = match serde_json::to_string(&next) {
+                Ok(encoded) => encoded,
+                Err(_) => {
+                    if let Some(ref reference) = new_credential_ref {
+                        let _ = self.credentials.delete(reference);
+                    }
+                    return Err(storage());
+                }
+            };
+            if let Err(error) = block(self.core.save_replica_profile(encoded, false)) {
+                if let Some(ref reference) = new_credential_ref {
+                    let _ = self.credentials.delete(reference);
+                }
+                return Err(error);
+            }
+            state.config_version = state.config_version.wrapping_add(1);
+            state.profile = next;
+            state.pending_join = None;
+            self.end_pairing();
+            if state.running {
+                // Invalidate old worker's epoch before dropping it so it loses commit authority immediately.
+                self.remote_epoch.fetch_add(1, Ordering::AcqRel);
+                state.remote.take();
+                state.start_remote(
+                    &self.core,
+                    self.device,
+                    &self.runtime,
+                    &self.remote_epoch,
+                    &self.connector,
+                    &self.credentials,
+                );
+            }
+            old_ref
+        };
+
+        // Remove the previous credential only after the new configuration is committed.
+        if let Some(old_ref) = old_credential_ref {
+            if new_credential_ref.as_deref() != Some(old_ref.as_str()) {
+                let _ = self.credentials.delete(&old_ref);
+            }
+        }
+        self.status()
+    }
+
     pub fn update(&self, action: UpdateSync) -> Result<SyncStatus, AppError> {
+        if let UpdateSync::Remote { remote } = action {
+            return self.update_remote(remote);
+        }
         let mut state = self.runtime.lock().map_err(|_| storage())?;
         let mut next = state.profile.clone();
         let from_now = matches!(
@@ -666,16 +1693,7 @@ impl SyncService {
                 next.lan = enabled;
                 (true, false)
             }
-            UpdateSync::Remote { remote } => {
-                if next.code.is_none() {
-                    return Err(invalid());
-                }
-                if let Some(remote) = &remote {
-                    validate_remote(remote)?;
-                }
-                next.remote = remote;
-                (false, true)
-            }
+            UpdateSync::Remote { .. } => unreachable!(),
             UpdateSync::SyncRemoteNow => {
                 state
                     .remote
@@ -699,6 +1717,7 @@ impl SyncService {
         } else {
             block(self.core.save_replica_profile(encoded, from_now))?;
         }
+        state.config_version = state.config_version.wrapping_add(1);
         state.profile = next;
         state.pending_join = None;
         self.end_pairing();
@@ -709,8 +1728,16 @@ impl SyncService {
             state.start_lan(&self.core, self.device);
         }
         if state.running && remote {
+            self.remote_epoch.fetch_add(1, Ordering::AcqRel);
             state.remote.take();
-            state.start_remote(&self.core, self.device);
+            state.start_remote(
+                &self.core,
+                self.device,
+                &self.runtime,
+                &self.remote_epoch,
+                &self.connector,
+                &self.credentials,
+            );
         }
         drop(state);
         self.status()
@@ -721,7 +1748,7 @@ impl SyncService {
         if !state.running || !state.profile.lan || state.profile.key()?.is_none() {
             return Err(AppError::new(ErrorCode::Restricted));
         }
-        let (offer, code) = pairing::start(state.profile.clone())?;
+        let (offer, code) = pairing::start(state.profile.to_pairing())?;
         *self.pairing_offer.lock().map_err(|_| storage())? = Some(offer);
         Ok(code)
     }
@@ -768,11 +1795,19 @@ impl SyncService {
                 false,
             )
         } else {
-            (pairing::receive(code.trim())?, true)
+            let received = pairing::receive(code.trim())?;
+            (
+                Profile {
+                    code: received.code,
+                    lan: received.lan,
+                    remote: received.remote.map(StoredRemote::from),
+                },
+                true,
+            )
         };
         profile.code = Some(format_code(&profile.key()?.ok_or_else(invalid)?));
         if let Some(remote) = &profile.remote {
-            validate_remote(remote)?;
+            validate_stored_remote(remote)?;
         }
         profile.lan = true;
         let id = Uuid::new_v4().to_string();
@@ -809,6 +1844,7 @@ impl SyncService {
             if let Some(Ok(lan)) = state.lan.take() {
                 lan.stop();
             }
+            self.remote_epoch.fetch_add(1, Ordering::AcqRel);
             state.remote.take();
             self.end_pairing();
             state.pending_join.take();
@@ -936,8 +1972,20 @@ mod tests {
         stop: &AtomicBool,
     ) -> Result<bool, AppError> {
         let mut cache = ArchiveCache::new();
-        super::archive_round(core, store, key, device, stop, &mut cache, |_| {})
-            .map(|records| records.is_some())
+        let epoch = AtomicU64::new(1);
+        super::archive_round(
+            core,
+            store,
+            key,
+            device,
+            stop,
+            &epoch,
+            1,
+            &mut cache,
+            false,
+            |_| {},
+        )
+        .map(|(records, _)| records.is_some())
     }
 
     #[test]
@@ -1120,6 +2168,27 @@ mod tests {
                 host.pairing_code().unwrap()
             );
         }
+    }
+
+    #[test]
+    fn dropping_the_service_releases_the_runtime_with_a_remote_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = block(CoreService::open(directory.path().join("db.sqlite3"))).unwrap();
+        let profile = Profile {
+            code: Some(format_code(&[41; 32])),
+            lan: false,
+            remote: Some(StoredRemote::Webdav {
+                url: "https://127.0.0.1:1/".into(),
+                username: String::new(),
+                password: String::new(),
+            }),
+        };
+        block(core.save_replica_profile(serde_json::to_string(&profile).unwrap(), false)).unwrap();
+        let service = SyncService::start(core.clone(), directory.path()).unwrap();
+        let runtime = Arc::downgrade(&service.runtime);
+        drop(service);
+        assert!(runtime.upgrade().is_none());
+        block(core.shutdown()).unwrap();
     }
 
     #[test]
@@ -1344,7 +2413,7 @@ mod tests {
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).unwrap();
         let code = format_code(&secret);
-        let remote = SyncRemoteInput::Webdav {
+        let remote = StoredRemote::Webdav {
             url,
             username: "uclip-test".into(),
             password: "disposable-test-password".into(),

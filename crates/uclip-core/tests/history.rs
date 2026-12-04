@@ -29,6 +29,42 @@ fn history_preview_preserves_nuls_and_limits_unicode_characters() {
 }
 
 #[test]
+fn search_keeps_original_positions_when_pinned_rows_sort_first_and_results_are_paged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut storage = Storage::open(&dir.path().join("rank.sqlite3")).unwrap();
+    let older = storage.create_text("needle one".into()).unwrap();
+    let gap = storage.create_text("other".into()).unwrap();
+    let newer = storage.create_text("needle two".into()).unwrap();
+    storage
+        .change_clip_pin(ChangeClipPin {
+            id: gap,
+            expected_revision: "0".into(),
+            pinned: true,
+        })
+        .unwrap();
+    let page = storage.history(query("needle")).unwrap();
+    assert_eq!(page.items[0].id, newer);
+    assert_eq!(page.items[0].original_position, Some(2));
+    assert_eq!(page.items[1].id, older);
+    assert_eq!(page.items[1].original_position, Some(3));
+    let next = storage
+        .history_window(
+            HistoryQuery {
+                offset: 1,
+                expected_revision: Some(page.revision),
+                ..query("needle")
+            },
+            false,
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(next.items[0].original_position, Some(3));
+    assert!(storage.history(query("")).unwrap().items[0]
+        .original_position
+        .is_none());
+}
+
+#[test]
 fn search_publishes_ordered_rows_before_the_exact_total_and_can_be_superseded() {
     let dir = tempfile::tempdir().unwrap();
     let mut storage = Storage::open(&dir.path().join("search.sqlite3")).unwrap();

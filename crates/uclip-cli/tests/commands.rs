@@ -141,8 +141,21 @@ fn help_follows_locale_and_supports_explicit_overrides_without_opening_the_libra
     let help = String::from_utf8(output).unwrap();
     assert!(help.contains("WebDAV \u{5b57}\u{6bb5}"));
     assert!(help.contains("hostKey"));
+    assert!(help.contains("google_drive") && help.contains("one_drive"));
+    assert!(help.contains("proxyUrl"));
     assert!(!help.contains("Print help") && !help.contains("Options:"));
     assert!(!library.exists());
+
+    let en_output = successful(
+        cli(&library, &["help", "sync", "remote"])
+            .env("UCLIP_LANG", "en")
+            .output()
+            .unwrap(),
+    );
+    let en_help = String::from_utf8(en_output).unwrap();
+    assert!(en_help.contains("google_drive") && en_help.contains("one_drive"));
+    assert!(en_help.contains("proxyUrl"));
+    assert!(en_help.contains("UCLIP_GOOGLE_DRIVE_TOKEN"));
 }
 
 #[test]
@@ -476,6 +489,14 @@ fn configures_remote_transport_offline_and_keeps_the_secret_out_of_status() {
     let result = std::str::from_utf8(&result).unwrap();
     assert!(result.contains("uclip-fixture.invalid"));
     assert!(!result.contains("fixture-secret"));
+    // Invalid cloud proxy URLs are rejected without altering the active WebDAV profile.
+    let bad_proxy = br#"{"kind":"google_drive","accessToken":"fake-tok","proxyUrl":"http://user:pass@127.0.0.1:8080/path"}"#;
+    let rejected = run(&library, &["sync", "remote"], bad_proxy);
+    assert_eq!(rejected.status.code(), Some(2));
+    let still_webdav = successful(run(&library, &["sync", "status"], b""));
+    assert!(std::str::from_utf8(&still_webdav)
+        .unwrap()
+        .contains("uclip-fixture.invalid"));
     let disabled = successful(run(&library, &["sync", "lan", "false"], b""));
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&disabled).unwrap()["lanEnabled"],

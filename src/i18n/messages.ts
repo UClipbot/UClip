@@ -68,11 +68,47 @@ export const english = {
   sync_sftp_directory: 'Existing remote directory',
   sync_sftp_fingerprint: 'SSH host key fingerprint',
   sync_save_storage: 'Save storage settings',
+  sync_active_storage_0: 'Active storage · {0}',
+  sync_active_storage_none: 'No server storage is active.',
+  sync_route_direct: 'Direct connection',
+  sync_route_proxy_0: 'Proxy {0}',
+  sync_token_injected_badge: 'Injected token',
+  sync_cloud_access_token: 'Access token',
+  sync_cloud_token_hint_google:
+    'Enter a Google Drive access token with drive.appdata scope. Stored in the system credential store and never shown again. Enter a new token to renew.',
+  sync_cloud_token_hint_onedrive:
+    'Enter a Microsoft Graph access token with Files.ReadWrite.AppFolder scope. Stored in the system credential store and never shown again. Enter a new token to renew.',
+  sync_cloud_proxy_url: 'HTTP CONNECT proxy (optional)',
+  sync_cloud_proxy_hint:
+    'Leave blank for direct connection. Only http://host:port is accepted (no credentials, path, or query).',
+  sync_cloud_test: 'Test connection',
+  sync_cloud_testing: 'Testing connection and checking archive…',
+  sync_cloud_test_required: 'Test the connection before enabling or switching cloud storage.',
+  sync_cloud_test_empty_0:
+    'Connected to {0}. Enabling storage will create an archive and upload this group’s shared history.',
+  sync_cloud_test_existing_0_1:
+    'Connected to {0}. Found an existing archive for this group ({1} clipboard records); enabling will merge with local history.',
+  sync_cloud_switch_confirm_0_1:
+    'Switch active storage from {0} to {1}? Local shared history will sync to the new target and the previous archive will be kept.',
+  sync_cloud_confirm_enable: 'Confirm and enable',
+  sync_cloud_renew_enable: 'Save renewed connection',
+  sync_cloud_browser_preview:
+    'Browser preview · Sync settings use simulated state; network requests only run in the desktop app or CLI.',
   sync_connection_failed: 'Could not connect to the sync device or storage server.',
   sync_authentication_failed:
-    'Sync authentication failed. Check the pairing code, credentials, or host key.',
+    'Sync authentication failed. Check the pairing code, access token, credentials, or host key.',
   sync_incomplete_data:
     'Sync data is incomplete or unreadable. Check the storage server and try again.',
+  sync_proxy_failed:
+    'Could not connect through the configured HTTP CONNECT proxy. Check the proxy address and status.',
+  sync_rate_limited: 'Cloud storage rate limit reached. Sync will retry automatically.',
+  sync_quota_exceeded: 'Cloud storage quota exceeded. Free space and try again.',
+  sync_archive_missing:
+    'The established cloud archive is missing or the target changed. Local history was kept; restore or reconnect.',
+  sync_conflict_detected:
+    'Cloud storage has duplicate objects or manifests with different content. Sync stopped to preserve diagnostic state.',
+  sync_credential_store_failed:
+    'Could not access the system credential store. Unlock your keyring or use headless token injection.',
   sync_file_source_offline: 'The file’s source device is offline. The clipboard was not changed.',
   about: 'About',
   about_version: 'Version {version}',
@@ -190,6 +226,9 @@ export const english = {
   '0_records': '{0} records',
   searching_2: 'Searching',
   history_item_label: 'Item {0} · {1} · {2}',
+  original_item_number: 'Original item number {0}',
+  paste_numbered_record: 'Paste by item number',
+  copy_numbered_record: 'Copy by item number',
   loading_more_history: 'Loading more records…',
   saving_history_changes: 'Saving history changes…',
   retry_loading_history: 'Retry loading',
@@ -536,9 +575,39 @@ export const chinese: Record<keyof typeof english, string> = {
   sync_sftp_directory: '已存在的远端目录',
   sync_sftp_fingerprint: 'SSH 主机密钥指纹',
   sync_save_storage: '保存存储设置',
+  sync_active_storage_0: '当前生效存储 · {0}',
+  sync_active_storage_none: '当前未启用服务器存储。',
+  sync_route_direct: '直连',
+  sync_route_proxy_0: '代理 {0}',
+  sync_token_injected_badge: '外部注入令牌',
+  sync_cloud_access_token: '访问令牌（Access Token）',
+  sync_cloud_token_hint_google:
+    '输入具有 drive.appdata 权限的 Google Drive 访问令牌。令牌保存在系统凭据存储中且不回填，过期后重新输入保存即可续期。',
+  sync_cloud_token_hint_onedrive:
+    '输入具有 Files.ReadWrite.AppFolder 权限的 Microsoft Graph 访问令牌。令牌保存在系统凭据存储中且不回填，过期后重新输入保存即可续期。',
+  sync_cloud_proxy_url: 'HTTP CONNECT 代理（可选）',
+  sync_cloud_proxy_hint: '留空为直连。仅接受 http://host:port，不支持凭据、路径或查询参数。',
+  sync_cloud_test: '测试连接',
+  sync_cloud_testing: '正在测试连接并检查归档…',
+  sync_cloud_test_required: '启用或切换云盘前请先测试连接。',
+  sync_cloud_test_empty_0: '已连接到 {0}。启用后将创建归档并上传本同步组的共享历史。',
+  sync_cloud_test_existing_0_1:
+    '已连接到 {0}。发现本同步组的已有归档（{1} 条剪贴板记录），启用后将与本机历史合并。',
+  sync_cloud_switch_confirm_0_1:
+    '确定将当前生效存储从 {0} 切换为 {1} 吗？本机已有共享历史将同步到新目标，原远端归档会保留。',
+  sync_cloud_confirm_enable: '确认并启用',
+  sync_cloud_renew_enable: '保存并更新连接',
+  sync_cloud_browser_preview: '浏览器预览 · 同步设置使用模拟状态，网络请求仅由桌面端或命令行发出。',
   sync_connection_failed: '无法连接同步设备或存储服务器。',
-  sync_authentication_failed: '同步认证失败。请检查配对码、凭据或主机密钥。',
+  sync_authentication_failed: '同步认证失败。请检查配对码、访问令牌、凭据或主机密钥。',
   sync_incomplete_data: '同步数据不完整或无法读取。请检查存储服务器后重试。',
+  sync_proxy_failed: '无法通过配置的 HTTP CONNECT 代理连接，请检查代理地址与运行状态。',
+  sync_rate_limited: '云盘请求频率受限，将稍后自动重试。',
+  sync_quota_exceeded: '云盘存储空间不足，请清理空间后重试。',
+  sync_archive_missing: '原有云盘归档缺失或目标已变化，已保留本机历史，请恢复或重新连接。',
+  sync_conflict_detected: '云盘存在同名但内容不一致的对象或同代清单，已中止同步以保留现场。',
+  sync_credential_store_failed:
+    '无法访问系统凭据存储。请解锁系统钥匙串/凭据管理器，或在无桌面环境显式注入令牌。',
   sync_file_source_offline: '文件来源设备未在线，剪贴板保持原样。',
   about: '关于',
   about_version: '版本 {version}',
@@ -652,6 +721,9 @@ export const chinese: Record<keyof typeof english, string> = {
   '0_records': '{0} 条记录',
   searching_2: '搜索中',
   history_item_label: '第 {0} 条 · {1} · {2}',
+  original_item_number: '原始编号 {0}',
+  paste_numbered_record: '按条目编号回粘',
+  copy_numbered_record: '按条目编号复制',
   loading_more_history: '正在加载更多记录…',
   saving_history_changes: '正在保存历史记录更改…',
   retry_loading_history: '重试加载',

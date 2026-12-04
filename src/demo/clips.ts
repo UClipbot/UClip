@@ -8,6 +8,7 @@ export interface Clip {
   revision?: string;
   savedAt?: string;
   matchRanges?: [number, number][];
+  originalPosition?: number;
   id: string;
   type: ClipType;
   title: string;
@@ -198,11 +199,17 @@ export function queryClips(
   } catch {
     return { items: [], error: 'invalid_regular_expression_check_it_and_try_again' };
   }
-  const items = clips.filter((clip) => {
+  const scoped = clips.filter((clip) => {
     if (view === 'trash' ? !clip.deleted : clip.deleted) return false;
     if (view === 'pinned' && !clip.pinned) return false;
     if (['work', 'inspiration', 'later'].includes(view) && clip.collection !== view) return false;
-    return (type === 'all' || clip.type === type) && matcher(clip);
+    return type === 'all' || clip.type === type;
   });
-  return { items: oldest ? [...items].reverse() : items, error: '' };
+  if (oldest) scoped.reverse();
+  const items = query
+    ? scoped.flatMap((clip, index) =>
+        matcher(clip) ? [{ ...clip, originalPosition: index + 1 }] : [],
+      )
+    : scoped;
+  return { items, error: '' };
 }

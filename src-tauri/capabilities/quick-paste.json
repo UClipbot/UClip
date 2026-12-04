@@ -13,6 +13,7 @@
     "allow-window-resize-available",
     "allow-start-window-resize",
     "allow-quick-paste-snapshot",
+    "allow-search-quick-paste",
     "allow-select-quick-paste",
     "allow-pin-quick-paste-image",
     "allow-expand-quick-paste",

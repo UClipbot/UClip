@@ -12,6 +12,7 @@ const auxiliaryResize = 'resize_auxiliary_corner';
 const windowResizePermissions = ['allow-window-resize-available', 'allow-start-window-resize'];
 const quickSessionCommands = [
   'quick_paste_snapshot',
+  'search_quick_paste',
   'select_quick_paste',
   'pin_quick_paste_image',
   'expand_quick_paste',
@@ -46,6 +47,7 @@ assert.deepEqual(
             'set_global_shortcut_recording',
             'set_hardware_acceleration',
             'update_sync',
+            'test_sync_remote',
             'sync_history_usage',
             'sync_pairing_code',
             'prepare_sync_join',
@@ -85,6 +87,7 @@ assert.deepEqual(
     'allow-sync-status',
     'allow-sync-history-usage',
     'allow-update-sync',
+    'allow-test-sync-remote',
     'allow-sync-pairing-code',
     'allow-prepare-sync-join',
     'allow-open-data-directory',

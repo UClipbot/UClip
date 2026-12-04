@@ -67,6 +67,12 @@ pub enum ErrorCode {
     SyncConnection,
     SyncAuthentication,
     SyncData,
+    SyncProxy,
+    SyncRateLimited,
+    SyncQuotaExceeded,
+    SyncArchiveMissing,
+    SyncConflict,
+    SyncCredentialStore,
     FilePeerOffline,
 }
 
@@ -100,8 +106,18 @@ impl AppError {
             ErrorCode::DuplicateName => "分类名称已存在，请使用其他名称。",
             ErrorCode::QueryTimeout => "搜索超时，请缩小范围或简化表达式。",
             ErrorCode::SyncConnection => "无法连接同步设备或存储服务。",
-            ErrorCode::SyncAuthentication => "同步认证失败，请检查配对码或服务凭据。",
+            ErrorCode::SyncAuthentication => "同步认证失败，请检查配对码、令牌或服务凭据。",
             ErrorCode::SyncData => "同步数据不完整或无法读取。",
+            ErrorCode::SyncProxy => "无法通过配置的代理连接云盘服务，请检查代理地址与状态。",
+            ErrorCode::SyncRateLimited => "云盘请求频率受限，稍后会自动重试。",
+            ErrorCode::SyncQuotaExceeded => "云盘存储空间不足，请清理空间后重试。",
+            ErrorCode::SyncArchiveMissing => {
+                "原有云盘归档缺失或存储目标已变化，本地历史已保留，请恢复或重新连接。"
+            }
+            ErrorCode::SyncConflict => "云盘存在同名但内容不一致的对象或同代清单，已中止本轮同步。",
+            ErrorCode::SyncCredentialStore => {
+                "无法访问系统凭据存储，请解锁钥匙串或在无桌面环境显式注入令牌。"
+            }
             ErrorCode::FilePeerOffline => "文件来源设备不在线。",
             ErrorCode::Unavailable => "本地服务不可用，请重启应用。",
         };
@@ -230,6 +246,8 @@ pub struct HistoryItem {
     pub revision: String,
     /// UTF-16 offsets into preview. Matching stays in the bounded Rust regex engine.
     pub match_ranges: Vec<(u32, u32)>,
+    /// One-based position in the same scope before applying the search term.
+    pub original_position: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -540,6 +558,7 @@ pub struct QuickPasteItem {
     pub text: String,
     pub file_count: Option<u32>,
     pub thumbnail: Option<String>,
+    pub original_position: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -614,9 +633,21 @@ pub enum SyncRemoteInput {
         password: String,
         host_key: String,
     },
+    GoogleDrive {
+        #[serde(default)]
+        access_token: Option<String>,
+        #[serde(default)]
+        proxy_url: Option<String>,
+    },
+    OneDrive {
+        #[serde(default)]
+        access_token: Option<String>,
+        #[serde(default)]
+        proxy_url: Option<String>,
+    },
 }
 
-#[derive(Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
@@ -634,6 +665,37 @@ pub enum SyncRemoteSettings {
         username: String,
         host_key: String,
     },
+    GoogleDrive {
+        account_id: String,
+        account_label: Option<String>,
+        proxy_url: Option<String>,
+        token_injected: bool,
+    },
+    OneDrive {
+        drive_id: String,
+        app_root_id: String,
+        account_label: Option<String>,
+        proxy_url: Option<String>,
+        token_injected: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncArchiveState {
+    Empty,
+    Existing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRemoteTestResult {
+    pub remote: SyncRemoteSettings,
+    pub archive_state: SyncArchiveState,
+    pub manifest_count: u32,
+    pub record_count: u32,
+    pub replacing_target: bool,
+    pub same_target: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

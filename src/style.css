@@ -506,8 +506,21 @@ option {
   font-size: 11px;
   line-height: 12px;
 }
-.row-position {
+.row-numbers {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+}
+.row-position,
+.original-position {
   font-variant-numeric: tabular-nums;
+}
+.original-position {
+  color: var(--muted);
+}
+.row-numbers:has(.original-position) .row-position {
+  color: var(--text);
+  font-weight: 600;
 }
 .row-content {
   display: flex;
@@ -1188,6 +1201,11 @@ body.settings-window .modal > .settings-feedback {
 .sync-form .secondary-button {
   align-self: flex-start;
 }
+.sync-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 .sync-settings h3:not(:first-child) {
   margin-top: 20px;
 }
@@ -1628,6 +1646,25 @@ kbd {
   padding: 0 4px;
 }
 
+.quick-paste-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.quick-paste-header-actions button[aria-expanded='true'] {
+  background: var(--selected);
+  color: var(--accent);
+}
+
+.quick-paste-search {
+  flex: none;
+}
+
+.quick-paste-search:focus-within {
+  border-color: var(--accent);
+}
+
 .quick-paste-header span,
 .quick-paste-status,
 .quick-paste-footer {
@@ -1666,6 +1703,14 @@ kbd {
   background: var(--selected);
 }
 
+.quick-paste-items button:has(.original-position) {
+  grid-template-columns: 24px 32px minmax(0, 1fr) auto;
+}
+
+.quick-paste-items .original-position {
+  font-size: 12px;
+}
+
 .quick-paste-items kbd {
   display: grid;
   place-items: center;
@@ -1696,6 +1741,7 @@ kbd {
 }
 
 .quick-paste-footer {
+  flex-wrap: wrap;
   margin-top: auto;
   padding: 6px 4px 0;
   border-top: 1px solid var(--border);

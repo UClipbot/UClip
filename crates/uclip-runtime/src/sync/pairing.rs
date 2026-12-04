@@ -18,7 +18,7 @@ use super::{
     lan::{derive, discovery_sockets, DISCOVERY_BUFFER_SIZE, DISCOVERY_PORTS, GROUP},
     transport::{invalid, unavailable},
     wire::Wire,
-    Profile,
+    PairingProfile,
 };
 
 const OFFER: &[u8] = b"UClip Pair v1";
@@ -109,7 +109,7 @@ fn channel(mut stream: TcpStream, pin: &str, initiator: bool) -> Result<Wire, Ap
     )
 }
 
-fn send_profile(wire: &mut Wire, profile: &Profile, stop: &AtomicBool, expires: Instant) {
+fn send_profile(wire: &mut Wire, profile: &PairingProfile, stop: &AtomicBool, expires: Instant) {
     if Instant::now() < expires
         && !stop.load(Ordering::Acquire)
         && wire.send(profile, MAX_PROFILE).is_ok()
@@ -126,7 +126,7 @@ fn advertise(udp: &UdpSocket, packet: &[u8]) -> bool {
     sent
 }
 
-pub(super) fn start(profile: Profile) -> Result<(Offer, String), AppError> {
+pub(super) fn start(profile: PairingProfile) -> Result<(Offer, String), AppError> {
     let pin = pin()?;
     let secret = pin.clone();
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|_| unavailable())?;
@@ -223,7 +223,7 @@ fn discover_offers(sockets: &[(UdpSocket, SocketAddrV4)]) -> HashSet<SocketAddr>
     endpoints
 }
 
-pub(super) fn receive(pin: &str) -> Result<Profile, AppError> {
+pub(super) fn receive(pin: &str) -> Result<PairingProfile, AppError> {
     if pin.len() != 8 || !pin.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(invalid());
     }
@@ -297,19 +297,24 @@ mod tests {
                 pin: "01234567".into(),
                 expires: Instant::now() + OFFER_LIFETIME,
             };
-            let too_large = Profile {
+            let too_large = PairingProfile {
                 code: Some("x".repeat(MAX_PROFILE + 1)),
-                ..Profile::default()
+                ..PairingProfile::default()
             };
             send_profile(&mut wire, &too_large, &offer.stop, offer.expires);
             assert!(offer.active());
-            send_profile(&mut wire, &Profile::default(), &offer.stop, offer.expires);
+            send_profile(
+                &mut wire,
+                &PairingProfile::default(),
+                &offer.stop,
+                offer.expires,
+            );
             assert!(!offer.active());
             assert!(offer.matches("01234567"));
         });
         let stream = TcpStream::connect(address).unwrap();
         let mut wire = channel(stream, "01234567", true).unwrap();
-        let profile: Profile = wire.receive(MAX_PROFILE).unwrap();
+        let profile: PairingProfile = wire.receive(MAX_PROFILE).unwrap();
         assert!(profile.code.is_none());
         server.join().unwrap();
     }

@@ -61,6 +61,8 @@ fn main() {
         SyncRole::decl(&config),
         SyncRemoteInput::decl(&config),
         SyncRemoteSettings::decl(&config),
+        SyncArchiveState::decl(&config),
+        SyncRemoteTestResult::decl(&config),
         SyncRemoteProgress::decl(&config),
         SyncCapacity::decl(&config),
         SyncStatus::decl(&config),

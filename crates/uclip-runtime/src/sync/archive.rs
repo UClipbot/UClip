@@ -38,6 +38,7 @@ const LOOSE_COMPACT_THRESHOLD: usize = 64;
 const PACK_RECHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(super) type ObjectRead = Result<Option<Vec<u8>>, AppError>;
+pub(super) type CandidateRead = Result<Vec<Vec<u8>>, AppError>;
 
 #[derive(Clone, Copy)]
 pub(super) enum Area {
@@ -66,12 +67,13 @@ pub(super) struct ObjectUpload {
     pub data: Vec<u8>,
 }
 
+#[derive(Debug)]
 pub(super) struct ArchiveFile {
     pub name: String,
     pub revision: FileRevision,
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct FileRevision {
     pub size: Option<u64>,
     pub validator: Option<String>,
@@ -120,6 +122,15 @@ pub(super) trait ArchiveStore {
     fn list(&mut self, area: Area) -> Result<Vec<ArchiveFile>, AppError>;
     fn object_revision(&mut self, name: &str) -> Result<Option<FileRevision>, AppError>;
     fn read(&mut self, area: Area, name: &str, bound: usize) -> Result<Option<Vec<u8>>, AppError>;
+    /// Read all physical candidates for a logical name. Backends with unique names return 0 or 1.
+    fn read_candidates(
+        &mut self,
+        area: Area,
+        name: &str,
+        bound: usize,
+    ) -> Result<Vec<Vec<u8>>, AppError> {
+        Ok(self.read(area, name, bound)?.into_iter().collect())
+    }
     fn read_batch_size(&self) -> usize {
         1
     }
@@ -137,6 +148,17 @@ pub(super) trait ArchiveStore {
                 }
                 self.read(Area::Objects, name, bound)
             })
+            .collect()
+    }
+    fn read_object_candidates(
+        &mut self,
+        names: &[String],
+        bound: usize,
+        stopped: Option<&AtomicBool>,
+    ) -> Vec<CandidateRead> {
+        self.read_objects(names, bound, stopped)
+            .into_iter()
+            .map(|result| result.map(|data| data.into_iter().collect()))
             .collect()
     }
     fn create(&mut self, area: Area, name: &str, data: Vec<u8>) -> Result<bool, AppError>;
@@ -175,7 +197,7 @@ enum RecordStorage {
     Pack(u32),
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct ManifestV5 {
     version: u8,
     packs: Vec<ManifestPack>,
@@ -228,7 +250,7 @@ impl StoredLocation {
 
 #[derive(Default)]
 pub(super) struct ArchiveCache {
-    manifests: HashMap<String, ManifestV5>,
+    manifests: HashMap<String, (Option<FileRevision>, ManifestV5)>,
     packs: HashMap<String, VerifiedPack>,
 }
 
@@ -250,7 +272,12 @@ enum ObjectLookup {
     Probe,
 }
 
-type Manifests = BTreeMap<String, (u64, String)>;
+type Manifests = BTreeMap<String, (u64, String, FileRevision)>;
+
+pub(super) struct ArchiveInspection {
+    pub manifest_count: u32,
+    pub record_count: u32,
+}
 
 pub(super) struct Archive<'a, S> {
     store: S,
@@ -265,6 +292,9 @@ pub(super) struct Archive<'a, S> {
     objects: ObjectLookup,
     previous: Vec<String>,
     cache: Option<&'a mut ArchiveCache>,
+    require_established: bool,
+    saw_manifests: bool,
+    committed_manifest: bool,
 }
 
 impl<S: ArchiveStore> Archive<'static, S> {
@@ -283,7 +313,48 @@ impl<S: ArchiveStore> Archive<'static, S> {
             objects: ObjectLookup::Unchecked,
             previous: Vec::new(),
             cache: None,
+            require_established: false,
+            saw_manifests: false,
+            committed_manifest: false,
         }
+    }
+
+    pub fn inspect_only(store: S, key: [u8; 32]) -> Result<ArchiveInspection, AppError> {
+        let mut archive = Self {
+            store,
+            device: String::new(),
+            key,
+            generation: None,
+            own: Vec::new(),
+            own_locations: HashMap::new(),
+            candidates: HashMap::new(),
+            pack_members: HashMap::new(),
+            audited_pack: false,
+            objects: ObjectLookup::Unchecked,
+            previous: Vec::new(),
+            cache: None,
+            require_established: false,
+            saw_manifests: false,
+            committed_manifest: false,
+        };
+        let latest = archive.latest()?;
+        let manifest_count = latest.len() as u32;
+        let mut clip_removals = HashMap::<String, bool>::new();
+        for (_, (_, name, _)) in latest {
+            let manifest = archive.read_manifest(&name)?;
+            for (stamp, _) in manifest.records {
+                if stamp.id.kind == uclip_core::ReplicaType::Clip {
+                    *clip_removals.entry(stamp.id.id).or_default() |= stamp.removed;
+                    if clip_removals.len() > MAX_STAMPS {
+                        return Err(limit());
+                    }
+                }
+            }
+        }
+        Ok(ArchiveInspection {
+            manifest_count,
+            record_count: clip_removals.values().filter(|&&removed| !removed).count() as u32,
+        })
     }
 }
 
@@ -307,7 +378,22 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
             objects: ObjectLookup::Unchecked,
             previous: Vec::new(),
             cache: Some(cache),
+            require_established: false,
+            saw_manifests: false,
+            committed_manifest: false,
         }
+    }
+
+    pub fn set_require_established(&mut self, required: bool) {
+        self.require_established = required;
+    }
+
+    pub fn established(&self) -> bool {
+        self.saw_manifests || self.committed_manifest
+    }
+
+    pub fn store(&self) -> &S {
+        &self.store
     }
 
     fn seal(&self, name: &str, data: &[u8]) -> Result<Vec<u8>, AppError> {
@@ -349,9 +435,9 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
     }
 
     fn latest(&mut self) -> Result<Manifests, AppError> {
-        let mut latest = BTreeMap::<String, (u64, String)>::new();
+        let mut latest = BTreeMap::<String, (u64, String, FileRevision)>::new();
         self.previous.clear();
-        for ArchiveFile { name, .. } in self.store.list(Area::Manifests)? {
+        for ArchiveFile { name, revision } in self.store.list(Area::Manifests)? {
             let Some((device, generation)) = manifest_parts(&name) else {
                 continue;
             };
@@ -360,15 +446,53 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
             }
             let item = latest
                 .entry(device.into())
-                .or_insert_with(|| (generation, name.clone()));
+                .or_insert_with(|| (generation, name.clone(), revision.clone()));
             if item.0 < generation {
-                *item = (generation, name);
+                *item = (generation, name, revision);
             }
         }
         if latest.len() > MAX_MANIFESTS {
             return Err(limit());
         }
         Ok(latest)
+    }
+
+    fn read_manifest(&mut self, name: &str) -> Result<ManifestV5, AppError> {
+        let candidates =
+            self.store
+                .read_candidates(Area::Manifests, name, MAX_INVENTORY + OVERHEAD)?;
+        if candidates.is_empty() {
+            return Err(unavailable());
+        }
+        let mut verified: Option<ManifestV5> = None;
+        let mut first_error: Option<AppError> = None;
+        for data in candidates {
+            let decoded = (|| -> Result<ManifestV5, AppError> {
+                let plaintext = self.open(name, &data)?;
+                let manifest: ManifestV5 = decode(&plaintext)?;
+                validate_manifest(&manifest)?;
+                Ok(manifest)
+            })();
+            match decoded {
+                Ok(manifest) => {
+                    if let Some(existing) = &verified {
+                        if existing != &manifest {
+                            return Err(AppError::new(ErrorCode::SyncConflict));
+                        }
+                    } else {
+                        verified = Some(manifest);
+                    }
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            // Do not arbitrarily ignore a corrupted or differently-encrypted duplicate.
+            return Err(if verified.is_some() { invalid() } else { error });
+        }
+        verified.ok_or_else(unavailable)
     }
 
     fn ensure_objects_listed(&mut self) -> Result<(), AppError> {
@@ -414,8 +538,12 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
 
     fn verify_clip(&mut self, entry: &ReplicaEntry) -> Result<(), AppError> {
         let name = object_name(&entry.stamp);
-        let data = self.store.read(Area::Objects, &name, MAX_RECORD + OVERHEAD);
-        let existing = self.decode_clip(&name, data)?.ok_or_else(invalid)?;
+        let data = self
+            .store
+            .read_candidates(Area::Objects, &name, MAX_RECORD + OVERHEAD);
+        let existing = self
+            .decode_clip_candidates(&name, data)?
+            .ok_or_else(invalid)?;
         if existing.stamp != entry.stamp || existing.body != entry.body {
             return Err(invalid());
         }
@@ -423,29 +551,67 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
     }
 
     fn verify_pack(&mut self, name: &str, expected_plaintext: &[u8]) -> Result<(), AppError> {
-        let Some(data) = self.store.read(Area::Objects, name, PACK_READ_LIMIT)? else {
+        let candidates = self
+            .store
+            .read_candidates(Area::Objects, name, PACK_READ_LIMIT)?;
+        if candidates.is_empty() {
             return Err(invalid());
-        };
-        let plaintext = self.open(name, &data).map_err(|_| invalid())?;
-        if plaintext != expected_plaintext {
-            return Err(invalid());
+        }
+        for data in candidates {
+            let plaintext = self.open(name, &data).map_err(|_| invalid())?;
+            if plaintext != expected_plaintext {
+                return Err(invalid());
+            }
         }
         Ok(())
     }
 
-    fn decode_clip(&self, name: &str, data: ObjectRead) -> Result<Option<ReplicaEntry>, AppError> {
-        let data = data?.ok_or_else(invalid)?;
-        let entry = decode(&self.open(name, &data).map_err(|_| invalid())?)?;
-        Ok(Some(entry))
+    fn decode_clip_candidates(
+        &self,
+        name: &str,
+        data: CandidateRead,
+    ) -> Result<Option<ReplicaEntry>, AppError> {
+        let candidates = data?;
+        if candidates.is_empty() {
+            return Err(invalid());
+        }
+        let mut verified: Option<ReplicaEntry> = None;
+        let mut damaged_duplicate = false;
+        for raw in candidates {
+            let decoded = (|| -> Result<ReplicaEntry, AppError> {
+                let entry: ReplicaEntry = decode(&self.open(name, &raw).map_err(|_| invalid())?)?;
+                entry.stamp.validate().map_err(|_| invalid())?;
+                if object_name(&entry.stamp) != name {
+                    return Err(invalid());
+                }
+                Ok(entry)
+            })();
+            match decoded {
+                Ok(entry) => {
+                    if let Some(existing) = &verified {
+                        if existing.stamp != entry.stamp || existing.body != entry.body {
+                            return Err(AppError::new(ErrorCode::SyncConflict));
+                        }
+                    } else {
+                        verified = Some(entry);
+                    }
+                }
+                Err(_) => damaged_duplicate = true,
+            }
+        }
+        if damaged_duplicate {
+            return Err(invalid());
+        }
+        Ok(verified)
     }
 
     fn decode_pack(
         &mut self,
         name: &str,
-        data: ObjectRead,
+        data: CandidateRead,
         revision: Option<FileRevision>,
     ) -> Result<HashMap<String, ReplicaEntry>, AppError> {
-        let entries = self.open_pack(name, data);
+        let entries = self.open_pack_candidates(name, data);
         let members = match &entries {
             Ok(entries) => Ok(Arc::new(entries.keys().cloned().collect::<HashSet<_>>())),
             Err(error) => Err(error.clone()),
@@ -470,37 +636,66 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
         entries
     }
 
-    fn open_pack(
+    fn open_pack_candidates(
         &self,
         name: &str,
-        data: ObjectRead,
+        data: CandidateRead,
     ) -> Result<HashMap<String, ReplicaEntry>, AppError> {
-        let data = data?.ok_or_else(invalid)?;
-        if data.len() > PACK_READ_LIMIT {
-            return Err(limit());
-        }
-        let plaintext = self.open(name, &data).map_err(|_| invalid())?;
-        if pack_name(&plaintext) != name {
+        let candidates = data?;
+        if candidates.is_empty() {
             return Err(invalid());
         }
-        let pack: PackFile = decode(&plaintext)?;
-        if pack.version != PACK_VERSION
-            || pack.entries.is_empty()
-            || pack.entries.len() > PACK_MAX_ENTRIES
-        {
-            return Err(invalid());
-        }
-        let mut entries = HashMap::with_capacity(pack.entries.len());
-        for entry in pack.entries {
-            entry.stamp.validate().map_err(|_| invalid())?;
-            if entry.stamp.removed
-                || entry.body.is_none()
-                || entries.insert(entry.stamp.key(), entry).is_some()
-            {
-                return Err(invalid());
+        let mut verified_plaintext: Option<Vec<u8>> = None;
+        let mut verified_entries: Option<HashMap<String, ReplicaEntry>> = None;
+        let mut first_error: Option<AppError> = None;
+        for raw in candidates {
+            let decoded = (|| -> Result<(Vec<u8>, HashMap<String, ReplicaEntry>), AppError> {
+                if raw.len() > PACK_READ_LIMIT {
+                    return Err(limit());
+                }
+                let plaintext = self.open(name, &raw).map_err(|_| invalid())?;
+                if pack_name(&plaintext) != name {
+                    return Err(invalid());
+                }
+                let pack: PackFile = decode(&plaintext)?;
+                if pack.version != PACK_VERSION
+                    || pack.entries.is_empty()
+                    || pack.entries.len() > PACK_MAX_ENTRIES
+                {
+                    return Err(invalid());
+                }
+                let mut entries = HashMap::with_capacity(pack.entries.len());
+                for entry in pack.entries {
+                    entry.stamp.validate().map_err(|_| invalid())?;
+                    if entry.stamp.removed
+                        || entry.body.is_none()
+                        || entries.insert(entry.stamp.key(), entry).is_some()
+                    {
+                        return Err(invalid());
+                    }
+                }
+                Ok((plaintext, entries))
+            })();
+            match decoded {
+                Ok((plaintext, entries)) => {
+                    if let Some(existing) = &verified_plaintext {
+                        if existing != &plaintext {
+                            return Err(AppError::new(ErrorCode::SyncConflict));
+                        }
+                    } else {
+                        verified_plaintext = Some(plaintext);
+                        verified_entries = Some(entries);
+                    }
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
         }
-        Ok(entries)
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        verified_entries.ok_or_else(invalid)
     }
 
     fn pack_contains(&mut self, name: &str, key: &str) -> Result<bool, AppError> {
@@ -529,7 +724,9 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
                 self.audited_pack = true;
             }
         }
-        let data = self.store.read(Area::Objects, name, PACK_READ_LIMIT);
+        let data = self
+            .store
+            .read_candidates(Area::Objects, name, PACK_READ_LIMIT);
         let entries = self.decode_pack(name, data, Some(revision))?;
         let present = entries.contains_key(key);
         Ok(present)
@@ -1006,31 +1203,39 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
         self.generation = None;
 
         let latest = self.latest()?;
+        if latest.is_empty() {
+            if self.require_established {
+                return Err(AppError::new(ErrorCode::SyncArchiveMissing));
+            }
+        } else {
+            self.saw_manifests = true;
+        }
         if let Some(cache) = self.cache.as_deref_mut() {
             let live_names: HashSet<&str> =
-                latest.values().map(|(_, name)| name.as_str()).collect();
+                latest.values().map(|(_, name, _)| name.as_str()).collect();
             cache
                 .manifests
                 .retain(|name, _| live_names.contains(name.as_str()));
         }
 
-        for (device, (generation, name)) in latest {
+        for (device, (generation, name, revision)) in latest {
             let cached = self
                 .cache
                 .as_deref()
-                .and_then(|cache| cache.manifests.get(&name).cloned());
+                .and_then(|cache| cache.manifests.get(&name))
+                .filter(|(cached_rev, _)| match cached_rev {
+                    Some(expected) => expected == &revision,
+                    None => revision.validator.is_none(),
+                })
+                .map(|(_, manifest)| manifest.clone());
             let manifest = match cached {
                 Some(manifest) => manifest,
                 None => {
-                    let data = self
-                        .store
-                        .read(Area::Manifests, &name, MAX_INVENTORY + OVERHEAD)?
-                        .ok_or_else(unavailable)?;
-                    let plaintext = self.open(&name, &data)?;
-                    let manifest: ManifestV5 = decode(&plaintext)?;
-                    validate_manifest(&manifest)?;
+                    let manifest = self.read_manifest(&name)?;
                     if let Some(cache) = self.cache.as_deref_mut() {
-                        cache.manifests.insert(name.clone(), manifest.clone());
+                        cache
+                            .manifests
+                            .insert(name.clone(), (Some(revision.clone()), manifest.clone()));
                     }
                     manifest
                 }
@@ -1192,9 +1397,9 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
                 }
                 let names: Vec<_> = batch.iter().map(|group| group.name.clone()).collect();
                 let data = if let [name] = names.as_slice() {
-                    vec![self.store.read(Area::Objects, name, bound)]
+                    vec![self.store.read_candidates(Area::Objects, name, bound)]
                 } else {
-                    self.store.read_objects(&names, bound, None)
+                    self.store.read_object_candidates(&names, bound, None)
                 };
                 if data.len() != batch.len() {
                     return stamps.iter().map(|_| Err(invalid())).collect();
@@ -1205,7 +1410,7 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
                         let revision = self.listed_revision(&group.name);
                         self.decode_pack(&group.name, data, revision)
                     } else {
-                        self.decode_clip(&group.name, data).map(|entry| {
+                        self.decode_clip_candidates(&group.name, data).map(|entry| {
                             entry
                                 .into_iter()
                                 .map(|entry| (entry.stamp.key(), entry))
@@ -1401,6 +1606,7 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
         if !self.store.create(Area::Manifests, &name, body)? {
             return Err(AppError::new(ErrorCode::Conflict));
         }
+        self.committed_manifest = true;
         for previous in &self.previous {
             if previous != &name {
                 self.store.remove_manifest(previous);
@@ -1410,7 +1616,7 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
             }
         }
         if let Some(cache) = self.cache.as_deref_mut() {
-            cache.manifests.insert(name, manifest);
+            cache.manifests.insert(name, (None, manifest));
         }
         self.own = next_records;
         self.generation = Some(generation);

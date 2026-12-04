@@ -482,12 +482,19 @@ export function useHistory(
       }
     }
   }
-  async function copy(id: string, paste: boolean, fallbackToCopy: boolean, ids?: string[]) {
+  async function copy(
+    id: string,
+    paste: boolean,
+    fallbackToCopy: boolean,
+    ids?: string[],
+    waitForModifiers = false,
+  ) {
     const result = await invoke<CopyResult>('copy_clip', {
       id,
       ids,
       paste,
       fallbackToCopy,
+      waitForModifiers: waitForModifiers || undefined,
       historyRevision: ids ? page?.revision : undefined,
     });
     await refresh();
@@ -566,6 +573,7 @@ export function useHistory(
         revision: item.revision,
         savedAt: item.capturedAt,
         matchRanges: item.matchRanges,
+        originalPosition: item.originalPosition ?? undefined,
         native: true,
         type: item.kind === 'files' ? 'file' : item.kind,
         title: item.kind === 'files' ? item.preview : '',

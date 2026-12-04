@@ -5,6 +5,33 @@ import { tmpdir } from 'node:os';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { buildArguments, checkVersions, cliTargets, packageOptions } from './package.mjs';
+import { unassignedAppleSiliconJob } from './release-ci.mjs';
+
+test('preview retries only the unassigned Apple Silicon job', () => {
+  const unassigned = {
+    id: 42,
+    labels: ['macos-latest'],
+    conclusion: 'cancelled',
+    runner_name: '',
+    steps: [],
+  };
+  const passed = { id: 43, labels: ['windows-latest'], conclusion: 'success' };
+  const skipped = { id: 44, conclusion: 'skipped' };
+  assert.equal(unassignedAppleSiliconJob([passed, skipped, unassigned]), unassigned);
+  assert.equal(unassignedAppleSiliconJob([passed, skipped]), undefined);
+  assert.equal(
+    unassignedAppleSiliconJob([unassigned, { ...passed, conclusion: 'failure' }]),
+    undefined,
+  );
+  for (const observed of [
+    { conclusion: 'failure' },
+    { runner_name: 'GitHub Actions 8' },
+    { steps: [{ name: 'Set up job' }] },
+    { labels: ['macos-15-intel'] },
+  ]) {
+    assert.equal(unassignedAppleSiliconJob([{ ...unassigned, ...observed }]), undefined);
+  }
+});
 
 test('native hosts select supported installer defaults and lock Cargo dependencies', () => {
   for (const [platform, bundles] of [

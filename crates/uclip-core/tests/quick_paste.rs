@@ -246,6 +246,26 @@ async fn quick_paste_reads_preserve_nuls_and_do_not_wait_behind_storage_worker()
     assert_eq!(slots[0].id, id);
     assert_eq!(slots[0].item.text, preview);
 
+    let matching_slots = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        service.search_quick_paste_slots("TAIL".into(), false, QUICK_PASTE_DEFAULT_ITEMS, || true),
+    )
+    .await
+    .expect("search_quick_paste_slots stalled behind storage worker")
+    .unwrap();
+    assert_eq!(matching_slots.len(), 1);
+    assert_eq!(matching_slots[0].id, id);
+    assert_eq!(matching_slots[0].revision, slots[0].revision);
+    assert_eq!(matching_slots[0].item.original_position, Some(1));
+    assert_eq!(
+        service
+            .search_quick_paste_slots("tail".into(), false, QUICK_PASTE_DEFAULT_ITEMS, || false)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+
     let payload = tokio::time::timeout(
         std::time::Duration::from_millis(500),
         service.read_quick_paste_slot(slots[0].id.clone(), slots[0].revision.clone()),

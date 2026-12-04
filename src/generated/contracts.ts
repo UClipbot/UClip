@@ -28,7 +28,7 @@ export type UpdateQuickPastePreferences = { shortcut: string | null, includePinn
 
 export type QuickPasteSettings = { preferences: QuickPastePreferences, available: boolean, error: AppError | null, };
 
-export type QuickPasteItem = { kind: ClipKind, text: string, fileCount: number | null, thumbnail: string | null, };
+export type QuickPasteItem = { kind: ClipKind, text: string, fileCount: number | null, thumbnail: string | null, originalPosition: number | null, };
 
 export type QuickPasteSnapshot = { token: string, items: Array<QuickPasteItem>, loading: boolean, copyOnly: boolean, feedbackOnly: boolean, finalKey: string | null, mainShortcut: string, mainCode: string, quickCode: string, mainModifiers: number, quickModifiers: number, error: AppError | null, result: CopyResult | null, };
 
@@ -90,7 +90,11 @@ export type HistoryItem = { manual: boolean, sourceApp: string | null, note: str
 /**
  * UTF-16 offsets into preview. Matching stays in the bounded Rust regex engine.
  */
-matchRanges: Array<[number, number]>, };
+matchRanges: Array<[number, number]>,
+/**
+ * One-based position in the same scope before applying the search term.
+ */
+originalPosition: number | null, };
 
 export type HistoryPage = { items: Array<HistoryItem>, total: number, revision: string, };
 
@@ -132,9 +136,13 @@ language: Language | null, showSearchByDefault: boolean | null, expectedRevision
 
 export type SyncRole = "off" | "discovering" | "host" | "client";
 
-export type SyncRemoteInput = { "kind": "webdav", url: string, username: string, password: string, } | { "kind": "sftp", host: string, port: number, directory: string, username: string, password: string, hostKey: string, };
+export type SyncRemoteInput = { "kind": "webdav", url: string, username: string, password: string, } | { "kind": "sftp", host: string, port: number, directory: string, username: string, password: string, hostKey: string, } | { "kind": "google_drive", accessToken: string | null, proxyUrl: string | null, } | { "kind": "one_drive", accessToken: string | null, proxyUrl: string | null, };
 
-export type SyncRemoteSettings = { "kind": "webdav", url: string, username: string, } | { "kind": "sftp", host: string, port: number, directory: string, username: string, hostKey: string, };
+export type SyncRemoteSettings = { "kind": "webdav", url: string, username: string, } | { "kind": "sftp", host: string, port: number, directory: string, username: string, hostKey: string, } | { "kind": "google_drive", accountId: string, accountLabel: string | null, proxyUrl: string | null, tokenInjected: boolean, } | { "kind": "one_drive", driveId: string, appRootId: string, accountLabel: string | null, proxyUrl: string | null, tokenInjected: boolean, };
+
+export type SyncArchiveState = "empty" | "existing";
+
+export type SyncRemoteTestResult = { remote: SyncRemoteSettings, archiveState: SyncArchiveState, manifestCount: number, recordCount: number, replacingTarget: boolean, sameTarget: boolean, };
 
 export type SyncRemoteProgress = { "stage": "queued" } | { "stage": "connecting" } | { "stage": "checking" } | { "stage": "downloading", processed: number, total: number, } | { "stage": "uploading", processed: number, total: number, } | { "stage": "finalizing" };
 
@@ -148,7 +156,7 @@ export type SyncJoinPreview = { id: string, remote: SyncRemoteSettings | null, v
 
 export type UpdateSync = { "action": "create" } | { "action": "create_from_now" } | { "action": "join", code: string, } | { "action": "join_from_now", code: string, } | { "action": "finish_join", id: string, mode: SyncJoinMode, } | { "action": "cancel_join", id: string, } | { "action": "stop_pairing" } | { "action": "lan", enabled: boolean, } | { "action": "remote", remote: SyncRemoteInput | null, } | { "action": "sync_remote_now" };
 
-export type ErrorCode = "storage" | "unsupported_schema" | "foreign_database" | "conflict" | "invalid_input" | "busy" | "unavailable" | "limit_exceeded" | "invalid_pattern" | "not_found" | "clipboard" | "missing_file" | "restricted" | "target_lost" | "shortcut_conflict" | "query_timeout" | "excluded" | "duplicate_name" | "sync_connection" | "sync_authentication" | "sync_data" | "file_peer_offline";
+export type ErrorCode = "storage" | "unsupported_schema" | "foreign_database" | "conflict" | "invalid_input" | "busy" | "unavailable" | "limit_exceeded" | "invalid_pattern" | "not_found" | "clipboard" | "missing_file" | "restricted" | "target_lost" | "shortcut_conflict" | "query_timeout" | "excluded" | "duplicate_name" | "sync_connection" | "sync_authentication" | "sync_data" | "sync_proxy" | "sync_rate_limited" | "sync_quota_exceeded" | "sync_archive_missing" | "sync_conflict" | "sync_credential_store" | "file_peer_offline";
 
 export type AppError = { code: ErrorCode, message: string, };
 

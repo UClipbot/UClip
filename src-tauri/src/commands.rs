@@ -47,6 +47,17 @@ pub async fn update_sync(
 }
 
 #[tauri::command]
+pub async fn test_sync_remote(
+    state: State<'_, AppState>,
+    remote: uclip_core::SyncRemoteInput,
+) -> Result<uclip_core::SyncRemoteTestResult, AppError> {
+    let sync = state.sync.as_ref().map_err(Clone::clone)?.clone();
+    tauri::async_runtime::spawn_blocking(move || sync.test_remote(remote))
+        .await
+        .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?
+}
+
+#[tauri::command]
 pub async fn sync_pairing_code(state: State<'_, AppState>) -> Result<String, AppError> {
     let sync = state.sync.as_ref().map_err(Clone::clone)?.clone();
     tauri::async_runtime::spawn_blocking(move || sync.start_pairing())
@@ -297,6 +308,7 @@ pub async fn copy_clip(
     history_revision: Option<String>,
     paste: bool,
     fallback_to_copy: Option<bool>,
+    wait_for_modifiers: Option<bool>,
 ) -> Result<uclip_core::CopyResult, AppError> {
     state
         .clipboard
@@ -307,6 +319,7 @@ pub async fn copy_clip(
             paste,
             fallback_to_copy.unwrap_or(false),
             history_revision,
+            wait_for_modifiers.unwrap_or(false),
         )
         .await
 }

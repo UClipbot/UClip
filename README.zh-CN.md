@@ -7,7 +7,7 @@ UClip 是一款本地优先的剪贴板管理器，帮你保存复制过的内�
 ## 功能
 
 - **剪贴板历史**：保存复制过的文字、图片及文件或文件夹引用，重启后仍可找回。
-- **同步**：通过局域网、WebDAV 或 SFTP 双向合并设备上的历史。
+- **同步**：通过局域网、WebDAV、SFTP、Google Drive 或 OneDrive 双向合并设备上的加密历史。
 - **快速搜索**：按内容、类型搜索历史，支持正则搜索。
 - **复制与回粘**：将历史内容重新复制到剪贴板，Linux X11 支持粘贴回原应用。
 - **采集控制**：随时暂停或恢复采集，设置排除规则。各分类与未分类历史分别计数，每个标签页默认最多保留 30,000 条本地记录。
@@ -45,9 +45,11 @@ Windows 和 Linux 用 Ctrl+C 复制所选记录，macOS 用 ⌘C。右键点击�
 3. 若设备经常错峰在线，可以先在主端的「服务器存储」中配置 WebDAV 或 SFTP，再生成配对码。WebDAV 使用 HTTPS，支持 HTTP Basic 认证。SFTP 使用密码认证，并按填写的 SHA-256 指纹校验 SSH 主机密钥。服务器保存加密后的历史，局域网同步独立运行。
 4. 粘贴另一台设备上的文件时，在历史中选中对应条目，按平常方式复制或粘贴。UClip 会从局域网内在线的来源设备拉取原文件。支持普通文件及文件夹，每次最多传输 256 MiB。接收端会暂存文件，并在下次启动或传输前清理超过 24 小时的副本。
 
+使用 Google Drive 或 OneDrive 时，在各台配对设备的「服务器存储」选择同一提供方，并输入由同一 OAuth 应用为同一网盘账号授权的访问令牌。Google Drive 使用 `drive.appdata` 权限，OneDrive 使用具有 `Files.ReadWrite.AppFolder` 权限的个人 Microsoft 账号。需要代理时，在此填写 HTTP CONNECT 地址，再测试连接并保存。
+
 替换本地历史前，UClip 会把经校验的副本保存到数据目录中的 `clip-history-backup-*` 文件夹。可在同步设置里打开数据目录，再用 `uclip --data-dir <备份文件夹>` 读取或导出备份库。
 
-同步后的条目在置顶与未置顶组内按采集或保存时间排序。同一条目的编辑、移入回收站和恢复发生冲突时，保留最新操作。永久删除优先于同一条目的其他操作，包括设备离线时执行的恢复。局域网同步和服务器存储使用 v4 协议。共享历史的内容上限为 2 GiB，可在「设置 → 同步」查看此设备上的共享历史用量。已同步记录的保留独立于本机的采集条数设置。
+同步后的条目在置顶与未置顶组内按采集或保存时间排序。同一条目的编辑、移入回收站和恢复发生冲突时，保留最新操作。永久删除优先于同一条目的其他操作，包括设备离线时执行的恢复。局域网同步使用 v4 协议，远端存储使用 v5 加密归档清单。共享历史的内容上限为 2 GiB，可在「设置 → 同步」查看此设备上的共享历史用量。已同步记录的保留独立于本机的采集条数设置。
 
 启用批量上传的 Nextcloud WebDAV 会分批接收加密历史对象。其他 WebDAV 服务器采用有限并发上传。同步会复用服务器上已验证的对象，各客户端继续使用同一种归档格式。
 
@@ -106,7 +108,18 @@ uclip sync code
 uclip serve
 ```
 
-将 8 位局域网配对码或 `uclip sync code` 输出的长密钥通过标准输入交给 `uclip sync join`。`uclip sync remote < profile.json` 从标准输入读取 WebDAV 或 SFTP 配置，格式见 `uclip sync remote --help`。`uclip sync status` 显示已保存的设置，不含凭据。局域网使用 IPv4 组播发现，无桌面节点参与与桌面端相同的主机选举。同一个库只运行一个同步进程，更改同步设置前先停止它。`serve` 前台运行，支持 Ctrl+C 和 Unix SIGTERM，可直接交由服务管理器监管。
+将 8 位局域网配对码或 `uclip sync code` 输出的长密钥通过标准输入交给 `uclip sync join`。`uclip sync remote < profile.json` 从标准输入读取 WebDAV、SFTP、Google Drive 或 OneDrive 配置，格式见 `uclip sync remote --help`。`uclip sync status` 显示已保存的设置，不含凭据。
+
+Google Drive 和 OneDrive 配置会在保存前预检账号和归档，将访问令牌存入系统凭据存储，并支持可选的 HTTP CONNECT 代理 `proxyUrl`（仅接受 `http://host:port`，省略为直连）。使用假占位令牌的示例：
+
+```bash
+printf '%s\n' '{"kind":"google_drive","accessToken":"ya29.fake-example-token","proxyUrl":"http://127.0.0.1:8080"}' | uclip sync remote
+printf '%s\n' '{"kind":"one_drive","accessToken":"eyJ.fake-example-token"}' | uclip sync remote
+```
+
+在 Linux 上，通过设置或 CLI 保存令牌需要 `secret-tool`（Debian 与 Ubuntu 的 `libsecret-tools` 包）及可用的 Secret Service。无桌面服务器可省略 `accessToken`，通过 `UCLIP_GOOGLE_DRIVE_TOKEN` / `UCLIP_GOOGLE_DRIVE_TOKEN_FILE`、`UCLIP_ONEDRIVE_TOKEN` / `UCLIP_ONEDRIVE_TOKEN_FILE` 或 `UCLIP_SYNC_CLOUD_TOKEN` / `UCLIP_SYNC_CLOUD_TOKEN_FILE` 提供令牌。访问令牌过期后，重新用新令牌执行 `uclip sync remote`，或者更新注入令牌并重启 `uclip serve`。
+
+局域网使用 IPv4 组播发现，无桌面节点参与与桌面端相同的主机选举。同一个库只运行一个同步进程，更改同步设置前先停止它。`serve` 前台运行，支持 Ctrl+C 和 Unix SIGTERM，可直接交由服务管理器监管。
 
 ## 备份或迁移历史
 

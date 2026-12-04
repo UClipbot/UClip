@@ -375,6 +375,25 @@ impl CoreService {
         self.read_only(move |conn| Storage::quick_paste_slots_on(conn, include_pinned, limit))
             .await
     }
+    pub async fn search_quick_paste_slots(
+        &self,
+        query: String,
+        include_pinned: bool,
+        limit: u32,
+        is_current: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Vec<crate::QuickPasteSlot>, AppError> {
+        self.read_only(move |conn| {
+            let matcher = crate::history::pattern(&query, true)?;
+            Storage::query_quick_paste_slots(
+                conn,
+                include_pinned,
+                limit,
+                Some(&matcher),
+                is_current,
+            )
+        })
+        .await
+    }
     pub async fn read_quick_paste_slot(
         &self,
         id: String,

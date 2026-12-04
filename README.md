@@ -7,7 +7,7 @@ UClip is a local-first clipboard manager. Save what you copy, then quickly searc
 ## Features
 
 - **Clipboard history**: Keep text, images, and file or folder references across restarts.
-- **Sync**: Merge history across devices on your local network or using WebDAV or SFTP storage.
+- **Sync**: Merge encrypted history across devices over the local network, WebDAV, SFTP, Google Drive, or OneDrive.
 - **Quick search**: Search by content and type, with regular expression support.
 - **Copy and paste**: Copy history back to the clipboard. Linux X11 also supports pasting into the original app.
 - **Capture controls**: Pause or resume capture, set exclusion rules, and keep up to 30,000 local records per tab by default. Each collection and unfiled history have their own count.
@@ -45,9 +45,11 @@ Search and filters are shown by default. Change this in Settings → Appearance.
 3. If devices are online at different times, configure **WebDAV** or **SFTP** under **Server storage** before generating the pairing code. WebDAV uses HTTPS and supports HTTP Basic authentication. SFTP uses password authentication and verifies the SSH host key against the SHA-256 fingerprint you provide. The server stores encrypted history, and local network sync runs independently of server storage.
 4. To paste a file from another device, select its item in history and copy or paste it as usual. UClip retrieves the original from the online source over the local network. Transfers support regular files and folders, up to 256 MiB per paste. UClip caches received copies locally and removes copies older than 24 hours at startup or before a later transfer.
 
+For Google Drive or OneDrive, choose the provider in **Server storage** on each paired device. Use an access token for the same cloud account and OAuth app on every device. Google Drive uses the `drive.appdata` scope. OneDrive uses a personal Microsoft account with the `Files.ReadWrite.AppFolder` scope. Enter an HTTP CONNECT proxy address here if needed, then test the connection and save.
+
 Replacing local history first saves a verified copy in a `clip-history-backup-*` folder inside the data directory. Use **Open data directory** in Sync settings to find it. The backup is a separate library that can be read or exported with `uclip --data-dir <backup-folder>`.
 
-Synced items are ordered by capture or save time within the pinned and unpinned groups. A conflict between edits, moves to Trash, and restores keeps the latest operation. Permanent deletion takes precedence for the same record, including restores made while a device was offline. LAN sync and server storage use protocol version 4. Shared history has a 2 GiB payload limit. See **Settings → Sync** for the shared history usage on this device. Synced items are retained across devices independently of the local capture count setting.
+Synced items are ordered by capture or save time within the pinned and unpinned groups. A conflict between edits, moves to Trash, and restores keeps the latest operation. Permanent deletion takes precedence for the same record, including restores made while a device was offline. LAN sync uses protocol v4. Remote storage uses encrypted archive manifests v5. Shared history has a 2 GiB payload limit. See **Settings → Sync** for the shared history usage on this device. Synced items are retained across devices independently of the local capture count setting.
 
 Nextcloud WebDAV servers that advertise bulk upload receive encrypted history objects in batches. Other WebDAV servers use a limited number of simultaneous uploads. Sync resumes from objects verified on the server and keeps the same archive format across clients.
 
@@ -106,7 +108,18 @@ uclip sync code
 uclip serve
 ```
 
-Pass the eight-digit LAN code or the long group key from `uclip sync code` to `uclip sync join` through stdin. `uclip sync remote < profile.json` accepts a WebDAV or SFTP profile through stdin. Use `uclip sync remote --help` for the format, and `uclip sync status` to inspect saved settings without credentials. LAN discovery uses IPv4 multicast, and the headless peer follows the same host election as desktop peers. Run one sync process per library and stop it before changing sync settings. `serve` handles Ctrl+C and Unix SIGTERM, so a service manager can supervise it directly.
+Pass the eight-digit LAN code or the long group key from `uclip sync code` to `uclip sync join` through stdin. `uclip sync remote < profile.json` accepts WebDAV, SFTP, Google Drive, or OneDrive profiles through stdin. Use `uclip sync remote --help` for the format, and `uclip sync status` to inspect saved settings without credentials.
+
+Google Drive and OneDrive profiles run a preflight account and archive check before saving, store access tokens in the system credential store, and support an optional HTTP CONNECT `proxyUrl` (`http://host:port`; omit for direct routing). Example using a fake placeholder token:
+
+```bash
+printf '%s\n' '{"kind":"google_drive","accessToken":"ya29.fake-example-token","proxyUrl":"http://127.0.0.1:8080"}' | uclip sync remote
+printf '%s\n' '{"kind":"one_drive","accessToken":"eyJ.fake-example-token"}' | uclip sync remote
+```
+
+On Linux, saving a token through Settings or the CLI uses `secret-tool` (from `libsecret-tools` on Debian and Ubuntu) and an available Secret Service. For headless servers, omit `accessToken` and provide a token via `UCLIP_GOOGLE_DRIVE_TOKEN` / `UCLIP_GOOGLE_DRIVE_TOKEN_FILE`, `UCLIP_ONEDRIVE_TOKEN` / `UCLIP_ONEDRIVE_TOKEN_FILE`, or `UCLIP_SYNC_CLOUD_TOKEN` / `UCLIP_SYNC_CLOUD_TOKEN_FILE`. To renew an expired token, run `uclip sync remote` again with a new token, or update the injected token source and restart `uclip serve`.
+
+LAN discovery uses IPv4 multicast, and the headless peer follows the same host election as desktop peers. Run one sync process per library and stop it before changing sync settings. `serve` handles Ctrl+C and Unix SIGTERM, so a service manager can supervise it directly.
 
 ## Back up or migrate history
 

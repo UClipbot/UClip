@@ -36,6 +36,7 @@ enum CopyRequest {
         history_revision: Option<String>,
         paste: bool,
         fallback: bool,
+        wait_for_modifiers: bool,
     },
     Quick {
         id: String,
@@ -299,6 +300,7 @@ impl ClipboardService {
                                         history_revision,
                                         paste: auto_paste,
                                         fallback,
+                                        wait_for_modifiers,
                                     } => {
                                         let payload = block(core.clipboard_payload(
                                             ids.clone(),
@@ -306,8 +308,15 @@ impl ClipboardService {
                                             None,
                                             replacements,
                                         ))?;
+                                        let prepare = || {
+                                            if wait_for_modifiers {
+                                                paste.prepare_history_shortcut()
+                                            } else {
+                                                paste.prepare()
+                                            }
+                                        };
                                         let prepared =
-                                            match auto_paste.then(|| paste.prepare()).transpose() {
+                                            match auto_paste.then(prepare).transpose() {
                                                 Err(error)
                                                     if fallback
                                                         && matches!(
@@ -540,6 +549,7 @@ impl ClipboardService {
         paste: bool,
         fallback_to_copy: bool,
         history_revision: Option<String>,
+        wait_for_modifiers: bool,
     ) -> Result<CopyResult, AppError> {
         let staged = self.stage_files(ids.clone()).await?;
         let (tx, rx) = oneshot::channel();
@@ -549,6 +559,7 @@ impl ClipboardService {
                 history_revision,
                 paste,
                 fallback: fallback_to_copy,
+                wait_for_modifiers,
             },
             staged,
             tx,

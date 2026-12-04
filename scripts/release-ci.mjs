@@ -55,12 +55,13 @@ export async function watchWorkflow(
   repo,
   ref,
   head,
-  { once = false, workflow = 'package.yml' } = {},
+  { once = false, workflow = 'package.yml', retryUnassignedRunner = false } = {},
 ) {
   const registrationDeadline = Date.now() + 5 * 60_000;
   const label = `${workflow} (${ref}, ${head.slice(0, 7)})`;
   let previous;
   let lookupFailures = 0;
+  let retriedAttempt = 0;
   while (true) {
     let output;
     try {
@@ -78,7 +79,7 @@ export async function watchWorkflow(
         '-f',
         'per_page=1',
         '--jq',
-        '(.workflow_runs[0] // empty) | {id,status,conclusion,url:.html_url}',
+        '(.workflow_runs[0] // empty) | {id,status,conclusion,attempt:.run_attempt,url:.html_url}',
       ]);
     } catch (error) {
       lookupFailures += 1;
@@ -92,14 +93,52 @@ export async function watchWorkflow(
     if (previous !== state) console.log(`${label}: ${state}`);
     previous = state;
     if (run?.status === 'completed') {
-      if (run.conclusion !== 'success')
-        throw new Error(`${label} ended with ${run.conclusion || 'no conclusion'}. See ${run.url}`);
-      return run;
+      if (run.conclusion === 'success') return run;
+      if (!once && retryUnassignedRunner && run.conclusion === 'failure') {
+        // The list endpoint can briefly report the previous attempt after accepting a retry.
+        if (run.attempt === retriedAttempt) {
+          await sleep(20000);
+          continue;
+        }
+        if (run.attempt < 3) {
+          const jobs = JSON.parse(
+            read('gh', [
+              'api',
+              `repos/${repo}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`,
+              '--jq',
+              '.jobs',
+            ]),
+          );
+          const job = unassignedAppleSiliconJob(jobs);
+          if (job) {
+            console.log(`Retrying ${job.name} (attempt ${run.attempt + 1} of 3).`);
+            read('gh', ['api', '--method', 'POST', `repos/${repo}/actions/jobs/${job.id}/rerun`]);
+            retriedAttempt = run.attempt;
+            await sleep(20000);
+            continue;
+          }
+        }
+      }
+      throw new Error(`${label} ended with ${run.conclusion || 'no conclusion'}. See ${run.url}`);
     }
     if (once) return;
     if (!run && Date.now() >= registrationDeadline)
       throw new Error(`No matching workflow run appeared for ${label}.`);
     await sleep(run ? 20000 : 5000);
+  }
+}
+
+export function unassignedAppleSiliconJob(jobs) {
+  const incomplete = jobs.filter((job) => !['success', 'skipped'].includes(job.conclusion));
+  if (incomplete.length !== 1) return;
+  const [job] = incomplete;
+  if (
+    job.conclusion === 'cancelled' &&
+    job.labels.includes('macos-latest') &&
+    !job.runner_name &&
+    job.steps.length === 0
+  ) {
+    return job;
   }
 }
 

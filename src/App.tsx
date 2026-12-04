@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEven
 import { WindowResizeGrip } from './components/WindowResizeGrip';
 import { WindowResizeHandles } from './components/WindowResizeHandles';
 import { GlobalShortcutSettings } from './components/GlobalShortcutSettings';
-import { onQuickPasteUnavailable } from './platform/quickPaste';
+import { onQuickPasteUnavailable, quickPasteDigitSlot } from './platform/quickPaste';
 import { Icon } from './components/Icon';
 import { Modal } from './components/Modal';
 import { ActionMenu } from './components/ActionMenu';
@@ -409,7 +409,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   async function copySelected(paste = false, fallbackToCopy = false) {
     if (!ready || batchLock.current || copying.current || !selectedClips.length) return;
     if (selectedClips.length === 1) {
-      await copyClip(selectedClips[0]!, paste, fallbackToCopy);
+      await copyClip(selectedClips[0]!, { paste, fallbackToCopy });
       return;
     }
     const targets = [...selectedClips];
@@ -631,7 +631,10 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       setToast({ message: safeError(error).message });
     }
   }
-  async function copyClip(clip: Clip, paste = false, fallbackToCopy = false) {
+  async function copyClip(
+    clip: Clip,
+    { paste = false, fallbackToCopy = false, numberedShortcut = false } = {},
+  ) {
     const inResults = positions.has(clip.id);
     if (batchLock.current || !ready || (!inResults && !selectedIds.has(clip.id))) return;
     if (clip.deleted) {
@@ -646,7 +649,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
           clip.id,
           paste,
           fallbackToCopy,
-          inResults ? undefined : [clip.id],
+          inResults && !numberedShortcut ? undefined : [clip.id],
+          numberedShortcut,
         );
         setToast({
           message: outcome.warning
@@ -1037,6 +1041,23 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       }
       if (preview || !(target instanceof HTMLElement)) return;
       const withinList = target === list.current || !!list.current?.contains(target);
+      if (
+        view !== 'trash' &&
+        event.shiftKey &&
+        !event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        (target === search.current || withinList)
+      ) {
+        const index = quickPasteDigitSlot(event.code);
+        if (index !== null) {
+          event.preventDefault();
+          const clip = itemsByPosition.get(index);
+          if (!event.repeat && ready && clip && !clip.deleted)
+            void copyClip(clip, { paste: true, fallbackToCopy: true, numberedShortcut: true });
+          return;
+        }
+      }
       if (
         withinList &&
         event.code === 'KeyC' &&
@@ -1463,16 +1484,25 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                     className="row-main"
                     data-row-main
                     aria-pressed={selectedIds.has(clip.id)}
-                    aria-label={t('history_item_label', {
-                      0: index + 1,
-                      1: t(typeNames[clip.type]),
-                      2:
-                        clip.type === 'text'
-                          ? clip.content.slice(0, 60)
-                          : clip.type === 'image'
-                            ? (clip.size ?? '')
-                            : clip.title,
-                    })}
+                    aria-keyshortcuts={
+                      !clip.deleted && index < 9 ? `Shift+${index + 1}` : undefined
+                    }
+                    aria-label={[
+                      t('history_item_label', {
+                        0: index + 1,
+                        1: t(typeNames[clip.type]),
+                        2:
+                          clip.type === 'text'
+                            ? clip.content.slice(0, 60)
+                            : clip.type === 'image'
+                              ? (clip.size ?? '')
+                              : clip.title,
+                      }),
+                      clip.originalPosition &&
+                        t('original_item_number', { 0: clip.originalPosition }),
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
                     onFocus={() => {
                       setSelectedId(clip.id);
                     }}
@@ -1486,7 +1516,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                         !event.metaKey &&
                         !event.shiftKey
                       )
-                        void copyClip(clip, true, true);
+                        void copyClip(clip, { paste: true, fallbackToCopy: true });
                     }}
                   >
                     <span
@@ -1494,7 +1524,17 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                       style={{ minInlineSize: `${String(total).length}ch` }}
                       aria-hidden="true"
                     >
-                      <span className="row-position">{index + 1}</span>
+                      <span className="row-numbers">
+                        <span className="row-position">{index + 1}</span>
+                        {clip.originalPosition !== undefined && (
+                          <span
+                            className="original-position"
+                            title={t('original_item_number', { 0: clip.originalPosition })}
+                          >
+                            #{clip.originalPosition}
+                          </span>
+                        )}
+                      </span>
                       <Icon name={clip.type} size={12} />
                     </span>
                     {clip.type === 'image' &&
@@ -2804,6 +2844,10 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                 )}
               </span>
               <kbd>{formatKey(activeKeys.copy, modifier)}</kbd>
+            </div>
+            <div>
+              <span>{t(appearance.native ? 'paste_numbered_record' : 'copy_numbered_record')}</span>
+              <kbd>Shift + 1–9</kbd>
             </div>
             <div>
               <span>{t('view_full_content_list_focus')}</span>

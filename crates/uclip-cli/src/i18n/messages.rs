@@ -15,12 +15,22 @@ pub const SYNC_REMOTE_LONG: Message = (
     concat!(
         "Read a synchronization configuration in JSON from stdin.\n\n",
         "WebDAV fields: kind (webdav), url (HTTPS), username, password.\n",
-        "SFTP fields: kind (sftp), host, port, directory (absolute), username, password, hostKey (SHA256 fingerprint).",
+        "SFTP fields: kind (sftp), host, port, directory (absolute), username, password, hostKey (SHA256 fingerprint).\n",
+        "Google Drive fields: kind (google_drive), accessToken (optional if injected), proxyUrl (optional http://host:port; omit for direct).\n",
+        "OneDrive fields: kind (one_drive), accessToken (optional if injected), proxyUrl (optional http://host:port; omit for direct).\n\n",
+        "Cloud storage runs a connection and archive check before saving, stores tokens in the system credential store, ",
+        "and supports headless token injection via UCLIP_GOOGLE_DRIVE_TOKEN(_FILE), UCLIP_ONEDRIVE_TOKEN(_FILE), or UCLIP_SYNC_CLOUD_TOKEN(_FILE). ",
+        "To renew an expired token, run 'uclip sync remote' again with a fresh token or update the injected token source.",
     ),
     concat!(
         "从标准输入读取 JSON 格式的同步配置。\n\n",
         "WebDAV 字段：kind（webdav）、url（HTTPS）、username、password。\n",
-        "SFTP 字段：kind（sftp）、host、port、directory（绝对路径）、username、password、hostKey（SHA256 指纹）。",
+        "SFTP 字段：kind（sftp）、host、port、directory（绝对路径）、username、password、hostKey（SHA256 指纹）。\n",
+        "Google Drive 字段：kind（google_drive）、accessToken（已通过环境变量/文件注入时可省略）、proxyUrl（可选 http://host:port，省略为直连）。\n",
+        "OneDrive 字段：kind（one_drive）、accessToken（已通过环境变量/文件注入时可省略）、proxyUrl（可选 http://host:port，省略为直连）。\n\n",
+        "云盘配置会在提交前预检账号与归档，令牌写入系统凭据存储；无桌面环境可通过 ",
+        "UCLIP_GOOGLE_DRIVE_TOKEN(_FILE)、UCLIP_ONEDRIVE_TOKEN(_FILE) 或 UCLIP_SYNC_CLOUD_TOKEN(_FILE) 显式注入。",
+        "令牌过期后重新执行 'uclip sync remote' 或更新注入来源即可续期。",
     ),
 );
 pub const CLIPBOARD_USAGE_FAILED: Message = (
@@ -179,8 +189,8 @@ pub const SYNC_LAN: Message = (
     "开启或关闭局域网发现和同步。",
 );
 pub const SYNC_REMOTE: Message = (
-    "Read a WebDAV or SFTP configuration in JSON from stdin.",
-    "从标准输入读取 JSON 格式的 WebDAV 或 SFTP 配置。",
+    "Read a WebDAV, SFTP, Google Drive, or OneDrive configuration in JSON from stdin.",
+    "从标准输入读取 JSON 格式的 WebDAV、SFTP、Google Drive 或 OneDrive 配置。",
 );
 pub const SYNC_CLEAR_REMOTE: Message = (
     "Disable remote storage synchronization.",

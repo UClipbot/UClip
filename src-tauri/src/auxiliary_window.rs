@@ -2,7 +2,7 @@
 use crate::AppState;
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Mutex,
     },
     time::Duration,
@@ -17,6 +17,7 @@ use uclip_core::{AppError, AuxiliaryWindow, AuxiliaryWindowSize, CoreService, Er
 pub struct SizeState {
     settings: TrackedSize,
     quick: TrackedSize,
+    quick_minimum_height: AtomicU32,
 }
 
 #[derive(Default)]
@@ -37,6 +38,21 @@ struct Geometry {
 }
 
 impl SizeState {
+    pub fn set_quick_minimum_height(&self, height: u32) {
+        self.quick_minimum_height.store(height, Ordering::Relaxed);
+    }
+
+    pub fn minimum(&self, kind: AuxiliaryWindow) -> AuxiliaryWindowSize {
+        let mut minimum = kind.minimum_size();
+        if kind == AuxiliaryWindow::QuickPaste {
+            let height = self.quick_minimum_height.load(Ordering::Relaxed);
+            if height > 0 {
+                minimum.height = height;
+            }
+        }
+        minimum
+    }
+
     fn tracked(&self, kind: AuxiliaryWindow) -> &TrackedSize {
         match kind {
             AuxiliaryWindow::Settings => &self.settings,
@@ -73,10 +89,10 @@ impl SizeState {
         else {
             return kind.default_size();
         };
+        let minimum = self.minimum(kind);
         if let Some(monitor) = monitor {
             let work = monitor.work_area().size;
             let scale = monitor.scale_factor();
-            let minimum = kind.minimum_size();
             AuxiliaryWindowSize {
                 width: preferred
                     .width
@@ -88,7 +104,10 @@ impl SizeState {
                     .max(minimum.height),
             }
         } else {
-            preferred
+            AuxiliaryWindowSize {
+                width: preferred.width.max(minimum.width),
+                height: preferred.height.max(minimum.height),
+            }
         }
     }
 
@@ -358,7 +377,7 @@ pub fn attach_resize_tracking(
                     .filter(|window| window.scale_factor() == scale)
                 {
                     let (x, y) = event.root();
-                    let minimum = kind.minimum_size();
+                    let minimum = app.state::<SizeState>().minimum(kind);
                     let maximum = AuxiliaryWindow::MAXIMUM_DIMENSION as i32;
                     let width =
                         (width + (x - start_x).round() as i32).clamp(minimum.width as i32, maximum);
@@ -437,7 +456,7 @@ fn resize_x11(
         ResizeDirection::West => (-1, 0),
         ResizeDirection::NorthWest => (-1, -1),
     };
-    let minimum = kind.minimum_size();
+    let minimum = sizes.minimum(kind);
     let maximum = AuxiliaryWindow::MAXIMUM_DIMENSION;
     let requested = |initial: u32, delta: i32, minimum: u32| {
         let lower = (f64::from(minimum) * scale).round() as u32;

@@ -16,6 +16,7 @@
     "allow-sync-status",
     "allow-sync-history-usage",
     "allow-update-sync",
+    "allow-test-sync-remote",
     "allow-sync-pairing-code",
     "allow-prepare-sync-join",
     "allow-open-data-directory",

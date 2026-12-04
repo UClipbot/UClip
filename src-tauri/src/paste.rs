@@ -16,6 +16,7 @@ pub struct InvocationTarget {
     focus: windows::Focus,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct PreparedPaste {
     #[cfg(target_os = "linux")]
     target: (u32, u32, std::time::Instant),
@@ -195,8 +196,7 @@ impl PasteService {
         original: InvocationTarget,
         active: &AtomicBool,
     ) -> Result<PreparedPaste, AppError> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(700);
-        loop {
+        self.wait_for_modifiers(|| {
             if !active.load(Ordering::Acquire) {
                 return Err(AppError::new(ErrorCode::TargetLost));
             }
@@ -204,6 +204,28 @@ impl PasteService {
             if !prepared.matches(original) {
                 return Err(AppError::new(ErrorCode::TargetLost));
             }
+            Ok(prepared)
+        })
+    }
+
+    pub fn prepare_history_shortcut(&self) -> Result<PreparedPaste, AppError> {
+        let original = self.prepare()?;
+        self.wait_for_modifiers(|| {
+            let prepared = self.prepare()?;
+            if prepared != original {
+                return Err(AppError::new(ErrorCode::TargetLost));
+            }
+            Ok(prepared)
+        })
+    }
+
+    fn wait_for_modifiers(
+        &self,
+        prepare: impl Fn() -> Result<PreparedPaste, AppError>,
+    ) -> Result<PreparedPaste, AppError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(700);
+        loop {
+            let prepared = prepare()?;
             if self.modifiers_released()? {
                 return Ok(prepared);
             }

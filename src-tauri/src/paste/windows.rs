@@ -79,6 +79,7 @@ struct Target {
     since: Instant,
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct Prepared {
     target: Target,
     original: Window,

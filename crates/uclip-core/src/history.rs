@@ -494,7 +494,9 @@ impl Storage {
         ))?;
         let mut rows = statement.query(params_from_iter(&values))?;
         let mut items = vec![];
+        let mut original_position = 0;
         while let Some(row) = rows.next()? {
+            original_position += 1;
             if !is_current() {
                 return Err(AppError::new(ErrorCode::Conflict));
             }
@@ -565,6 +567,7 @@ impl Storage {
                     manual: row.get::<_, String>(9)? == "manual",
                     source_app: row.get(12)?,
                     note,
+                    original_position: matcher.as_ref().map(|_| original_position),
                     pinned: row.get(10)?,
                     collection_id: row.get(11)?,
                     match_ranges: matcher.as_ref().map_or_else(Vec::new, |regex| {
@@ -612,9 +615,23 @@ impl Storage {
         include_pinned: bool,
         limit: u32,
     ) -> Result<Vec<QuickPasteSlot>, AppError> {
+        Self::query_quick_paste_slots(connection, include_pinned, limit, None, || true)
+    }
+
+    pub(crate) fn query_quick_paste_slots(
+        connection: &rusqlite::Connection,
+        include_pinned: bool,
+        limit: u32,
+        matcher: Option<&Regex>,
+        is_current: impl Fn() -> bool,
+    ) -> Result<Vec<QuickPasteSlot>, AppError> {
         if !(crate::QUICK_PASTE_MIN_ITEMS..=crate::QUICK_PASTE_MAX_ITEMS).contains(&limit) {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
+        if !is_current() {
+            return Err(AppError::new(ErrorCode::Conflict));
+        }
+        let started = std::time::Instant::now();
         let snapshot = connection.unchecked_transaction()?;
         let order = if crate::replica::enrolled(&snapshot)? {
             "captured_at"
@@ -628,38 +645,80 @@ impl Storage {
         } else {
             "deleted=0 AND pinned=0"
         };
+        let (projection, paging) = if matcher.is_some() {
+            (Cow::Borrowed("text, file_count, note, width, height"), "")
+        } else {
+            (Cow::Owned(format!("CASE WHEN kind='text' THEN substr(CAST(text AS BLOB),1,{HISTORY_PREVIEW_BYTES}) ELSE X'' END, file_count")), "LIMIT ?1")
+        };
         let mut statement = snapshot.prepare(&format!(
-            "SELECT id, revision, kind,
-                    CASE WHEN kind='text' THEN substr(CAST(text AS BLOB),1,{HISTORY_PREVIEW_BYTES}) ELSE X'' END,
-                    file_count
-             FROM clips WHERE {filter} ORDER BY {order} DESC,id LIMIT ?1",
+            "SELECT id, revision, kind, {projection} FROM clips
+             WHERE {filter} ORDER BY {order} DESC,id {paging}",
         ))?;
-        let mut rows = statement.query([limit])?;
+        let mut rows = if matcher.is_some() {
+            statement.query([])?
+        } else {
+            statement.query([limit])?
+        };
         let mut slots = Vec::with_capacity(limit as usize);
+        let mut original_position = 0;
         while let Some(row) = rows.next()? {
+            original_position += 1;
             let kind = parse_kind(&row.get::<_, String>(2)?)?;
-            let text = if kind == ClipKind::Text {
+            let text = if kind == ClipKind::Text || (matcher.is_some() && kind == ClipKind::Files) {
                 let bytes = row
                     .get_ref(3)?
                     .as_bytes()
                     .map_err(|_| AppError::new(ErrorCode::Storage))?;
-                decode_preview_text(bytes, true)?
-                    .chars()
-                    .take(HISTORY_PREVIEW_CHARS)
-                    .collect()
+                decode_preview_text(bytes, matcher.is_none())?
             } else {
-                String::new()
+                ""
             };
+            if let Some(matcher) = matcher {
+                if !is_current() {
+                    return Err(AppError::new(ErrorCode::Conflict));
+                }
+                if started.elapsed() > std::time::Duration::from_secs(2) {
+                    return Err(AppError::new(ErrorCode::QueryTimeout));
+                }
+                let matches_content = match kind {
+                    ClipKind::Text => matcher.is_match(text),
+                    ClipKind::Files => serde_json::from_str::<Vec<String>>(text)
+                        .map_err(|_| AppError::new(ErrorCode::Storage))?
+                        .iter()
+                        .any(|path| matcher.is_match(path)),
+                    ClipKind::Image => matcher.is_match(&format!(
+                        "图片 {} × {}",
+                        row.get::<_, Option<u32>>(6)?.unwrap_or(0),
+                        row.get::<_, Option<u32>>(7)?.unwrap_or(0)
+                    )),
+                };
+                if !matches_content
+                    && !row
+                        .get_ref(5)?
+                        .as_str()
+                        .is_ok_and(|note| matcher.is_match(note))
+                {
+                    continue;
+                }
+            }
             slots.push(QuickPasteSlot {
                 id: row.get(0)?,
                 revision: row.get::<_, i64>(1)?.to_string(),
                 item: crate::QuickPasteItem {
                     kind,
-                    text,
+                    text: if kind == ClipKind::Text {
+                        text.chars().take(HISTORY_PREVIEW_CHARS).collect()
+                    } else {
+                        String::new()
+                    },
                     file_count: row.get(4)?,
                     thumbnail: None,
+                    original_position: matcher.map(|_| original_position),
                 },
             });
+            if slots.len() == limit as usize {
+                break;
+            }
         }
         Ok(slots)
     }

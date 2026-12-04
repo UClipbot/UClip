@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { useEffect, useRef, useState } from 'react';
 import type {
   SyncCapacity,
@@ -6,6 +6,8 @@ import type {
   SyncJoinPreview,
   SyncRemoteInput,
   SyncRemoteProgress,
+  SyncRemoteSettings,
+  SyncRemoteTestResult,
   SyncStatus,
   UpdateSync,
 } from '../generated/contracts';
@@ -14,6 +16,77 @@ import { safeError } from '../platform/client';
 
 type RemoteKind = 'off' | SyncRemoteInput['kind'];
 const USAGE_REFRESH_INTERVAL = 6000;
+
+const PREVIEW_SYNC_STATUS: SyncStatus = {
+  paired: true,
+  pairingActive: false,
+  historyBackupFolder: null,
+  lanEnabled: true,
+  role: 'host',
+  peers: 0,
+  lanLastSync: null,
+  lanError: null,
+  remote: null,
+  remoteSyncing: false,
+  remoteProgress: null,
+  remoteLastSync: null,
+  remoteSyncedRecords: null,
+  localOnlyRecords: 0,
+  capacity: { usedBytes: 0, limitBytes: 2 * 1024 * 1024 * 1024 },
+  remoteError: null,
+};
+
+function isCloudKind(kind: RemoteKind): kind is 'google_drive' | 'one_drive' {
+  return kind === 'google_drive' || kind === 'one_drive';
+}
+
+function providerName(kind: SyncRemoteSettings['kind']) {
+  switch (kind) {
+    case 'webdav':
+      return 'WebDAV';
+    case 'sftp':
+      return 'SFTP';
+    case 'google_drive':
+      return 'Google Drive';
+    case 'one_drive':
+      return 'OneDrive';
+  }
+}
+
+function describeRemoteTarget(remote: SyncRemoteSettings) {
+  switch (remote.kind) {
+    case 'webdav':
+      return `WebDAV (${remote.url})`;
+    case 'sftp':
+      return `SFTP (${remote.host}:${remote.port})`;
+    case 'google_drive': {
+      const identity = remote.accountLabel ?? remote.accountId;
+      const route = remote.proxyUrl
+        ? t('sync_route_proxy_0', { 0: remote.proxyUrl })
+        : t('sync_route_direct');
+      return [
+        `Google Drive (${identity})`,
+        route,
+        remote.tokenInjected ? t('sync_token_injected_badge') : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+    }
+    case 'one_drive': {
+      const identity = remote.accountLabel ?? `${remote.driveId}/${remote.appRootId}`;
+      const route = remote.proxyUrl
+        ? t('sync_route_proxy_0', { 0: remote.proxyUrl })
+        : t('sync_route_direct');
+      return [
+        `OneDrive (${identity})`,
+        route,
+        remote.tokenInjected ? t('sync_token_injected_badge') : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+    }
+  }
+}
 
 function formatBytes(bytes: number) {
   const units = ['B', 'KiB', 'MiB', 'GiB'];
@@ -45,15 +118,18 @@ function remoteProgressLabel(progress: SyncRemoteProgress) {
 type SyncOperation = () => Promise<void>;
 
 export function SyncSettings({ active }: { active: boolean }) {
-  const [status, setStatus] = useState<SyncStatus | null>(null);
+  const native = isTauri();
+  const [status, setStatus] = useState<SyncStatus | null>(() =>
+    native ? null : PREVIEW_SYNC_STATUS,
+  );
   const [loadingError, setLoadingError] = useState('');
   const [usageError, setUsageError] = useState('');
   const [busy, setBusy] = useState(false);
   const generation = useRef(0);
   const saving = useRef(false);
   const lastUsageRead = useRef(-Infinity);
-  const needsStatus = active || !status;
-  const readsUsage = active && !!status?.paired;
+  const needsStatus = native && (active || !status);
+  const readsUsage = native && active && !!status?.paired;
 
   useEffect(() => {
     if (!needsStatus || busy) return;
@@ -142,6 +218,7 @@ export function SyncSettings({ active }: { active: boolean }) {
 
   return active ? (
     <SyncSettingsForm
+      native={native}
       status={status}
       onStatusUpdated={acceptUpdatedStatus}
       onPairingStarted={pairingStarted}
@@ -154,6 +231,7 @@ export function SyncSettings({ active }: { active: boolean }) {
 }
 
 function SyncSettingsForm({
+  native,
   status,
   onStatusUpdated,
   onPairingStarted,
@@ -162,6 +240,7 @@ function SyncSettingsForm({
   busy,
   run,
 }: {
+  native: boolean;
   status: SyncStatus | null;
   onStatusUpdated: (next: SyncStatus) => void;
   onPairingStarted: () => void;
@@ -178,6 +257,13 @@ function SyncSettingsForm({
   const [historyOverLimit, setHistoryOverLimit] = useState<'create' | 'join' | null>(null);
   const [directoryState, setDirectoryState] = useState<'idle' | 'opening' | 'failed'>('idle');
   const [kindOverride, setKind] = useState<RemoteKind | null>(null);
+  const [cloudToken, setCloudToken] = useState('');
+  const [cloudProxy, setCloudProxy] = useState('');
+  const [testingCloud, setTestingCloud] = useState(false);
+  const [cloudTestResult, setCloudTestResult] = useState<SyncRemoteTestResult | null>(null);
+  const [cloudTestError, setCloudTestError] = useState('');
+  const [confirmCloudSwitch, setConfirmCloudSwitch] = useState(false);
+  const testGeneration = useRef(0);
   const kind = kindOverride ?? status?.remote?.kind ?? 'off';
 
   useEffect(() => {
@@ -189,6 +275,27 @@ function SyncSettingsForm({
   useEffect(() => {
     if (!status?.pairingActive) setVisibleCode('');
   }, [status?.pairingActive]);
+
+  function invalidateCloudTest() {
+    testGeneration.current++;
+    setTestingCloud(false);
+    setCloudTestResult(null);
+    setCloudTestError('');
+    setConfirmCloudSwitch(false);
+  }
+
+  function selectRemoteKind(nextKind: RemoteKind) {
+    setKind(nextKind);
+    setCloudToken('');
+    setCloudProxy(
+      status?.remote &&
+        status.remote.kind === nextKind &&
+        (status.remote.kind === 'google_drive' || status.remote.kind === 'one_drive')
+        ? (status.remote.proxyUrl ?? '')
+        : '',
+    );
+    invalidateCloudTest();
+  }
 
   const perform = (operation: SyncOperation, request?: UpdateSync) =>
     run(async () => {
@@ -213,6 +320,10 @@ function SyncSettingsForm({
 
   const update = (request: UpdateSync) =>
     perform(async () => {
+      if (!native) {
+        setError('sync_cloud_browser_preview');
+        return;
+      }
       const next = await invoke<SyncStatus>('update_sync', { request });
       onStatusUpdated(next);
       if (request.action === 'finish_join' || request.action === 'cancel_join') {
@@ -224,6 +335,11 @@ function SyncSettingsForm({
         setCode('');
         setKind(null);
       }
+      if (request.action === 'remote') {
+        setKind(null);
+        setCloudToken('');
+        invalidateCloudTest();
+      }
       if (
         request.action === 'stop_pairing' ||
         request.action === 'lan' ||
@@ -233,8 +349,86 @@ function SyncSettingsForm({
       }
     }, request);
 
+  async function testCloudConnection() {
+    if (!isCloudKind(kind) || busy) return;
+    const requested = ++testGeneration.current;
+    setError('');
+    setCloudTestError('');
+    setCloudTestResult(null);
+    setConfirmCloudSwitch(false);
+    if (!native) {
+      const proxyUrl = cloudProxy.trim() || null;
+      const simulatedRemote: SyncRemoteSettings =
+        kind === 'google_drive'
+          ? {
+              kind: 'google_drive',
+              accountId: 'preview-account',
+              accountLabel: 'preview@example.test',
+              proxyUrl,
+              tokenInjected: false,
+            }
+          : {
+              kind: 'one_drive',
+              driveId: 'preview-drive',
+              appRootId: 'preview-approot',
+              accountLabel: 'OneDrive Preview',
+              proxyUrl,
+              tokenInjected: false,
+            };
+      setCloudTestResult({
+        remote: simulatedRemote,
+        archiveState: 'empty',
+        manifestCount: 0,
+        recordCount: 0,
+        replacingTarget: !!status?.remote,
+        sameTarget: false,
+      });
+      return;
+    }
+    setTestingCloud(true);
+    try {
+      const payload: SyncRemoteInput = {
+        kind,
+        accessToken: cloudToken.trim() || null,
+        proxyUrl: cloudProxy.trim() || null,
+      };
+      const result = await invoke<SyncRemoteTestResult>('test_sync_remote', { remote: payload });
+      if (requested === testGeneration.current) {
+        setCloudTestResult(result);
+        setCloudTestError('');
+      }
+    } catch (failure) {
+      if (requested === testGeneration.current) {
+        setCloudTestResult(null);
+        setCloudTestError(safeError(failure).message);
+      }
+    } finally {
+      if (requested === testGeneration.current) {
+        setTestingCloud(false);
+      }
+    }
+  }
+
+  function commitCloudRemote() {
+    if (!isCloudKind(kind) || !cloudTestResult) return;
+    if (cloudTestResult.replacingTarget && !confirmCloudSwitch) {
+      setConfirmCloudSwitch(true);
+      return;
+    }
+    const payload: SyncRemoteInput = {
+      kind,
+      accessToken: cloudToken.trim() || null,
+      proxyUrl: cloudProxy.trim() || null,
+    };
+    void update({ action: 'remote', remote: payload });
+  }
+
   function generatePairingCode() {
     return perform(async () => {
+      if (!native) {
+        setError('sync_cloud_browser_preview');
+        return;
+      }
       try {
         const nextCode = await invoke<string>('sync_pairing_code');
         onPairingStarted();
@@ -248,6 +442,10 @@ function SyncSettingsForm({
 
   function prepareJoin() {
     return perform(async () => {
+      if (!native) {
+        setError('sync_cloud_browser_preview');
+        return;
+      }
       try {
         const verified = await invoke<SyncJoinPreview>('prepare_sync_join', { code: code.trim() });
         setPendingJoin(verified);
@@ -269,6 +467,7 @@ function SyncSettingsForm({
   }
 
   async function openDataDirectory() {
+    if (!native) return;
     setDirectoryState('opening');
     try {
       await invoke('open_data_directory');
@@ -304,10 +503,15 @@ function SyncSettingsForm({
   return (
     <section className="settings-section sync-settings" aria-labelledby="sync-heading">
       <h3 id="sync-heading">{t('sync_settings')}</h3>
+      {!native && (
+        <p className="settings-feedback" role="status">
+          {t('sync_cloud_browser_preview')}
+        </p>
+      )}
       <button
         type="button"
         className="secondary-button"
-        disabled={directoryState === 'opening'}
+        disabled={!native || directoryState === 'opening'}
         onClick={() => void openDataDirectory()}
       >
         {t('sync_open_data_directory')}
@@ -402,7 +606,7 @@ function SyncSettingsForm({
               <p role="status">
                 {pendingJoin.remote
                   ? t('sync_pairing_verified_storage_0', {
-                      0: pendingJoin.remote.kind === 'webdav' ? 'WebDAV' : 'SFTP',
+                      0: providerName(pendingJoin.remote.kind),
                     })
                   : t(pendingJoin.verifiedOnLan ? 'sync_pairing_verified' : 'sync_group_key_ready')}
               </p>
@@ -521,16 +725,24 @@ function SyncSettingsForm({
           )}
 
           <h3>{t('sync_remote_settings')}</h3>
-          <label className="setting-row">
+          <p className="settings-feedback" role="status">
+            {remote
+              ? t('sync_active_storage_0', { 0: describeRemoteTarget(remote) })
+              : t('sync_active_storage_none')}
+          </p>
+          <label className="setting-row" htmlFor="sync-storage-type">
             {t('sync_storage_type')}
             <select
+              id="sync-storage-type"
               value={kind}
-              disabled={busy}
-              onChange={(event) => setKind(event.target.value as RemoteKind)}
+              disabled={busy || testingCloud}
+              onChange={(event) => selectRemoteKind(event.target.value as RemoteKind)}
             >
               <option value="off">{t('sync_storage_off')}</option>
               <option value="webdav">WebDAV</option>
               <option value="sftp">SFTP</option>
+              <option value="google_drive">Google Drive</option>
+              <option value="one_drive">OneDrive</option>
             </select>
           </label>
           <form
@@ -538,6 +750,14 @@ function SyncSettingsForm({
             className="new-form sync-form"
             onSubmit={(event) => {
               event.preventDefault();
+              if (isCloudKind(kind)) {
+                if (!cloudTestResult) {
+                  void testCloudConnection();
+                } else {
+                  commitCloudRemote();
+                }
+                return;
+              }
               const form = new FormData(event.currentTarget);
               const read = (name: string) => String(form.get(name) ?? '');
               let next: SyncRemoteInput | null = null;
@@ -621,7 +841,7 @@ function SyncSettingsForm({
                 />
               </>
             )}
-            {kind !== 'off' && (
+            {(kind === 'webdav' || kind === 'sftp') && (
               <>
                 <label htmlFor="sync-user">{t('sync_storage_user')}</label>
                 <input
@@ -643,9 +863,122 @@ function SyncSettingsForm({
                 />
               </>
             )}
-            <button className="secondary-button" disabled={busy || (kind === 'off' && !remote)}>
-              {t('sync_save_storage')}
-            </button>
+            {isCloudKind(kind) && (
+              <>
+                <label htmlFor="sync-cloud-token">{t('sync_cloud_access_token')}</label>
+                <input
+                  id="sync-cloud-token"
+                  aria-describedby="sync-cloud-token-hint"
+                  name="accessToken"
+                  type="password"
+                  value={cloudToken}
+                  onChange={(event) => {
+                    setCloudToken(event.target.value);
+                    invalidateCloudTest();
+                  }}
+                  autoComplete="off"
+                  spellCheck={false}
+                  maxLength={8192}
+                />
+                <p id="sync-cloud-token-hint" className="settings-feedback">
+                  {t(
+                    kind === 'google_drive'
+                      ? 'sync_cloud_token_hint_google'
+                      : 'sync_cloud_token_hint_onedrive',
+                  )}
+                </p>
+                <label htmlFor="sync-cloud-proxy">{t('sync_cloud_proxy_url')}</label>
+                <input
+                  id="sync-cloud-proxy"
+                  aria-describedby="sync-cloud-proxy-hint"
+                  name="proxyUrl"
+                  type="url"
+                  placeholder="http://127.0.0.1:8080"
+                  value={cloudProxy}
+                  onChange={(event) => {
+                    setCloudProxy(event.target.value);
+                    invalidateCloudTest();
+                  }}
+                  autoComplete="off"
+                  spellCheck={false}
+                  maxLength={256}
+                />
+                <p id="sync-cloud-proxy-hint" className="settings-feedback">
+                  {t('sync_cloud_proxy_hint')}
+                </p>
+                {testingCloud && (
+                  <p className="settings-feedback" role="status">
+                    {t('sync_cloud_testing')}
+                  </p>
+                )}
+                {cloudTestError && (
+                  <p className="settings-feedback" role="alert">
+                    {t(cloudTestError)}
+                  </p>
+                )}
+                {cloudTestResult && (
+                  <p className="settings-feedback" role="status">
+                    {cloudTestResult.archiveState === 'existing'
+                      ? t('sync_cloud_test_existing_0_1', {
+                          0: describeRemoteTarget(cloudTestResult.remote),
+                          1: cloudTestResult.recordCount,
+                        })
+                      : t('sync_cloud_test_empty_0', {
+                          0: describeRemoteTarget(cloudTestResult.remote),
+                        })}
+                  </p>
+                )}
+                {!testingCloud && !cloudTestResult && !cloudTestError && (
+                  <p className="settings-feedback">{t('sync_cloud_test_required')}</p>
+                )}
+                {confirmCloudSwitch && cloudTestResult && remote && (
+                  <p className="settings-feedback" role="alert">
+                    {t('sync_cloud_switch_confirm_0_1', {
+                      0: describeRemoteTarget(remote),
+                      1: describeRemoteTarget(cloudTestResult.remote),
+                    })}
+                  </p>
+                )}
+                <div className="sync-form-actions">
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    disabled={busy || testingCloud}
+                    onClick={() => void testCloudConnection()}
+                  >
+                    {t('sync_cloud_test')}
+                  </button>
+                  <button
+                    type="submit"
+                    className="secondary-button"
+                    disabled={busy || testingCloud || !cloudTestResult}
+                  >
+                    {t(
+                      confirmCloudSwitch
+                        ? 'sync_cloud_confirm_enable'
+                        : cloudTestResult?.sameTarget
+                          ? 'sync_cloud_renew_enable'
+                          : 'sync_save_storage',
+                    )}
+                  </button>
+                  {confirmCloudSwitch && (
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={busy}
+                      onClick={() => setConfirmCloudSwitch(false)}
+                    >
+                      {t('cancel')}
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+            {!isCloudKind(kind) && (
+              <button className="secondary-button" disabled={busy || (kind === 'off' && !remote)}>
+                {t('sync_save_storage')}
+              </button>
+            )}
           </form>
           {remote && (
             <>
