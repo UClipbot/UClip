@@ -229,7 +229,7 @@ impl StdGwsRunner {
         Ok(Self { binary, temp_dir })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_binary(binary: PathBuf, temp_dir: PathBuf) -> Result<Self, AppError> {
         prepare_private_dir(&temp_dir)?;
         Ok(Self { binary, temp_dir })
