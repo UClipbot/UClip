@@ -142,6 +142,7 @@ fn help_follows_locale_and_supports_explicit_overrides_without_opening_the_libra
     assert!(help.contains("WebDAV \u{5b57}\u{6bb5}"));
     assert!(help.contains("hostKey"));
     assert!(help.contains("google_drive") && help.contains("one_drive"));
+    assert!(help.contains("google_drive_gwscli") && help.contains("folderPath"));
     assert!(help.contains("proxyUrl"));
     assert!(!help.contains("Print help") && !help.contains("Options:"));
     assert!(!library.exists());
@@ -154,8 +155,10 @@ fn help_follows_locale_and_supports_explicit_overrides_without_opening_the_libra
     );
     let en_help = String::from_utf8(en_output).unwrap();
     assert!(en_help.contains("google_drive") && en_help.contains("one_drive"));
+    assert!(en_help.contains("google_drive_gwscli") && en_help.contains("folderPath"));
     assert!(en_help.contains("proxyUrl"));
     assert!(en_help.contains("UCLIP_GOOGLE_DRIVE_TOKEN"));
+    assert!(en_help.contains("UCLIP_GWSCLI_BIN"));
 }
 
 #[test]
@@ -489,10 +492,13 @@ fn configures_remote_transport_offline_and_keeps_the_secret_out_of_status() {
     let result = std::str::from_utf8(&result).unwrap();
     assert!(result.contains("uclip-fixture.invalid"));
     assert!(!result.contains("fixture-secret"));
-    // Invalid cloud proxy URLs are rejected without altering the active WebDAV profile.
+    // Invalid cloud proxy URLs and gwscli paths are rejected without altering the active WebDAV profile.
     let bad_proxy = br#"{"kind":"google_drive","accessToken":"fake-tok","proxyUrl":"http://user:pass@127.0.0.1:8080/path"}"#;
     let rejected = run(&library, &["sync", "remote"], bad_proxy);
     assert_eq!(rejected.status.code(), Some(2));
+    let bad_gws_path = br#"{"kind":"google_drive_gwscli","folderPath":"../escape"}"#;
+    let rejected_gws = run(&library, &["sync", "remote"], bad_gws_path);
+    assert_eq!(rejected_gws.status.code(), Some(2));
     let still_webdav = successful(run(&library, &["sync", "status"], b""));
     assert!(std::str::from_utf8(&still_webdav)
         .unwrap()
@@ -506,6 +512,83 @@ fn configures_remote_transport_offline_and_keeps_the_secret_out_of_status() {
     let refused = run(&library, &["serve"], b"");
     assert_eq!(refused.status.code(), Some(2));
     assert!(refused.stdout.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn gwscli_sync_remote_configures_and_persists_relative_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let library = temp.path().join("profile");
+    let fake_gws = temp.path().join("fake-gwscli");
+    let script = r#"#!/bin/sh
+if [ "$1" = "version" ]; then
+  echo "gwscli version 1.0.6.1026726559"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  echo "Logged in as: cli-user@example.com"
+  exit 0
+fi
+folder() {
+  printf '{"id":"%s","parentId":"%s","title":"%s","mimeType":"application/vnd.google-apps.folder"}' "$1" "$2" "$3"
+}
+if [ "$1" = "drive" ]; then
+  case "$2" in
+    search_files)
+      case "$4" in
+        "parentId = 'root' and title = 'Apps'"*) result=$(folder apps root Apps) ;;
+        "parentId = 'apps' and title = 'UClip CLI'"*) result=$(folder leaf apps 'UClip CLI') ;;
+        "parentId = 'leaf' and title = '"*) title=${4#*title = \'}; title=${title%%\'*}; result=$(folder group leaf "$title") ;;
+        "parentId = 'group' and title = 'objects'"*) result=$(folder objects group objects) ;;
+        "parentId = 'group' and title = 'manifests'"*) result=$(folder manifests group manifests) ;;
+        *) result= ;;
+      esac
+      printf '{"files":[%s]}\n' "$result"
+      exit 0 ;;
+    get_file_metadata)
+      case "$4" in
+        leaf) folder leaf apps 'UClip CLI' ;;
+        group) folder group leaf group ;;
+        objects|manifests) folder "$4" group "$4" ;;
+        probe-objects|probe-manifests) printf '{"id":"%s","parentId":"%s"}' "$4" "${4#probe-}" ;;
+        *) exit 1 ;;
+      esac
+      exit 0 ;;
+    create_file)
+      for path do :; done
+      size=$(wc -c < "$path" | tr -d '[:space:]')
+      printf '{"id":"probe-%s","parentId":"%s","title":"%s","fileSize":"%s"}\n' "$6" "$6" "$4" "$size"
+      exit 0 ;;
+    trash_file) echo '{}'; exit 0 ;;
+  esac
+fi
+echo "unexpected command: $*" >&2
+exit 1
+"#;
+    std::fs::write(&fake_gws, script).unwrap();
+    std::fs::set_permissions(&fake_gws, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    successful(run(&library, &["sync", "create"], b""));
+    let config = br#"{"kind":"google_drive_gwscli","folderPath":"/Apps/UClip CLI/"}"#;
+    let mut cmd = cli(&library, &["sync", "remote"]);
+    cmd.env("UCLIP_GWSCLI_BIN", &fake_gws)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(config).unwrap();
+    let out = successful(child.wait_with_output().unwrap());
+    let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(json["remote"]["kind"], "google_drive_gwscli");
+    assert_eq!(json["remote"]["accountId"], "cli-user@example.com");
+    assert_eq!(json["remote"]["folderPath"], "Apps/UClip CLI");
+
+    let status_out = successful(run(&library, &["sync", "status"], b""));
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out).unwrap();
+    assert_eq!(status_json["remote"]["kind"], "google_drive_gwscli");
+    assert_eq!(status_json["remote"]["folderPath"], "Apps/UClip CLI");
 }
 
 #[cfg(unix)]

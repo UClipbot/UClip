@@ -40,6 +40,19 @@ pub async fn update_sync(
     state: State<'_, AppState>,
     request: uclip_core::UpdateSync,
 ) -> Result<uclip_core::SyncStatus, AppError> {
+    if matches!(
+        &request,
+        uclip_core::UpdateSync::Remote {
+            remote: Some(uclip_core::SyncRemoteInput::GoogleDriveGwscli {
+                tested_target: None,
+                ..
+            }),
+        }
+    ) {
+        return Err(AppError::new(
+            uclip_core::ErrorCode::SyncRemoteTargetChanged,
+        ));
+    }
     let sync = state.sync.as_ref().map_err(Clone::clone)?.clone();
     tauri::async_runtime::spawn_blocking(move || sync.update(request))
         .await

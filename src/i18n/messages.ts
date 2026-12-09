@@ -78,6 +78,9 @@ export const english = {
     'Enter a Google Drive access token with drive.appdata scope. Stored in the system credential store and never shown again. Enter a new token to renew.',
   sync_cloud_token_hint_onedrive:
     'Enter a Microsoft Graph access token with Files.ReadWrite.AppFolder scope. Stored in the system credential store and never shown again. Enter a new token to renew.',
+  sync_gwscli_folder_path: 'Google Drive relative folder path',
+  sync_gwscli_folder_hint:
+    'Enter a path under My Drive, such as UClip/Sync. For first-time setup, run gwscli auth login drive "people get_user_profile". Sync uses that account and creates missing folders when enabled.',
   sync_cloud_proxy_url: 'HTTP CONNECT proxy (optional)',
   sync_cloud_proxy_hint:
     'Leave blank for direct connection. Only http://host:port is accepted (no credentials, path, or query).',
@@ -109,6 +112,13 @@ export const english = {
     'Cloud storage has duplicate objects or manifests with different content. Sync stopped to preserve diagnostic state.',
   sync_credential_store_failed:
     'Could not access the system credential store. Unlock your keyring or use headless token injection.',
+  sync_cli_unavailable: 'Install or update the official gwscli, then test the connection again.',
+  sync_cli_profile_required:
+    'To verify your Google account, run gwscli auth login drive "people get_user_profile", then test the connection again.',
+  sync_remote_target_changed:
+    'The Google Drive account or folder changed. Test the connection again.',
+  sync_manifest_cleanup:
+    'Could not clean up old Google Drive sync manifests. Check permissions and approval settings for moving files to Trash.',
   sync_file_source_offline: 'The file’s source device is offline. The clipboard was not changed.',
   about: 'About',
   about_version: 'Version {version}',
@@ -585,6 +595,9 @@ export const chinese: Record<keyof typeof english, string> = {
     '输入具有 drive.appdata 权限的 Google Drive 访问令牌。令牌保存在系统凭据存储中且不回填，过期后重新输入保存即可续期。',
   sync_cloud_token_hint_onedrive:
     '输入具有 Files.ReadWrite.AppFolder 权限的 Microsoft Graph 访问令牌。令牌保存在系统凭据存储中且不回填，过期后重新输入保存即可续期。',
+  sync_gwscli_folder_path: 'Google Drive 相对路径',
+  sync_gwscli_folder_hint:
+    '填写相对于「我的云端硬盘」的路径，例如 UClip/Sync。首次配置请运行 gwscli auth login drive "people get_user_profile"。同步会使用该账号，并在启用时创建缺失目录。',
   sync_cloud_proxy_url: 'HTTP CONNECT 代理（可选）',
   sync_cloud_proxy_hint: '留空为直连。仅接受 http://host:port，不支持凭据、路径或查询参数。',
   sync_cloud_test: '测试连接',
@@ -608,6 +621,11 @@ export const chinese: Record<keyof typeof english, string> = {
   sync_conflict_detected: '云盘存在同名但内容不一致的对象或同代清单，已中止同步以保留现场。',
   sync_credential_store_failed:
     '无法访问系统凭据存储。请解锁系统钥匙串/凭据管理器，或在无桌面环境显式注入令牌。',
+  sync_cli_unavailable: '请安装或更新官方 gwscli，再重新测试连接。',
+  sync_cli_profile_required:
+    '请运行 gwscli auth login drive "people get_user_profile" 授权验证 Google 账号，再重新测试连接。',
+  sync_remote_target_changed: 'Google Drive 账号或目录已变化，请重新测试连接。',
+  sync_manifest_cleanup: '无法清理旧的 Google Drive 同步清单。请检查移入回收站的权限和审批设置。',
   sync_file_source_offline: '文件来源设备未在线，剪贴板保持原样。',
   about: '关于',
   about_version: '版本 {version}',

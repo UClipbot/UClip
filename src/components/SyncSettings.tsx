@@ -34,10 +34,13 @@ const PREVIEW_SYNC_STATUS: SyncStatus = {
   localOnlyRecords: 0,
   capacity: { usedBytes: 0, limitBytes: 2 * 1024 * 1024 * 1024 },
   remoteError: null,
+  remoteCleanupWarning: null,
 };
 
-function isCloudKind(kind: RemoteKind): kind is 'google_drive' | 'one_drive' {
-  return kind === 'google_drive' || kind === 'one_drive';
+function isCloudKind(
+  kind: RemoteKind,
+): kind is 'google_drive' | 'google_drive_gwscli' | 'one_drive' {
+  return kind === 'google_drive' || kind === 'google_drive_gwscli' || kind === 'one_drive';
 }
 
 function providerName(kind: SyncRemoteSettings['kind']) {
@@ -48,6 +51,8 @@ function providerName(kind: SyncRemoteSettings['kind']) {
       return 'SFTP';
     case 'google_drive':
       return 'Google Drive';
+    case 'google_drive_gwscli':
+      return 'Google Drive (gwscli)';
     case 'one_drive':
       return 'OneDrive';
   }
@@ -71,6 +76,13 @@ function describeRemoteTarget(remote: SyncRemoteSettings) {
       ]
         .filter(Boolean)
         .join(' · ');
+    }
+    case 'google_drive_gwscli': {
+      const identity = remote.accountLabel ?? remote.accountId;
+      const route = remote.proxyUrl
+        ? t('sync_route_proxy_0', { 0: remote.proxyUrl })
+        : t('sync_route_direct');
+      return [`Google Drive (gwscli) (${identity} · ${remote.folderPath})`, route].join(' · ');
     }
     case 'one_drive': {
       const identity = remote.accountLabel ?? `${remote.driveId}/${remote.appRootId}`;
@@ -258,13 +270,28 @@ function SyncSettingsForm({
   const [directoryState, setDirectoryState] = useState<'idle' | 'opening' | 'failed'>('idle');
   const [kindOverride, setKind] = useState<RemoteKind | null>(null);
   const [cloudToken, setCloudToken] = useState('');
-  const [cloudProxy, setCloudProxy] = useState('');
+  const [gwsFolderPathOverride, setGwsFolderPath] = useState<string | null>(null);
+  const [cloudProxyOverride, setCloudProxy] = useState<string | null>(null);
   const [testingCloud, setTestingCloud] = useState(false);
   const [cloudTestResult, setCloudTestResult] = useState<SyncRemoteTestResult | null>(null);
   const [cloudTestError, setCloudTestError] = useState('');
   const [confirmCloudSwitch, setConfirmCloudSwitch] = useState(false);
   const testGeneration = useRef(0);
   const kind = kindOverride ?? status?.remote?.kind ?? 'off';
+  const gwsFolderPath =
+    gwsFolderPathOverride ??
+    (status?.remote?.kind === 'google_drive_gwscli' && kind === 'google_drive_gwscli'
+      ? status.remote.folderPath
+      : '');
+  const cloudProxy =
+    cloudProxyOverride ??
+    (status?.remote &&
+    status.remote.kind === kind &&
+    (status.remote.kind === 'google_drive' ||
+      status.remote.kind === 'google_drive_gwscli' ||
+      status.remote.kind === 'one_drive')
+      ? (status.remote.proxyUrl ?? '')
+      : '');
 
   useEffect(() => {
     if (!visibleCode) return;
@@ -287,10 +314,17 @@ function SyncSettingsForm({
   function selectRemoteKind(nextKind: RemoteKind) {
     setKind(nextKind);
     setCloudToken('');
+    setGwsFolderPath(
+      status?.remote?.kind === 'google_drive_gwscli' && nextKind === 'google_drive_gwscli'
+        ? status.remote.folderPath
+        : '',
+    );
     setCloudProxy(
       status?.remote &&
         status.remote.kind === nextKind &&
-        (status.remote.kind === 'google_drive' || status.remote.kind === 'one_drive')
+        (status.remote.kind === 'google_drive' ||
+          status.remote.kind === 'google_drive_gwscli' ||
+          status.remote.kind === 'one_drive')
         ? (status.remote.proxyUrl ?? '')
         : '',
     );
@@ -305,7 +339,10 @@ function SyncSettingsForm({
       } catch (failure) {
         const reason = safeError(failure);
         const merge = request?.action === 'finish_join' && request.mode === 'merge';
-        if ((request?.action === 'create' || merge) && reason.code === 'limit_exceeded') {
+        if (request?.action === 'remote' && reason.code === 'sync_remote_target_changed') {
+          invalidateCloudTest();
+          setCloudTestError(reason.message);
+        } else if ((request?.action === 'create' || merge) && reason.code === 'limit_exceeded') {
           setHistoryOverLimit(merge ? 'join' : 'create');
           setError('sync_existing_history_over_limit');
         } else if (request?.action === 'finish_join' && reason.code === 'sync_authentication') {
@@ -338,6 +375,8 @@ function SyncSettingsForm({
       if (request.action === 'remote') {
         setKind(null);
         setCloudToken('');
+        setGwsFolderPath(null);
+        setCloudProxy(null);
         invalidateCloudTest();
       }
       if (
@@ -349,8 +388,27 @@ function SyncSettingsForm({
       }
     }, request);
 
+  function buildCloudPayload(
+    cloudKind: 'google_drive' | 'google_drive_gwscli' | 'one_drive',
+  ): SyncRemoteInput {
+    const proxyUrl = cloudProxy.trim() || null;
+    if (cloudKind === 'google_drive_gwscli') {
+      return {
+        kind: cloudKind,
+        folderPath: gwsFolderPath.trim(),
+        proxyUrl,
+      };
+    }
+    return {
+      kind: cloudKind,
+      accessToken: cloudToken.trim() || null,
+      proxyUrl,
+    };
+  }
+
   async function testCloudConnection() {
-    if (!isCloudKind(kind) || busy) return;
+    if (!isCloudKind(kind) || busy || testingCloud) return;
+    if (kind === 'google_drive_gwscli' && !gwsFolderPath.trim()) return;
     const requested = ++testGeneration.current;
     setError('');
     setCloudTestError('');
@@ -367,14 +425,23 @@ function SyncSettingsForm({
               proxyUrl,
               tokenInjected: false,
             }
-          : {
-              kind: 'one_drive',
-              driveId: 'preview-drive',
-              appRootId: 'preview-approot',
-              accountLabel: 'OneDrive Preview',
-              proxyUrl,
-              tokenInjected: false,
-            };
+          : kind === 'google_drive_gwscli'
+            ? {
+                kind: 'google_drive_gwscli',
+                accountId: 'preview@example.test',
+                accountLabel: 'preview@example.test',
+                folderPath: gwsFolderPath.trim() || 'UClip/Sync',
+                folderId: null,
+                proxyUrl,
+              }
+            : {
+                kind: 'one_drive',
+                driveId: 'preview-drive',
+                appRootId: 'preview-approot',
+                accountLabel: 'OneDrive Preview',
+                proxyUrl,
+                tokenInjected: false,
+              };
       setCloudTestResult({
         remote: simulatedRemote,
         archiveState: 'empty',
@@ -387,11 +454,7 @@ function SyncSettingsForm({
     }
     setTestingCloud(true);
     try {
-      const payload: SyncRemoteInput = {
-        kind,
-        accessToken: cloudToken.trim() || null,
-        proxyUrl: cloudProxy.trim() || null,
-      };
+      const payload = buildCloudPayload(kind);
       const result = await invoke<SyncRemoteTestResult>('test_sync_remote', { remote: payload });
       if (requested === testGeneration.current) {
         setCloudTestResult(result);
@@ -415,11 +478,12 @@ function SyncSettingsForm({
       setConfirmCloudSwitch(true);
       return;
     }
-    const payload: SyncRemoteInput = {
-      kind,
-      accessToken: cloudToken.trim() || null,
-      proxyUrl: cloudProxy.trim() || null,
-    };
+    const payload = buildCloudPayload(kind);
+    if (payload.kind === 'google_drive_gwscli') {
+      const tested = cloudTestResult.remote;
+      if (tested.kind !== 'google_drive_gwscli') return;
+      payload.testedTarget = { accountId: tested.accountId, folderId: tested.folderId };
+    }
     void update({ action: 'remote', remote: payload });
   }
 
@@ -742,6 +806,7 @@ function SyncSettingsForm({
               <option value="webdav">WebDAV</option>
               <option value="sftp">SFTP</option>
               <option value="google_drive">Google Drive</option>
+              <option value="google_drive_gwscli">Google Drive (gwscli)</option>
               <option value="one_drive">OneDrive</option>
             </select>
           </label>
@@ -751,6 +816,7 @@ function SyncSettingsForm({
             onSubmit={(event) => {
               event.preventDefault();
               if (isCloudKind(kind)) {
+                if (busy || testingCloud) return;
                 if (!cloudTestResult) {
                   void testCloudConnection();
                 } else {
@@ -865,28 +931,55 @@ function SyncSettingsForm({
             )}
             {isCloudKind(kind) && (
               <>
-                <label htmlFor="sync-cloud-token">{t('sync_cloud_access_token')}</label>
-                <input
-                  id="sync-cloud-token"
-                  aria-describedby="sync-cloud-token-hint"
-                  name="accessToken"
-                  type="password"
-                  value={cloudToken}
-                  onChange={(event) => {
-                    setCloudToken(event.target.value);
-                    invalidateCloudTest();
-                  }}
-                  autoComplete="off"
-                  spellCheck={false}
-                  maxLength={8192}
-                />
-                <p id="sync-cloud-token-hint" className="settings-feedback">
-                  {t(
-                    kind === 'google_drive'
-                      ? 'sync_cloud_token_hint_google'
-                      : 'sync_cloud_token_hint_onedrive',
-                  )}
-                </p>
+                {kind === 'google_drive_gwscli' ? (
+                  <>
+                    <label htmlFor="sync-gwscli-folder-path">{t('sync_gwscli_folder_path')}</label>
+                    <input
+                      id="sync-gwscli-folder-path"
+                      aria-describedby="sync-gwscli-folder-hint"
+                      name="folderPath"
+                      type="text"
+                      placeholder="UClip/Sync"
+                      value={gwsFolderPath}
+                      onChange={(event) => {
+                        setGwsFolderPath(event.target.value);
+                        invalidateCloudTest();
+                      }}
+                      autoComplete="off"
+                      spellCheck={false}
+                      maxLength={512}
+                      required
+                    />
+                    <p id="sync-gwscli-folder-hint" className="settings-feedback">
+                      {t('sync_gwscli_folder_hint')}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <label htmlFor="sync-cloud-token">{t('sync_cloud_access_token')}</label>
+                    <input
+                      id="sync-cloud-token"
+                      aria-describedby="sync-cloud-token-hint"
+                      name="accessToken"
+                      type="password"
+                      value={cloudToken}
+                      onChange={(event) => {
+                        setCloudToken(event.target.value);
+                        invalidateCloudTest();
+                      }}
+                      autoComplete="off"
+                      spellCheck={false}
+                      maxLength={8192}
+                    />
+                    <p id="sync-cloud-token-hint" className="settings-feedback">
+                      {t(
+                        kind === 'google_drive'
+                          ? 'sync_cloud_token_hint_google'
+                          : 'sync_cloud_token_hint_onedrive',
+                      )}
+                    </p>
+                  </>
+                )}
                 <label htmlFor="sync-cloud-proxy">{t('sync_cloud_proxy_url')}</label>
                 <input
                   id="sync-cloud-proxy"
@@ -943,7 +1036,11 @@ function SyncSettingsForm({
                   <button
                     type="button"
                     className="secondary-button"
-                    disabled={busy || testingCloud}
+                    disabled={
+                      busy ||
+                      testingCloud ||
+                      (kind === 'google_drive_gwscli' && !gwsFolderPath.trim())
+                    }
                     onClick={() => void testCloudConnection()}
                   >
                     {t('sync_cloud_test')}
@@ -1006,6 +1103,12 @@ function SyncSettingsForm({
                   max={countedProgress?.total}
                 />
               )}
+              {status.remoteCleanupWarning &&
+                status.remoteCleanupWarning.code !== status.remoteError?.code && (
+                  <p className="settings-feedback" role="status">
+                    {t(safeError(status.remoteCleanupWarning).message)}
+                  </p>
+                )}
               {status.remoteLastSync && (
                 <p className="settings-feedback">
                   {lastSync(status.remoteLastSync)}

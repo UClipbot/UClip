@@ -36,6 +36,10 @@ const codes: ReadonlySet<ErrorCode> = new Set([
   'sync_archive_missing',
   'sync_conflict',
   'sync_credential_store',
+  'sync_cli_unavailable',
+  'sync_cli_profile_required',
+  'sync_remote_target_changed',
+  'sync_manifest_cleanup',
   'file_peer_offline',
 ]);
 
@@ -73,6 +77,10 @@ export function safeError(error: unknown): AppError {
       sync_archive_missing: 'sync_archive_missing',
       sync_conflict: 'sync_conflict_detected',
       sync_credential_store: 'sync_credential_store_failed',
+      sync_cli_unavailable: 'sync_cli_unavailable',
+      sync_cli_profile_required: 'sync_cli_profile_required',
+      sync_remote_target_changed: 'sync_remote_target_changed',
+      sync_manifest_cleanup: 'sync_manifest_cleanup',
       file_peer_offline: 'sync_file_source_offline',
       duplicate_name: 'a_collection_with_this_name_already_exists_choose_another_name',
       query_timeout: 'search_timed_out_narrow_the_scope_or_simplify_the_expression',

@@ -189,6 +189,11 @@ async fn serve_until_signal(service: &SyncService) -> Result<(), AppError> {
                     let (role, peers, lan, remote) = current;
                     crate::i18n::sync_status(role, peers, lan, remote);
                 }
+                if let Some(warning) = status.remote_cleanup_warning.as_ref() {
+                    if previous.as_ref().and_then(|last| last.remote_cleanup_warning.as_ref()) != Some(warning) {
+                        crate::i18n::app_error(warning);
+                    }
+                }
                 report_remote_progress(previous.as_ref(), &status, &mut saw_transfer);
                 previous = Some(status);
             }

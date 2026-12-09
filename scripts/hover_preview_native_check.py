@@ -129,7 +129,7 @@ def run(invoke, invoke_current, execute, switch_window, wait, env):
 
         for index in range(240):
             assert invoke('create_text', {'text': f'Hover extent fixture {index}', 'collectionId': None})['ok']
-        wait(lambda: execute('return document.querySelector(".capture-toggle span")?.textContent === "241"'), 'full history extent available')
+        wait(lambda: execute('return document.querySelector(".capture-toggle [aria-live=polite]")?.textContent === "241"'), 'full history extent available')
         time.sleep(1)  # Let the history poll settle after the fixture's out-of-band IPC writes.
         xdotool('windowactivate', '--sync', main).check_returncode()
         height = execute('const list=document.querySelector(".history-scroll");list.scrollTop=list.scrollHeight;return list.scrollHeight')

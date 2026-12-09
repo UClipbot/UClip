@@ -1047,6 +1047,22 @@ impl CloudConnector for TestCloudConnector {
         )
     }
 
+    fn connect_gws_drive(
+        &self,
+        _data_dir: &std::path::Path,
+        _folder_path: &str,
+        _proxy_url: Option<&str>,
+        _namespace: &str,
+        _expected_account_id: Option<&str>,
+        _expected_folder_id: Option<&str>,
+        _read_only: bool,
+        _require_established: bool,
+        _session_cache: Option<&mut super::gws_drive::GwsSessionCache>,
+        _stop: Option<Arc<AtomicBool>>,
+    ) -> Result<super::gws_drive::GwsDrive, AppError> {
+        Err(AppError::new(ErrorCode::SyncCliUnavailable))
+    }
+
     fn connect_one_drive(
         &self,
         token: &str,

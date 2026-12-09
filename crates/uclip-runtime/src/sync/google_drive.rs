@@ -924,7 +924,7 @@ impl ArchiveStore for GoogleDrive {
         results
     }
 
-    fn remove_manifest(&mut self, name: &str) {
+    fn remove_manifest(&mut self, name: &str) -> Result<(), AppError> {
         let files = self
             .manifests
             .lock()
@@ -945,6 +945,7 @@ impl ArchiveStore for GoogleDrive {
                 );
             }
         }
+        Ok(())
     }
 }
 

@@ -6,6 +6,9 @@ mod credentials;
 mod dav;
 mod files;
 mod google_drive;
+mod gws_drive;
+#[cfg(test)]
+mod gws_tests;
 mod lan;
 mod one_drive;
 mod pairing;
@@ -42,6 +45,10 @@ use self::{
         SystemCredentialStore,
     },
     google_drive::GoogleDrive,
+    gws_drive::{
+        clean_gws_temp_dir, normalize_drive_relative_path, GwsDrive, GwsSessionCache,
+        GWS_IDLE_POLL_INTERVAL,
+    },
     lan::{derive, Lan},
     one_drive::OneDrive,
     transport::{block, limit, reconcile_with_progress, unavailable},
@@ -95,6 +102,18 @@ enum StoredRemote {
         #[serde(default)]
         archive_established: bool,
     },
+    GoogleDriveGwscli {
+        account_id: String,
+        #[serde(default)]
+        account_label: Option<String>,
+        folder_path: String,
+        #[serde(default)]
+        folder_id: Option<String>,
+        #[serde(default)]
+        proxy_url: Option<String>,
+        #[serde(default)]
+        archive_established: bool,
+    },
     OneDrive {
         drive_id: String,
         app_root_id: String,
@@ -115,13 +134,17 @@ impl StoredRemote {
             Self::GoogleDrive { credential_ref, .. } | Self::OneDrive { credential_ref, .. } => {
                 credential_ref.as_deref()
             }
-            Self::Webdav { .. } | Self::Sftp { .. } => None,
+            Self::Webdav { .. } | Self::Sftp { .. } | Self::GoogleDriveGwscli { .. } => None,
         }
     }
 
     fn archive_established(&self) -> bool {
         match self {
             Self::GoogleDrive {
+                archive_established,
+                ..
+            }
+            | Self::GoogleDriveGwscli {
                 archive_established,
                 ..
             }
@@ -139,12 +162,34 @@ impl StoredRemote {
                 archive_established,
                 ..
             }
+            | Self::GoogleDriveGwscli {
+                archive_established,
+                ..
+            }
             | Self::OneDrive {
                 archive_established,
                 ..
             } => *archive_established = value,
             Self::Webdav { .. } | Self::Sftp { .. } => {}
         }
+    }
+
+    fn set_gws_folder_id(&mut self, id: Option<String>) {
+        if let Self::GoogleDriveGwscli { folder_id, .. } = self {
+            if folder_id.is_none() {
+                *folder_id = id;
+            }
+        }
+    }
+
+    fn needs_gws_folder_id(&self) -> bool {
+        matches!(
+            self,
+            Self::GoogleDriveGwscli {
+                folder_id: None,
+                ..
+            }
+        )
     }
 
     fn view(&self) -> SyncRemoteSettings {
@@ -179,6 +224,20 @@ impl StoredRemote {
                 proxy_url: proxy_url.clone(),
                 token_injected: credential_ref.is_none()
                     || has_injected_token_source(CloudProvider::GoogleDrive),
+            },
+            Self::GoogleDriveGwscli {
+                account_id,
+                account_label,
+                folder_path,
+                folder_id,
+                proxy_url,
+                ..
+            } => SyncRemoteSettings::GoogleDriveGwscli {
+                account_id: account_id.clone(),
+                account_label: account_label.clone(),
+                folder_path: folder_path.clone(),
+                folder_id: folder_id.clone(),
+                proxy_url: proxy_url.clone(),
             },
             Self::OneDrive {
                 drive_id,
@@ -225,7 +284,9 @@ impl StoredRemote {
                 host_key: host_key.clone(),
             }),
             // Cloud credentials and proxy config stay on this device; legacy pairing sends group info only.
-            Self::GoogleDrive { .. } | Self::OneDrive { .. } => None,
+            Self::GoogleDrive { .. } | Self::GoogleDriveGwscli { .. } | Self::OneDrive { .. } => {
+                None
+            }
         }
     }
 }
@@ -391,6 +452,30 @@ fn validate_stored_remote(remote: &StoredRemote) -> Result<(), AppError> {
                 }
             }
         }
+        StoredRemote::GoogleDriveGwscli {
+            account_id,
+            account_label,
+            folder_path,
+            folder_id,
+            proxy_url,
+            ..
+        } => {
+            if account_id.is_empty() || !valid_text(account_id, 256) {
+                return Err(invalid());
+            }
+            if let Some(label) = account_label {
+                if !valid_text(label, 256) {
+                    return Err(invalid());
+                }
+            }
+            normalize_drive_relative_path(folder_path)?;
+            if let Some(id) = folder_id {
+                if id.is_empty() || !valid_text(id, 256) || id.contains(['/', '\\', '?', '#']) {
+                    return Err(invalid());
+                }
+            }
+            validate_optional_proxy(proxy_url.as_deref())?;
+        }
         StoredRemote::OneDrive {
             drive_id,
             app_root_id,
@@ -466,6 +551,21 @@ trait CloudConnector: Send + Sync {
         expected_account_id: Option<&str>,
     ) -> Result<GoogleDrive, AppError>;
 
+    #[allow(clippy::too_many_arguments)]
+    fn connect_gws_drive(
+        &self,
+        data_dir: &Path,
+        folder_path: &str,
+        proxy_url: Option<&str>,
+        namespace: &str,
+        expected_account_id: Option<&str>,
+        expected_folder_id: Option<&str>,
+        read_only: bool,
+        require_established: bool,
+        session_cache: Option<&mut GwsSessionCache>,
+        stop: Option<Arc<AtomicBool>>,
+    ) -> Result<GwsDrive, AppError>;
+
     fn connect_one_drive(
         &self,
         token: &str,
@@ -488,6 +588,33 @@ impl CloudConnector for ProductionCloudConnector {
         expected_account_id: Option<&str>,
     ) -> Result<GoogleDrive, AppError> {
         GoogleDrive::connect(token, proxy_url, namespace, expected_account_id)
+    }
+
+    fn connect_gws_drive(
+        &self,
+        data_dir: &Path,
+        folder_path: &str,
+        proxy_url: Option<&str>,
+        namespace: &str,
+        expected_account_id: Option<&str>,
+        expected_folder_id: Option<&str>,
+        read_only: bool,
+        require_established: bool,
+        session_cache: Option<&mut GwsSessionCache>,
+        stop: Option<Arc<AtomicBool>>,
+    ) -> Result<GwsDrive, AppError> {
+        GwsDrive::connect(
+            data_dir,
+            folder_path,
+            proxy_url,
+            namespace,
+            expected_account_id,
+            expected_folder_id,
+            read_only,
+            require_established,
+            session_cache,
+            stop,
+        )
     }
 
     fn connect_one_drive(
@@ -547,6 +674,7 @@ fn resolve_runtime_token(
 }
 
 fn preflight_cloud_remote(
+    data_dir: &Path,
     group_key: &[u8; 32],
     current_remote: Option<&StoredRemote>,
     input: &SyncRemoteInput,
@@ -591,6 +719,94 @@ fn preflight_cloud_remote(
             Ok(PreflightOutcome {
                 stored_remote,
                 token_to_store: from_input.then_some(token),
+                test_result: SyncRemoteTestResult {
+                    remote: view,
+                    archive_state: if inspection.manifest_count > 0 {
+                        SyncArchiveState::Existing
+                    } else {
+                        SyncArchiveState::Empty
+                    },
+                    manifest_count: inspection.manifest_count,
+                    record_count: inspection.record_count,
+                    replacing_target,
+                    same_target,
+                },
+            })
+        }
+        SyncRemoteInput::GoogleDriveGwscli {
+            folder_path,
+            proxy_url,
+            tested_target,
+        } => {
+            let folder_path = normalize_drive_relative_path(folder_path)?;
+            let proxy_url = validate_optional_proxy(proxy_url.as_deref())?;
+            let current_folder_id = match current_remote {
+                Some(StoredRemote::GoogleDriveGwscli {
+                    folder_path: current_path,
+                    folder_id,
+                    ..
+                }) if current_path == &folder_path => folder_id.as_deref(),
+                _ => None,
+            };
+            let preferred_folder_id = tested_target
+                .as_ref()
+                .map_or(current_folder_id, |target| target.folder_id.as_deref());
+            let store = connector.connect_gws_drive(
+                data_dir,
+                &folder_path,
+                proxy_url.as_deref(),
+                &namespace,
+                None,
+                preferred_folder_id,
+                true,
+                false,
+                None,
+                None,
+            )?;
+            let target = store.target().clone();
+            if tested_target.as_ref().is_some_and(|tested| {
+                !tested.account_id.eq_ignore_ascii_case(&target.account_id)
+                    || tested.folder_id != target.folder_id
+            }) {
+                return Err(AppError::new(ErrorCode::SyncRemoteTargetChanged));
+            }
+            let has_write_layout = store.has_write_layout();
+            let inspection = Archive::inspect_only(store, encryption_key)?;
+            if inspection.manifest_count > 0 && !has_write_layout {
+                return Err(AppError::new(ErrorCode::SyncArchiveMissing));
+            }
+            let same_target = matches!(
+                current_remote,
+                Some(StoredRemote::GoogleDriveGwscli {
+                    account_id,
+                    folder_path: current_path,
+                    folder_id: current_folder_id,
+                    ..
+                }) if account_id.eq_ignore_ascii_case(&target.account_id)
+                    && current_path == &target.folder_path
+                    && (current_folder_id.is_none()
+                        || target.folder_id.is_none()
+                        || current_folder_id == &target.folder_id)
+            );
+            let replacing_target = current_remote.is_some() && !same_target;
+            let prior_established =
+                same_target && current_remote.is_some_and(StoredRemote::archive_established);
+            if prior_established && inspection.manifest_count == 0 {
+                return Err(AppError::new(ErrorCode::SyncArchiveMissing));
+            }
+            let archive_established = prior_established || inspection.manifest_count > 0;
+            let stored_remote = StoredRemote::GoogleDriveGwscli {
+                account_id: target.account_id,
+                account_label: target.account_label,
+                folder_path: target.folder_path,
+                folder_id: target.folder_id,
+                proxy_url,
+                archive_established,
+            };
+            let view = stored_remote.view();
+            Ok(PreflightOutcome {
+                stored_remote,
+                token_to_store: None,
                 test_result: SyncRemoteTestResult {
                     remote: view,
                     archive_state: if inspection.manifest_count > 0 {
@@ -675,6 +891,7 @@ struct RemoteReport {
     progress: Option<SyncRemoteProgress>,
     success: Option<(u64, u32)>,
     error: Option<AppError>,
+    cleanup_warning: Option<AppError>,
 }
 
 struct RemoteWorker {
@@ -685,6 +902,7 @@ struct RemoteWorker {
 
 struct RemoteWorkerContext {
     core: CoreService,
+    data_dir: PathBuf,
     runtime: Weak<Mutex<Runtime>>,
     active_epoch: Arc<AtomicU64>,
     my_epoch: u64,
@@ -714,7 +932,9 @@ impl RemoteWorker {
             .name("uclip-sync-storage".into())
             .spawn(move || {
                 let mut cache = ArchiveCache::new();
+                let mut gws_session = GwsSessionCache::new();
                 let mut consecutive_rate_limits = 0u32;
+                let mut manual_wake = false;
                 let is_active = || {
                     !signal.load(Ordering::Acquire)
                         && active_epoch.load(Ordering::Acquire) == my_epoch
@@ -729,9 +949,18 @@ impl RemoteWorker {
                     };
                     progress(SyncRemoteProgress::Connecting);
                     // An explicit request may arrive just as the automatic timer wakes.
-                    let _ = wake.try_recv();
+                    if wake.try_recv().is_ok() {
+                        manual_wake = true;
+                    }
+                    if manual_wake {
+                        gws_session.clear_folders();
+                        manual_wake = false;
+                    }
                     let mut retry_hint: Option<Duration> = None;
+                    let mut cleanup_warning = None;
                     let mut became_established = false;
+                    let mut resolved_gws_folder_id: Option<String> = None;
+                    let is_gwscli = matches!(&settings, StoredRemote::GoogleDriveGwscli { .. });
                     let result = match &settings {
                         StoredRemote::Webdav {
                             url,
@@ -799,7 +1028,7 @@ impl RemoteWorker {
                                 )
                             })
                             .and_then(|store| {
-                                let (res, store_retry, established) = archive_round_cloud(
+                                let round = archive_round_cloud(
                                     &context.core,
                                     store,
                                     |s| s.retry_after(),
@@ -812,10 +1041,54 @@ impl RemoteWorker {
                                     require_established,
                                     progress,
                                 );
-                                retry_hint = store_retry;
-                                became_established = established && !require_established;
-                                res
+                                retry_hint = round.retry_hint;
+                                became_established = round.established && !require_established;
+                                round.result
                             })
+                        }
+                        StoredRemote::GoogleDriveGwscli {
+                            account_id,
+                            folder_path,
+                            folder_id,
+                            proxy_url,
+                            archive_established,
+                            ..
+                        } => {
+                            let require_established = *archive_established;
+                            context
+                                .connector
+                                .connect_gws_drive(
+                                    &context.data_dir,
+                                    folder_path,
+                                    proxy_url.as_deref(),
+                                    &name,
+                                    Some(account_id.as_str()),
+                                    folder_id.as_deref(),
+                                    false,
+                                    require_established,
+                                    Some(&mut gws_session),
+                                    Some(signal.clone()),
+                                )
+                                .and_then(|store| {
+                                    resolved_gws_folder_id = store.target().folder_id.clone();
+                                    let round = archive_round_cloud(
+                                        &context.core,
+                                        store,
+                                        |s| s.retry_after(),
+                                        encryption_key,
+                                        &device,
+                                        &signal,
+                                        &active_epoch,
+                                        my_epoch,
+                                        &mut cache,
+                                        require_established,
+                                        progress,
+                                    );
+                                    retry_hint = round.retry_hint;
+                                    became_established = round.established && !require_established;
+                                    cleanup_warning = round.cleanup_warning;
+                                    round.result
+                                })
                         }
                         StoredRemote::OneDrive {
                             drive_id,
@@ -842,7 +1115,7 @@ impl RemoteWorker {
                                 )
                             })
                             .and_then(|store| {
-                                let (res, store_retry, established) = archive_round_cloud(
+                                let round = archive_round_cloud(
                                     &context.core,
                                     store,
                                     |s| s.retry_after(),
@@ -855,30 +1128,59 @@ impl RemoteWorker {
                                     require_established,
                                     progress,
                                 );
-                                retry_hint = store_retry;
-                                became_established = established && !require_established;
-                                res
+                                retry_hint = round.retry_hint;
+                                became_established = round.established && !require_established;
+                                round.result
                             })
                         }
                     };
-                    if became_established
+                    let needs_folder_id_update =
+                        resolved_gws_folder_id.is_some() && settings.needs_gws_folder_id();
+                    if (became_established || needs_folder_id_update)
                         && is_active()
                         && mark_archive_established(
                             &context.core,
                             &context.runtime,
                             &active_epoch,
                             my_epoch,
+                            became_established,
+                            resolved_gws_folder_id.clone(),
                         )
                     {
-                        settings.set_archive_established(true);
+                        if became_established {
+                            settings.set_archive_established(true);
+                        }
+                        if resolved_gws_folder_id.is_some() {
+                            settings.set_gws_folder_id(resolved_gws_folder_id);
+                        }
                     }
                     if !is_active() {
                         break;
                     }
+                    if let Err(error) = &result {
+                        if is_gwscli
+                            && matches!(
+                                error.code,
+                                ErrorCode::SyncAuthentication
+                                    | ErrorCode::SyncArchiveMissing
+                                    | ErrorCode::SyncCliUnavailable
+                                    | ErrorCode::SyncCliProfileRequired
+                                    | ErrorCode::SyncConnection
+                                    | ErrorCode::SyncProxy
+                                    | ErrorCode::Restricted
+                            )
+                        {
+                            gws_session.clear_all();
+                        }
+                    }
                     let wait = match &result {
                         Ok(_) => {
                             consecutive_rate_limits = 0;
-                            Duration::from_secs(6)
+                            if is_gwscli {
+                                GWS_IDLE_POLL_INTERVAL
+                            } else {
+                                Duration::from_secs(6)
+                            }
                         }
                         Err(error) if error.code == ErrorCode::SyncRateLimited => {
                             consecutive_rate_limits = consecutive_rate_limits.saturating_add(1);
@@ -897,6 +1199,10 @@ impl RemoteWorker {
                                     | ErrorCode::SyncConflict
                                     | ErrorCode::SyncQuotaExceeded
                                     | ErrorCode::SyncCredentialStore
+                                    | ErrorCode::SyncCliUnavailable
+                                    | ErrorCode::SyncCliProfileRequired
+                                    | ErrorCode::SyncManifestCleanup
+                                    | ErrorCode::Restricted
                             ) =>
                         {
                             consecutive_rate_limits = 0;
@@ -909,6 +1215,9 @@ impl RemoteWorker {
                     };
                     if let Ok(mut status) = status.lock() {
                         status.progress = None;
+                        if result.is_ok() {
+                            status.cleanup_warning = cleanup_warning;
+                        }
                         match result {
                             Ok(Some(records)) => {
                                 status.success = Some((lan::now(), records));
@@ -920,8 +1229,10 @@ impl RemoteWorker {
                             Err(error) => status.error = Some(error),
                         }
                     }
-                    if wake.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Disconnected) {
-                        break;
+                    match wake.recv_timeout(wait) {
+                        Ok(()) => manual_wake = true,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
             })
@@ -952,6 +1263,8 @@ fn mark_archive_established(
     runtime: &Weak<Mutex<Runtime>>,
     active_epoch: &AtomicU64,
     my_epoch: u64,
+    mark_established: bool,
+    gws_folder_id: Option<String>,
 ) -> bool {
     let Some(runtime) = runtime.upgrade() else {
         return false;
@@ -962,17 +1275,22 @@ fn mark_archive_established(
     if active_epoch.load(Ordering::Acquire) != my_epoch {
         return false;
     }
-    if state
-        .profile
-        .remote
-        .as_ref()
-        .is_none_or(StoredRemote::archive_established)
-    {
-        return state.profile.remote.is_some();
+    let Some(current) = state.profile.remote.as_ref() else {
+        return false;
+    };
+    let need_established = mark_established && !current.archive_established();
+    let need_folder = gws_folder_id.is_some() && current.needs_gws_folder_id();
+    if !need_established && !need_folder {
+        return true;
     }
     let mut updated = state.profile.clone();
     if let Some(remote) = updated.remote.as_mut() {
-        remote.set_archive_established(true);
+        if need_established {
+            remote.set_archive_established(true);
+        }
+        if need_folder {
+            remote.set_gws_folder_id(gws_folder_id);
+        }
     }
     let Ok(encoded) = serde_json::to_string(&updated) else {
         return false;
@@ -1014,6 +1332,13 @@ fn archive_round<S: ArchiveStore>(
     Ok((result, remote.established()))
 }
 
+struct CloudRound {
+    result: Result<Option<u32>, AppError>,
+    retry_hint: Option<Duration>,
+    established: bool,
+    cleanup_warning: Option<AppError>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn archive_round_cloud<S: ArchiveStore>(
     core: &CoreService,
@@ -1027,7 +1352,7 @@ fn archive_round_cloud<S: ArchiveStore>(
     cache: &mut ArchiveCache,
     require_established: bool,
     progress: impl FnMut(SyncRemoteProgress),
-) -> (Result<Option<u32>, AppError>, Option<Duration>, bool) {
+) -> CloudRound {
     let mut remote = Archive::with_cache(
         ActiveStore {
             inner: store,
@@ -1040,10 +1365,13 @@ fn archive_round_cloud<S: ArchiveStore>(
         cache,
     );
     remote.set_require_established(require_established);
-    let res = reconcile_with_progress(core, &mut remote, progress);
-    let established = remote.established();
-    let hint = retry_after(&remote.store().inner);
-    (res, hint, established)
+    let result = reconcile_with_progress(core, &mut remote, progress);
+    CloudRound {
+        result,
+        retry_hint: retry_after(&remote.store().inner),
+        established: remote.established(),
+        cleanup_warning: remote.cleanup_warning(),
+    }
 }
 
 struct ActiveStore<'a, S> {
@@ -1161,10 +1489,13 @@ impl<S: ArchiveStore> ArchiveStore for ActiveStore<'_, S> {
         self.inner.create_objects(objects, Some(self.stop))
     }
 
-    fn remove_manifest(&mut self, name: &str) {
-        if self.active().is_ok() {
-            self.inner.remove_manifest(name);
-        }
+    fn remove_manifest(&mut self, name: &str) -> Result<(), AppError> {
+        self.active()?;
+        self.inner.remove_manifest(name)
+    }
+
+    fn manifest_backlog_limit(&self) -> Option<usize> {
+        self.inner.manifest_backlog_limit()
     }
 }
 
@@ -1214,9 +1545,11 @@ impl Runtime {
         };
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_remote(
         &mut self,
         core: &CoreService,
+        data_dir: &Path,
         device: Uuid,
         runtime: &Arc<Mutex<Runtime>>,
         active_epoch: &Arc<AtomicU64>,
@@ -1228,6 +1561,7 @@ impl Runtime {
             RemoteWorker::start(
                 RemoteWorkerContext {
                     core: core.clone(),
+                    data_dir: data_dir.to_path_buf(),
                     runtime: Arc::downgrade(runtime),
                     active_epoch: active_epoch.clone(),
                     my_epoch,
@@ -1245,6 +1579,7 @@ impl Runtime {
 #[derive(Clone)]
 pub struct SyncService {
     core: CoreService,
+    data_dir: PathBuf,
     device: Uuid,
     incoming: PathBuf,
     runtime: Arc<Mutex<Runtime>>,
@@ -1342,6 +1677,7 @@ impl SyncService {
             local_only_records,
             capacity,
             remote_error: None,
+            remote_cleanup_warning: None,
         })
     }
 
@@ -1362,6 +1698,8 @@ impl SyncService {
         {
             let _ = clean_received(&incoming);
         }
+        // Exclusive profile lock is held here; clean stale gwscli ciphertext temp dirs in both serve and CLI configure modes.
+        clean_gws_temp_dir(data_dir);
         let profile = Profile::load(&core)?;
         let device = block(core.replica_device())?
             .parse()
@@ -1375,6 +1713,7 @@ impl SyncService {
                 state.start_lan(&core, device);
                 state.start_remote(
                     &core,
+                    data_dir,
                     device,
                     &runtime,
                     &remote_epoch,
@@ -1385,6 +1724,7 @@ impl SyncService {
         }
         Ok(Self {
             core,
+            data_dir: data_dir.to_path_buf(),
             device,
             incoming,
             runtime,
@@ -1421,14 +1761,20 @@ impl SyncService {
             Some(Err(error)) => (SyncRole::Discovering, 0, None, Some(error.clone())),
             None => (SyncRole::Off, 0, None, None),
         };
-        let (remote_progress, remote_success, remote_error) = match &state.remote {
-            Some(Ok(remote)) => {
-                let report = remote.report.lock().map_err(|_| storage())?;
-                (report.progress, report.success, report.error.clone())
-            }
-            Some(Err(error)) => (None, None, Some(error.clone())),
-            None => (None, None, None),
-        };
+        let (remote_progress, remote_success, remote_error, remote_cleanup_warning) =
+            match &state.remote {
+                Some(Ok(remote)) => {
+                    let report = remote.report.lock().map_err(|_| storage())?;
+                    (
+                        report.progress,
+                        report.success,
+                        report.error.clone(),
+                        report.cleanup_warning.clone(),
+                    )
+                }
+                Some(Err(error)) => (None, None, Some(error.clone()), None),
+                None => (None, None, None, None),
+            };
         let paired = state.profile.code.is_some();
         let lan_enabled = state.profile.lan;
         let remote = state.profile.view();
@@ -1454,6 +1800,7 @@ impl SyncService {
             local_only_records: None,
             capacity: None,
             remote_error,
+            remote_cleanup_warning,
         })
     }
 
@@ -1478,6 +1825,7 @@ impl SyncService {
             (key, state.profile.remote.clone())
         };
         let outcome = preflight_cloud_remote(
+            &self.data_dir,
             &group_key,
             current_remote.as_ref(),
             &remote,
@@ -1537,15 +1885,43 @@ impl SyncService {
                 Some(stored)
             }
             Some(
-                cloud @ (SyncRemoteInput::GoogleDrive { .. } | SyncRemoteInput::OneDrive { .. }),
+                cloud @ (SyncRemoteInput::GoogleDrive { .. }
+                | SyncRemoteInput::GoogleDriveGwscli { .. }
+                | SyncRemoteInput::OneDrive { .. }),
             ) => {
                 let mut outcome = preflight_cloud_remote(
+                    &self.data_dir,
                     &group_key,
                     current_remote.as_ref(),
                     &cloud,
                     self.connector.as_ref(),
                 )?;
                 validate_stored_remote(&outcome.stored_remote)?;
+                if let StoredRemote::GoogleDriveGwscli {
+                    account_id,
+                    folder_path,
+                    folder_id,
+                    proxy_url,
+                    archive_established,
+                    ..
+                } = &mut outcome.stored_remote
+                {
+                    let (namespace, _) = derive_archive_params(&group_key)?;
+                    let store = self.connector.connect_gws_drive(
+                        &self.data_dir,
+                        folder_path,
+                        proxy_url.as_deref(),
+                        &namespace,
+                        Some(account_id),
+                        folder_id.as_deref(),
+                        false,
+                        *archive_established,
+                        None,
+                        None,
+                    )?;
+                    store.probe_write()?;
+                    folder_id.clone_from(&store.target().folder_id);
+                }
                 if let Some(secret) = outcome.token_to_store.take() {
                     let reference = format!("cloud-{}", Uuid::new_v4().simple());
                     self.credentials.save(&reference, &secret)?;
@@ -1603,6 +1979,7 @@ impl SyncService {
                 state.remote.take();
                 state.start_remote(
                     &self.core,
+                    &self.data_dir,
                     self.device,
                     &self.runtime,
                     &self.remote_epoch,
@@ -1732,6 +2109,7 @@ impl SyncService {
             state.remote.take();
             state.start_remote(
                 &self.core,
+                &self.data_dir,
                 self.device,
                 &self.runtime,
                 &self.remote_epoch,

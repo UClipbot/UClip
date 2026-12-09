@@ -59,6 +59,7 @@ fn main() {
         SettingsSnapshot::decl(&config),
         UpdateSettings::decl(&config),
         SyncRole::decl(&config),
+        SyncGwsTarget::decl(&config),
         SyncRemoteInput::decl(&config),
         SyncRemoteSettings::decl(&config),
         SyncArchiveState::decl(&config),

@@ -317,7 +317,8 @@ impl ArchiveStore for Ssh {
         result
     }
 
-    fn remove_manifest(&mut self, name: &str) {
+    fn remove_manifest(&mut self, name: &str) -> Result<(), AppError> {
         let _ = self.channel.unlink(&self.path(Area::Manifests, name));
+        Ok(())
     }
 }

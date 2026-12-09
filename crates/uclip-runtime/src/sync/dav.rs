@@ -517,10 +517,11 @@ impl ArchiveStore for Dav {
         results
     }
 
-    fn remove_manifest(&mut self, name: &str) {
+    fn remove_manifest(&mut self, name: &str) -> Result<(), AppError> {
         if let Ok(url) = self.object(Area::Manifests, name) {
             self.discard(url);
         }
+        Ok(())
     }
 }
 

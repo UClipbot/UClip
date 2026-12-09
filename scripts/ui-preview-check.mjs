@@ -344,7 +344,7 @@ try {
             '.clip-row.selected .clip-excerpt',
             '.clip-row.selected .clip-row-meta',
             '.statusbar',
-            '.capture-toggle span',
+            '.capture-toggle [aria-live=polite]',
             '.scope-control .filter-trigger',
             '.type-control .filter-trigger',
           ].map((selector) => {

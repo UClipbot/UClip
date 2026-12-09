@@ -180,7 +180,10 @@ pub(super) trait ArchiveStore {
             })
             .collect()
     }
-    fn remove_manifest(&mut self, name: &str);
+    fn remove_manifest(&mut self, name: &str) -> Result<(), AppError>;
+    fn manifest_backlog_limit(&self) -> Option<usize> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -295,6 +298,7 @@ pub(super) struct Archive<'a, S> {
     require_established: bool,
     saw_manifests: bool,
     committed_manifest: bool,
+    cleanup_warning: Option<AppError>,
 }
 
 impl<S: ArchiveStore> Archive<'static, S> {
@@ -316,6 +320,7 @@ impl<S: ArchiveStore> Archive<'static, S> {
             require_established: false,
             saw_manifests: false,
             committed_manifest: false,
+            cleanup_warning: None,
         }
     }
 
@@ -336,6 +341,7 @@ impl<S: ArchiveStore> Archive<'static, S> {
             require_established: false,
             saw_manifests: false,
             committed_manifest: false,
+            cleanup_warning: None,
         };
         let latest = archive.latest()?;
         let manifest_count = latest.len() as u32;
@@ -381,6 +387,7 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
             require_established: false,
             saw_manifests: false,
             committed_manifest: false,
+            cleanup_warning: None,
         }
     }
 
@@ -394,6 +401,24 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
 
     pub fn store(&self) -> &S {
         &self.store
+    }
+
+    pub fn cleanup_warning(&self) -> Option<AppError> {
+        self.cleanup_warning.clone()
+    }
+
+    fn remove_previous_manifests(&mut self, keep: &str) -> Result<(), AppError> {
+        for name in self.previous.iter().filter(|name| name.as_str() != keep) {
+            let result = self.store.remove_manifest(name);
+            if self.store.manifest_backlog_limit().is_some() {
+                result?;
+            }
+            if let Some(cache) = self.cache.as_deref_mut() {
+                cache.manifests.remove(name);
+            }
+        }
+        self.previous.retain(|name| name == keep);
+        Ok(())
     }
 
     fn seal(&self, name: &str, data: &[u8]) -> Result<Vec<u8>, AppError> {
@@ -1550,6 +1575,7 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
     }
 
     fn commit(&mut self, mut available: Vec<ReplicaStamp>, complete: bool) -> Result<(), AppError> {
+        self.cleanup_warning = None;
         let mut next_records = Vec::with_capacity(available.len());
         if !complete {
             // Keep existing references until a published successor or a complete round replaces them.
@@ -1590,7 +1616,23 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
         }
 
         if self.own == next_records && (self.generation.is_some() || !complete) {
+            if complete && self.store.manifest_backlog_limit().is_some() {
+                if let Some(generation) = self.generation {
+                    let current = format!("{}-{generation:016x}.idx", self.device);
+                    self.cleanup_warning = self.remove_previous_manifests(&current).err();
+                }
+            }
             return Ok(());
+        }
+        if self
+            .store
+            .manifest_backlog_limit()
+            .is_some_and(|limit| self.previous.len() >= limit)
+        {
+            if let Some(generation) = self.generation {
+                let current = format!("{}-{generation:016x}.idx", self.device);
+                self.remove_previous_manifests(&current)?;
+            }
         }
         if next_records.len() > MAX_STAMPS {
             return Err(limit());
@@ -1607,14 +1649,7 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
             return Err(AppError::new(ErrorCode::Conflict));
         }
         self.committed_manifest = true;
-        for previous in &self.previous {
-            if previous != &name {
-                self.store.remove_manifest(previous);
-                if let Some(cache) = self.cache.as_deref_mut() {
-                    cache.manifests.remove(previous);
-                }
-            }
-        }
+        self.cleanup_warning = self.remove_previous_manifests(&name).err();
         if let Some(cache) = self.cache.as_deref_mut() {
             cache.manifests.insert(name, (None, manifest));
         }
@@ -1705,8 +1740,9 @@ mod tests {
             }
         }
 
-        fn remove_manifest(&mut self, name: &str) {
+        fn remove_manifest(&mut self, name: &str) -> Result<(), AppError> {
             self.entries.remove(name);
+            Ok(())
         }
     }
 

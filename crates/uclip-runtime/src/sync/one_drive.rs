@@ -801,7 +801,7 @@ impl ArchiveStore for OneDrive {
         results
     }
 
-    fn remove_manifest(&mut self, name: &str) {
+    fn remove_manifest(&mut self, name: &str) -> Result<(), AppError> {
         let file = self
             .manifests
             .lock()
@@ -818,6 +818,7 @@ impl ArchiveStore for OneDrive {
                 );
             }
         }
+        Ok(())
     }
 }
 

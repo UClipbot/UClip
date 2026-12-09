@@ -73,6 +73,10 @@ pub enum ErrorCode {
     SyncArchiveMissing,
     SyncConflict,
     SyncCredentialStore,
+    SyncCliUnavailable,
+    SyncCliProfileRequired,
+    SyncRemoteTargetChanged,
+    SyncManifestCleanup,
     FilePeerOffline,
 }
 
@@ -117,6 +121,16 @@ impl AppError {
             ErrorCode::SyncConflict => "云盘存在同名但内容不一致的对象或同代清单，已中止本轮同步。",
             ErrorCode::SyncCredentialStore => {
                 "无法访问系统凭据存储，请解锁钥匙串或在无桌面环境显式注入令牌。"
+            }
+            ErrorCode::SyncCliUnavailable => {
+                "未找到可用的官方 gwscli 或版本不受支持，请安装并登录后重试。"
+            }
+            ErrorCode::SyncCliProfileRequired => {
+                "请运行 gwscli auth login drive \"people get_user_profile\"，授予 Drive 和账号资料权限后重试。"
+            }
+            ErrorCode::SyncRemoteTargetChanged => "Google Drive 账号或目录已变化，请重新测试连接。",
+            ErrorCode::SyncManifestCleanup => {
+                "无法清理旧的 Google Drive 同步清单。请检查 gwscli 移入回收站的权限和审批策略。"
             }
             ErrorCode::FilePeerOffline => "文件来源设备不在线。",
             ErrorCode::Unavailable => "本地服务不可用，请重启应用。",
@@ -639,12 +653,27 @@ pub enum SyncRemoteInput {
         #[serde(default)]
         proxy_url: Option<String>,
     },
+    GoogleDriveGwscli {
+        folder_path: String,
+        #[serde(default)]
+        proxy_url: Option<String>,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        tested_target: Option<SyncGwsTarget>,
+    },
     OneDrive {
         #[serde(default)]
         access_token: Option<String>,
         #[serde(default)]
         proxy_url: Option<String>,
     },
+}
+
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncGwsTarget {
+    pub account_id: String,
+    pub folder_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -670,6 +699,13 @@ pub enum SyncRemoteSettings {
         account_label: Option<String>,
         proxy_url: Option<String>,
         token_injected: bool,
+    },
+    GoogleDriveGwscli {
+        account_id: String,
+        account_label: Option<String>,
+        folder_path: String,
+        folder_id: Option<String>,
+        proxy_url: Option<String>,
     },
     OneDrive {
         drive_id: String,
@@ -739,6 +775,8 @@ pub struct SyncStatus {
     pub local_only_records: Option<u32>,
     pub capacity: Option<SyncCapacity>,
     pub remote_error: Option<AppError>,
+    #[serde(default)]
+    pub remote_cleanup_warning: Option<AppError>,
 }
 
 #[derive(Clone, Copy, Deserialize, TS)]
