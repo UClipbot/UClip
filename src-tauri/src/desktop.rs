@@ -351,25 +351,16 @@ pub async fn install_tray(app: &tauri::AppHandle) -> Result<(), AppError> {
                     .compare_exchange(0, language, Ordering::SeqCst, Ordering::SeqCst);
         }
     }
-    // Existing local icon system: a simple clipboard silhouette, no remote assets.
-    let mut pixels = vec![0u8; 32 * 32 * 4];
-    for y in 4..29 {
-        for x in 6..26 {
-            if !(9..23).contains(&x)
-                || !(7..26).contains(&y)
-                || ((11..21).contains(&x) && (11..14).contains(&y))
-                || ((11..21).contains(&x) && (18..21).contains(&y))
-            {
-                pixels[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4]
-                    .copy_from_slice(&[104, 147, 121, 255]);
-            }
-        }
-    }
+    let (pixels, icon_width, icon_height) = tray_icon_rgba();
     #[cfg(target_os = "linux")]
     let custom_status_notifier = crate::status_notifier::install(app, pixels.clone()).await;
     {
         let tray = TrayIconBuilder::with_id("main-tray")
-            .icon(tauri::image::Image::new_owned(pixels, 32, 32))
+            .icon(tauri::image::Image::new_owned(
+                pixels,
+                icon_width,
+                icon_height,
+            ))
             .tooltip("UClip")
             .show_menu_on_left_click(false);
         #[cfg(target_os = "linux")]
@@ -570,6 +561,17 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
     }
 }
 
+fn tray_icon_rgba() -> (Vec<u8>, u32, u32) {
+    let rgba = image::load_from_memory_with_format(
+        include_bytes!("../icons/32x32.png"),
+        image::ImageFormat::Png,
+    )
+    .expect("bundled 32x32 tray icon must be a valid PNG")
+    .to_rgba8();
+    let (width, height) = rgba.dimensions();
+    (rgba.into_raw(), width, height)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,5 +582,13 @@ mod tests {
         for value in ["V", "Shift+V", "Control+", "bogus", "Control+Alt+K+V"] {
             assert!(parse_shortcut(value).is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn bundled_tray_icon_decodes_to_expected_32x32_rgba() {
+        let (rgba, width, height) = tray_icon_rgba();
+        assert_eq!((width, height), (32, 32));
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+        assert!(rgba.chunks_exact(4).any(|px| px[3] > 0));
     }
 }

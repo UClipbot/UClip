@@ -28,11 +28,13 @@ export function AboutSettings({ native, version }: { native: boolean; version?: 
     <div className="about-content">
       <header className="about-identity">
         <img src={appIcon} width={64} height={64} alt="" />
-        <div>
-          <h3>UClip</h3>
-          <p className="about-version">
-            {t('about_version', { version: version ?? buildVersion })}
-          </p>
+        <div className="about-identity-body">
+          <div className="about-title-row">
+            <h3>UClip</h3>
+            <p className="about-version">
+              {t('about_version', { version: version ?? buildVersion })}
+            </p>
+          </div>
           <p className="about-description">
             {t(
               native

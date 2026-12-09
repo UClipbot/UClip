@@ -34,7 +34,8 @@ export type IconName =
   | 'restore'
   | 'shield'
   | 'external'
-  | 'note';
+  | 'note'
+  | 'sync';
 const paths: Record<IconName, React.ReactNode> = {
   minimize: <path d="M5 12h14" />,
   maximize: <rect x="5" y="5" width="14" height="14" rx="1" />,
@@ -183,6 +184,14 @@ const paths: Record<IconName, React.ReactNode> = {
       <path d="M14 20v-5h5M8 9h8M8 13h4" />
     </>
   ),
+  sync: (
+    <>
+      <path d="M20 7v5h-5" />
+      <path d="M4 17v-5h5" />
+      <path d="M5.6 9A8 8 0 0 1 19 8l1 4" />
+      <path d="M18.4 15A8 8 0 0 1 5 16l-1-4" />
+    </>
+  ),
 };
 export function Icon({
   name,
@@ -216,17 +225,19 @@ export function Icon({
 export function BrandMark() {
   return (
     <svg viewBox="0 0 32 32" width="30" height="30" fill="none" aria-hidden="true">
-      <rect x="1" y="1" width="30" height="30" rx="9" fill="currentColor" opacity=".14" />
+      <rect x="1" y="1" width="30" height="30" rx="8" fill="currentColor" opacity=".14" />
       <path
-        d="M20.8 10.5a8 8 0 1 0 0 11"
+        d="M23.1 17.6V11a4.75 4.75 0 0 0-9.5 0v6.1a2.62 2.62 0 1 0 5.25 0v-4.2"
         stroke="currentColor"
-        strokeWidth="2.7"
+        strokeWidth="2.6"
         strokeLinecap="round"
+        strokeLinejoin="round"
+        opacity=".65"
       />
       <path
-        d="M16.8 14.5h6v6"
+        d="M8.9 9.1v8.5a7.1 7.1 0 0 0 14.2 0V14"
         stroke="currentColor"
-        strokeWidth="2.5"
+        strokeWidth="2.6"
         strokeLinecap="round"
         strokeLinejoin="round"
       />

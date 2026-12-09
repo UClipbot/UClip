@@ -1,3 +1,4 @@
+import appIcon from '../../assets/app-icon.svg';
 import { t } from '../i18n';
 import { Icon } from './Icon';
 
@@ -28,7 +29,14 @@ export function WindowTitlebar({
       }}
     >
       <div className="window-titlebar-brand" title={t('drag_window')}>
-        <Icon name="copy" size={16} />
+        <img
+          className="window-titlebar-icon"
+          src={appIcon}
+          width={22}
+          height={22}
+          alt=""
+          draggable={false}
+        />
         {titleId ? <h2 id={titleId}>{title}</h2> : <span>{title}</span>}
       </div>
       <div className="window-controls">

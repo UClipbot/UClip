@@ -1,106 +1,160 @@
-# UClip
+<div align="center">
 
-English | [Simplified Chinese](README.zh-CN.md)
+<img src="assets/app-icon.svg" width="96" height="96" alt="UClip" />
 
-UClip is a local-first clipboard manager. Save what you copy, then quickly search, organize, and paste it again. History is stored locally, with optional encrypted sync.
+<h1>UClip</h1>
 
-## Features
+<p><strong>A quiet, local-first clipboard manager with end-to-end encrypted sync.</strong></p>
 
-- **Clipboard history**: Keep text, images, and file or folder references across restarts.
-- **Sync**: Merge encrypted history across devices over the local network, WebDAV, SFTP, Google Drive, or OneDrive.
-- **Quick search**: Search by content and type, with regular expression support.
-- **Copy and paste**: Copy history back to the clipboard. Linux X11 also supports pasting into the original app.
-- **Capture controls**: Pause or resume capture, set exclusion rules, and keep up to 30,000 local records per tab by default. Each collection and unfiled history have their own count.
-- **Manual entries**: Create text records for snippets you use often.
-- **Pins and deduplication**: Keep useful content pinned and remove its unpinned duplicates from the pinned view.
-- **Collections**: Create and rename collections, and move or copy records between them.
-- **Trash**: Restore deleted records, permanently delete selected records, or empty Trash.
-- **Hover previews**. Hover over a history item for 1.5 seconds to see its text, image, or file references and latest capture or save time in a separate, resizable window. The preview opens without taking focus. Click it to keep reading, or press Esc to close it.
-- **Custom shortcuts**: Adjust search, copy, preview, delete, and navigation shortcuts.
-- **Desktop integration**: Show the window from the tray or a shortcut, keep it always on top, pin it to prevent hiding on blur, and launch at login.
-- **Interface languages**: Simplified Chinese and English. The default follows your system language; change it in **Settings → Appearance → Language**. Your choice persists across restarts.
-- **Appearance**: Light and dark themes and matching rounded window frames across desktop platforms. The main window can use the system title bar on macOS and Linux.
+<p>
+  <a href="https://github.com/UClipbot/UClip/releases">
+    <img src="https://img.shields.io/github/v/release/UClipbot/UClip?include_prereleases&style=flat-square&label=release&color=0f766e" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/platforms-Linux%20%C2%B7%20Windows%20%C2%B7%20macOS-172226?style=flat-square" alt="Platforms" />
+  <img src="https://img.shields.io/badge/built%20with-Rust%20%C2%B7%20Tauri%20%C2%B7%20SQLite-1e2f36?style=flat-square" alt="Stack" />
+  <img src="https://img.shields.io/badge/UI-English%20%C2%B7%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-115e59?style=flat-square" alt="Languages" />
+</p>
 
-## Usage
+<p>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-1. Launch UClip. Capture starts automatically; you can pause or resume it in **Settings → Capture**. Your choice is saved across restarts.
-2. Copy content in other apps. New copies appear in your history.
-3. Open UClip from the target app with its main-window shortcut. On Linux X11 the default is Ctrl+Shift+V.
-4. Select one record and press Enter to paste it into the original app. If automatic paste is unavailable, UClip copies the record for manual paste.
+<p>
+  <a href="#highlights">Highlights</a> ·
+  <a href="#download--platforms">Download</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#encrypted-sync">Sync</a> ·
+  <a href="#command-line--headless-sync">CLI</a> ·
+  <a href="#backup--migration">Migration</a> ·
+  <a href="#development--packaging">Build</a>
+</p>
 
-Use Ctrl+C on Windows and Linux or ⌘C on macOS to copy selected records. Right-click a record to access actions such as viewing its full content, organizing it, or deleting it.
+</div>
 
-The desktop app runs as a single instance. Launch it again to bring the existing window forward. The development build from `npm run tauri:dev` can run alongside the installed app. On Linux, single-instance detection requires a session D-Bus.
+---
 
-In **Settings → Shortcuts**, configure the main window and Quick Paste panel under **Global shortcuts**. Edit search, paste and navigation in the **Window shortcuts** group on the same page. In Quick Paste, press **1–9** to select a recent item (3–9 items, configured in **Settings → Desktop → Items shown in Quick Paste**, default 5). Use the main-window shortcut to expand the panel. You can also press the panel shortcut's final key again if it is a letter or another non-digit key. To include pinned items, use **Settings → Desktop → Show pinned items in Quick Paste**.
+UClip captures what you copy into a local SQLite library so you can search, organize, preview, and paste it again without leaving the keyboard. Everything stays on your device by default, with optional end-to-end encrypted sync over LAN or your own storage.
 
-File records store references. The original files must still exist when you use them.
+## Highlights
 
-Search and filters are shown by default. Change this in Settings → Appearance.
+### Local-first history & organization
+- **Rich clipboard history**: Save text, images, and file or folder references across restarts.
+- **High-capacity capture controls**: Pause or resume capture anytime, define exclusion rules, and retain up to **30,000** local records per tab by default (each collection and unfiled history are counted independently).
+- **Fast search & filtering**: Filter by content and item type, with regular expression support.
+- **Structured management**: Organize records with **Collections** (create, rename, move, or copy), **Pins & deduplication**, **Manual text snippets**, and **Trash** (restore, delete selected, or empty).
 
-## Sync history
+### Keyboard-first desktop workflow
+- **Searchable Quick Paste**: Open the compact Quick Paste panel, filter inline, or press <kbd>1</kbd>–<kbd>9</kbd> to paste recent items immediately.
+- **Focus-free hover previews**: Hover over an item for 1.5 seconds to inspect text, images, or file paths and timestamps in a separate, resizable floating window without losing focus. Click to keep reading, or press <kbd>Esc</kbd> to dismiss.
+- **Pin images to desktop**: Pin images from full preview, hover preview, or Quick Paste as floating desktop reference windows.
+- **Refined desktop integration**: Customizable global and window shortcuts, system tray access, always-on-top and pin-on-blur modes, launch at login, light/dark themes, and optional system title bars on macOS and Linux.
+- **Bilingual UI**: Simplified Chinese and English, following your system language by default (**Settings → Appearance → Language**).
 
-1. In **Settings → Sync**, create a group on one device and generate an eight-digit pairing code. Enter the code on another device on the same network within two minutes. The code can be used once and securely transfers the sync key and any saved WebDAV or SFTP credentials. Choose whether to merge existing history or replace it with the group's history.
-2. Devices discover each other on the same IPv4 local network. The host coordinates changes directly, on a roughly one-second cycle while both devices are online. Another online device takes over when the host leaves. Keep local network access enabled for UClip in your firewall.
-3. If devices are online at different times, configure **WebDAV** or **SFTP** under **Server storage** before generating the pairing code. WebDAV uses HTTPS and supports HTTP Basic authentication. SFTP uses password authentication and verifies the SSH host key against the SHA-256 fingerprint you provide. The server stores encrypted history, and local network sync runs independently of server storage.
-4. To paste a file from another device, select its item in history and copy or paste it as usual. UClip retrieves the original from the online source over the local network. Transfers support regular files and folders, up to 256 MiB per paste. UClip caches received copies locally and removes copies older than 24 hours at startup or before a later transfer.
+### End-to-end encrypted sync
+- **Zero-account LAN sync**: Automatic IPv4 local-network discovery paired with a single-use 8-digit code.
+- **Optional server & cloud storage**: Sync across devices that are online at different times using **WebDAV**, **SFTP**, **Google Drive**, or **OneDrive** with encrypted archives.
+- **Cross-device file transfer**: Paste files or folders copied on another online LAN device (up to **256 MiB** per transfer).
 
-For Google Drive or OneDrive, choose the provider in **Server storage** on each paired device. Use an access token for the same cloud account and OAuth app on every device. Google Drive uses the `drive.appdata` scope. OneDrive uses a personal Microsoft account with the `Files.ReadWrite.AppFolder` scope. Enter an HTTP CONNECT proxy address here if needed, then test the connection and save.
+### Bundled CLI & headless peer
+- **Scriptable `uclip` CLI**: Included with every desktop installer for shell pipelines, JSON Lines queries, backup/import, and shell completions.
+- **Headless sync daemon**: Run `uclip serve` on a server or always-on machine without a display server.
 
-Replacing local history first saves a verified copy in a `clip-history-backup-*` folder inside the data directory. Use **Open data directory** in Sync settings to find it. The backup is a separate library that can be read or exported with `uclip --data-dir <backup-folder>`.
+## Download & Platforms
 
-Synced items are ordered by capture or save time within the pinned and unpinned groups. A conflict between edits, moves to Trash, and restores keeps the latest operation. Permanent deletion takes precedence for the same record, including restores made while a device was offline. LAN sync uses protocol v4. Remote storage uses encrypted archive manifests v5. Shared history has a 2 GiB payload limit. See **Settings → Sync** for the shared history usage on this device. Synced items are retained across devices independently of the local capture count setting.
+Download prebuilt preview installers from [**GitHub Releases**](https://github.com/UClipbot/UClip/releases). Every installer bundles the `uclip` CLI and is published with `SHA256SUMS.txt` for verification.
 
-Nextcloud WebDAV servers that advertise bulk upload receive encrypted history objects in batches. Other WebDAV servers use a limited number of simultaneous uploads. Sync resumes from objects verified on the server and keeps the same archive format across clients.
+| Platform | Installer / Format | Current Status |
+| --- | --- | --- |
+| **Linux X11** | `.deb`, `AppImage` | Natively verified on Linux Mint 22; capture and automatic paste supported |
+| **Linux Wayland** | `.deb`, `AppImage` | Local UI and history queries verified; capture and automatic paste not supported yet |
+| **Windows** | NSIS Setup (`.exe`) | Platform adapters implemented; native acceptance testing pending |
+| **macOS** | Apple Silicon & Intel (`.dmg`) | Platform adapters implemented; native acceptance testing pending |
 
-In **Server storage**, choose **Sync server storage now** to request an immediate sync with the configured server.
+> [!NOTE]
+> UClip is under active development. Moving from an existing library or Cliporax? See [Backup & Migration](#backup--migration).
 
-In **Settings → Sync**, choose **Open config and database folder** to locate the current desktop library.
+## Quick Start
 
-## Common shortcuts
+1. **Launch UClip** — Clipboard capture starts automatically. Pause or resume anytime in **Settings → Capture** (persists across restarts).
+2. **Copy as usual** — Text, images, and file/folder references copied in other apps appear in your history.
+3. **Summon UClip** — Press your main-window global shortcut from the target app (default on Linux X11: <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>).
+4. **Paste back** — Select a record and press <kbd>Enter</kbd> to paste into the original app. Where automatic paste is unavailable, UClip copies the item to the clipboard for manual paste.
 
-| Action | Default shortcut |
+### Common Shortcuts
+
+| Action | Default Shortcut |
 | --- | --- |
-| Show or hide search and filters | Ctrl/Cmd+F |
-| Settings | Ctrl/Cmd+, |
-| Paste one selected record, with copy as a fallback | Enter |
-| Copy the selection | Ctrl/Cmd+C |
-| View full content | Space |
-| Delete selected record | Delete |
-| Go back, clear search, or hide window | Esc |
+| Paste selected record (falls back to copy) | <kbd>Enter</kbd> |
+| Copy selected records | <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>⌘</kbd>+<kbd>C</kbd> |
+| View full content | <kbd>Space</kbd> |
+| Show or hide search & filters | <kbd>Ctrl</kbd>+<kbd>F</kbd> / <kbd>⌘</kbd>+<kbd>F</kbd> |
+| Open Settings | <kbd>Ctrl</kbd>+<kbd>,</kbd> / <kbd>⌘</kbd>+<kbd>,</kbd> |
+| Delete selected record | <kbd>Delete</kbd> |
+| Go back, clear search, or hide window | <kbd>Esc</kbd> |
 
-## Platforms
+### Workflow Notes
+- **Quick Paste panel**: Configure global and window shortcuts in **Settings → Shortcuts**. Inside Quick Paste, type to search or press <kbd>1</kbd>–<kbd>9</kbd> to select a recent item (3–9 items configured in **Settings → Desktop → Items shown in Quick Paste**, default `5`). Press the main-window shortcut—or tap the panel shortcut's final non-digit key again—to expand to the main window. Enable **Settings → Desktop → Show pinned items in Quick Paste** to include pins.
+- **Context menu**: Right-click any record to view full content, pin, organize into collections, or delete.
+- **File references**: File records store paths rather than copies; the original files must still exist when reused.
+- **Search bar visibility**: Search and filters are visible by default and can be toggled in **Settings → Appearance**.
+- **Single instance**: Launching UClip again focuses the running window. A development build (`npm run tauri:dev`) can run alongside an installed release. On Linux, single-instance detection requires a session D-Bus.
 
-| Platform | Current status |
-| --- | --- |
-| Linux X11 | Natively verified on Linux Mint 22; capture and automatic paste are supported |
-| Linux Wayland | Local UI and history queries verified; capture and automatic paste are not supported yet |
-| Windows / macOS | Platform adapters exist; native acceptance testing is pending |
+## Encrypted Sync
 
-UClip is in development. See [Back up or migrate history](#back-up-or-migrate-history) for archive import and Cliporax migration.
+Keep history synchronized across devices without a central UClip account. LAN sync and remote storage run independently and can be combined.
 
-## Command line and headless synchronization
+| Transport | Best For | Authentication & Security |
+| --- | --- | --- |
+| **Local Network (LAN)** | Devices on the same IPv4 network (~1s cycle) | Single-use 8-digit pairing code (2 min TTL), direct encrypted sync |
+| **WebDAV** | Self-hosted async sync (e.g., Nextcloud) | HTTPS + HTTP Basic; encrypted archives |
+| **SFTP** | Existing SSH/Linux servers | Password auth + SSH host key SHA-256 fingerprint verification |
+| **Google Drive** | Async cloud sync | OAuth access token (`drive.appdata` scope) + optional HTTP CONNECT proxy |
+| **OneDrive** | Async cloud sync (personal Microsoft account) | OAuth access token (`Files.ReadWrite.AppFolder` scope) + optional HTTP CONNECT proxy |
 
-The desktop installers include the `uclip` command. A Linux deb installs it on the system path. On Windows, run `uclip.exe` from the UClip installation directory. On macOS, use `/Applications/UClip.app/Contents/MacOS/uclip`. To install it without the desktop app, use the Rust and C build toolchain below. History and headless sync commands can run without a display server.
+### Setup Steps
+1. **Create & pair a group**: In **Settings → Sync**, create a sync group on one device and generate an 8-digit pairing code. Enter it on another device on the same network within two minutes. The one-time code securely transfers the sync key and any saved WebDAV or SFTP credentials. Choose whether to **merge** existing local history or **replace** it with the group's history.
+2. **Automatic LAN coordination**: Devices discover each other on the same IPv4 network. The elected host coordinates changes roughly every second while online, and another online device takes over automatically if the host leaves. Allow UClip through your local-network firewall.
+3. **Configure Server Storage (optional)**:
+   - For **WebDAV** or **SFTP**, configure **Server storage** before generating the pairing code so credentials transfer automatically.
+   - For **Google Drive** or **OneDrive**, select the provider in **Server storage** on each paired device using an access token from the same cloud account and OAuth app, add an HTTP CONNECT proxy if needed, test the connection, and save.
+   - Click **Sync server storage now** to trigger an immediate sync.
+4. **Paste files from another device**: Select a remote file record and copy or paste as usual. UClip fetches the original file or folder (up to **256 MiB**) from the online source device over LAN and caches it locally (cached copies older than 24 hours are cleaned at startup or before a later transfer).
+
+<details>
+<summary><strong>Sync protocol, conflict rules & safety backups</strong></summary>
+
+- **Pre-replace safety backup**: Replacing local history first writes a verified backup into `clip-history-backup-*` inside your data directory. Use **Open data directory** (or **Open config and database folder**) in **Settings → Sync** to locate it, and inspect or export it with `uclip --data-dir <backup-folder>`.
+- **Ordering & conflicts**: Synced items are ordered by capture or save time within pinned and unpinned groups. Conflicts across edits, moves to Trash, and restores keep the latest operation; **permanent deletion always takes precedence** for the same record, including over offline restores.
+- **Protocols & limits**: LAN sync uses **protocol v4**; remote storage uses **encrypted archive manifests v5**. Shared history has a **2 GiB** payload limit (view current usage in **Settings → Sync**) and is retained across devices independently of local per-tab capture limits.
+- **WebDAV upload behavior**: Nextcloud servers advertising bulk upload receive encrypted history objects in batches; other WebDAV servers use bounded concurrent uploads. All clients share the same archive format and reuse objects already verified on the server.
+
+</details>
+
+## Command Line & Headless Sync
+
+Every desktop installer includes `uclip`:
+- **Linux (`.deb`)**: Installed on your system `PATH` as `uclip`.
+- **Windows**: Run `uclip.exe` from the UClip installation directory.
+- **macOS**: `/Applications/UClip.app/Contents/MacOS/uclip`
+- **CLI-only from source**: `cargo install --locked --path crates/uclip-cli`
+
+History and headless sync commands work without a display server.
+
+### Everyday CLI Usage
 
 ```bash
-cargo install --locked --path crates/uclip-cli
+# Save, list, search, inspect, copy, and move to Trash
 printf 'A note\n' | uclip save
 uclip list --json
 uclip search note --full
 uclip get latest --raw
 uclip copy --file ./notes.txt
+uclip delete <UUID>
 ```
 
-Use `uclip delete <UUID>` with a record ID from `uclip list` to move it to Trash. You can restore it from Trash in the desktop app.
+### Headless Encrypted Sync Peer
 
-`get` accepts a UUID, `latest`, `--position` (one-based), or `--index` (zero-based). Text displayed in a terminal escapes control characters except newlines and tabs. Use `--raw` for the original text bytes with no added newline. Images are read as PNG, and file references are read as a JSON array of paths. `list` and `search` accept `--collection` (name or UUID) and `--limit`. `--full` produces JSON Lines with complete content from one history snapshot. Use `--image` to read an image, `--file` to read text, or repeat `--reference` to save paths. `completion bash` and `completion zsh` generate shell completion scripts. Diagnostics go to stderr. Exit codes are `0` for success, `1` for other errors, `2` for invalid input, `3` for missing data, and `4` for conflicts or a busy library. An empty query result succeeds with zero rows.
-
-The default library follows the desktop installation for the same build profile. `--dev` selects the `tauri:dev` library, `--portable` selects a profile under `uclip-data` beside the executable, and `--data-dir` or `UCLIP_DATA_DIR` selects an absolute library directory. On Unix, use a directory private to the account running UClip. History access works without a GUI. Clipboard writes require a supported desktop session, and copying a remote file reference still requires the desktop's LAN retrieval path. On X11, content that exceeds the server's request size limit returns `limit_exceeded`.
-
-CLI help and diagnostics follow the terminal locale (`LC_ALL`, `LC_MESSAGES`, then `LANG`) or the system display language on Windows and macOS. Chinese locales use Simplified Chinese, and other locales use English. Set `UCLIP_LANG` to `zh-CN` or `en` to choose a language, or to `system` for automatic selection. History output and exit codes are language-independent.
-
-To keep an encrypted sync peer online, configure sync for the default library and start the service in the foreground:
+Run a foreground sync service (handles `Ctrl+C` and Unix `SIGTERM`, ready for `systemd` or any supervisor):
 
 ```bash
 uclip sync create
@@ -108,22 +162,32 @@ uclip sync code
 uclip serve
 ```
 
-Pass the eight-digit LAN code or the long group key from `uclip sync code` to `uclip sync join` through stdin. `uclip sync remote < profile.json` accepts WebDAV, SFTP, Google Drive, or OneDrive profiles through stdin. Use `uclip sync remote --help` for the format, and `uclip sync status` to inspect saved settings without credentials.
-
-Google Drive and OneDrive profiles run a preflight account and archive check before saving, store access tokens in the system credential store, and support an optional HTTP CONNECT `proxyUrl` (`http://host:port`; omit for direct routing). Example using a fake placeholder token:
+Join an existing group by piping the 8-digit LAN code or long group key to `uclip sync join`, inspect saved config (without credentials) with `uclip sync status`, or configure remote storage via stdin (`uclip sync remote --help`):
 
 ```bash
+# Example Google Drive / OneDrive profiles (placeholder tokens)
 printf '%s\n' '{"kind":"google_drive","accessToken":"ya29.fake-example-token","proxyUrl":"http://127.0.0.1:8080"}' | uclip sync remote
 printf '%s\n' '{"kind":"one_drive","accessToken":"eyJ.fake-example-token"}' | uclip sync remote
 ```
 
-On Linux, saving a token through Settings or the CLI uses `secret-tool` (from `libsecret-tools` on Debian and Ubuntu) and an available Secret Service. For headless servers, omit `accessToken` and provide a token via `UCLIP_GOOGLE_DRIVE_TOKEN` / `UCLIP_GOOGLE_DRIVE_TOKEN_FILE`, `UCLIP_ONEDRIVE_TOKEN` / `UCLIP_ONEDRIVE_TOKEN_FILE`, or `UCLIP_SYNC_CLOUD_TOKEN` / `UCLIP_SYNC_CLOUD_TOKEN_FILE`. To renew an expired token, run `uclip sync remote` again with a new token, or update the injected token source and restart `uclip serve`.
+<details>
+<summary><strong>CLI flags, profiles, exit codes & headless cloud tokens</strong></summary>
 
-LAN discovery uses IPv4 multicast, and the headless peer follows the same host election as desktop peers. Run one sync process per library and stop it before changing sync settings. `serve` handles Ctrl+C and Unix SIGTERM, so a service manager can supervise it directly.
+- **Selectors & formats**: `get` accepts a UUID, `latest`, `--position` (1-based), or `--index` (0-based). Terminal text output escapes control characters except newlines and tabs; `--raw` prints exact bytes without an extra newline. Images output as PNG, and file references as a JSON path array.
+- **Queries & input**: `list` and `search` support `--collection` (name or UUID), `--limit`, and `--full` (JSON Lines with complete content from one snapshot). `save` / `copy` accept `--image`, `--file`, or repeated `--reference` flags. Generate shell completions with `uclip completion bash` or `uclip completion zsh`.
+- **Exit codes** (diagnostics go to `stderr`): `0` success (including empty search), `1` general error, `2` invalid input, `3` missing data, `4` conflict or busy library.
+- **Library profiles**: Uses the matching desktop build profile by default. Override with `--dev` (`tauri:dev` library), `--portable` (`uclip-data` next to the binary), or `--data-dir` / `UCLIP_DATA_DIR` (absolute path; on Unix, keep the directory private to your user). Writing to the system clipboard requires a supported desktop session; remote file references still require desktop LAN retrieval. On X11, oversized payloads return `limit_exceeded`.
+- **CLI language**: Follows `LC_ALL`, `LC_MESSAGES`, `LANG` (or OS display language on Windows/macOS). Override with `UCLIP_LANG=zh-CN`, `en`, or `system`. Data output and exit codes are language-independent.
+- **Cloud token storage & headless injection**: Cloud profiles run a preflight check before saving and support optional `proxyUrl` (`http://host:port`). On Linux, saving tokens uses `secret-tool` (`libsecret-tools` on Debian/Ubuntu) and an active Secret Service. On headless servers, omit `accessToken` and inject via `UCLIP_GOOGLE_DRIVE_TOKEN` / `UCLIP_GOOGLE_DRIVE_TOKEN_FILE`, `UCLIP_ONEDRIVE_TOKEN` / `UCLIP_ONEDRIVE_TOKEN_FILE`, or `UCLIP_SYNC_CLOUD_TOKEN` / `UCLIP_SYNC_CLOUD_TOKEN_FILE`. To renew an expired token, re-run `uclip sync remote` or update the injected token and restart `uclip serve`.
+- **Sync process discipline**: LAN discovery uses IPv4 multicast with the same host election as desktop peers. Run only one sync process per library and stop it before changing sync settings.
 
-## Back up or migrate history
+</details>
 
-Use a current UClip CLI. For an existing standalone library, `import` previews the result by default. Exit UClip before using `--apply` to import and create a verified SQLite backup in the library directory. The commands use the selected UClip profile, including `--data-dir`, `--dev`, and `--portable`.
+## Backup & Migration
+
+### Export & Import Archive (JSONL)
+
+`import` previews changes by default. Exit UClip before running `--apply`; UClip creates a verified SQLite backup in the library directory before modifying data. Supports `--data-dir`, `--dev`, and `--portable`.
 
 ```bash
 uclip export --output history.jsonl
@@ -131,46 +195,68 @@ uclip import --input history.jsonl
 uclip import --input history.jsonl --apply
 ```
 
-The plaintext archive includes text, images, local file references, collections, pins, timestamps, and Trash. Keep it private. File references from other devices are omitted because they require a connection to the original device. The import preserves record IDs and skips IDs already present or permanently deleted in the destination. Capacity and collection-name conflicts roll back the import. To restore the pre-import backup, close UClip and any headless service, move the current database and its SQLite sidecars out of the library directory, and copy the backup to `foundation.sqlite3`.
+### Migrate from Cliporax
 
-To migrate from Cliporax on Windows, macOS, or Linux, open UClip once to initialize its library, then exit both apps before running the script with Python 3.11 or newer.
+Open UClip once to initialize its library, exit both apps, then run the migration script with **Python 3.11+**:
 
 ```bash
 python scripts/migrate-cliporax.py --source "/path/to/cliporax.db"
 python scripts/migrate-cliporax.py --source "/path/to/cliporax.db" --apply
 ```
 
-Omit `--source` to use the standard Cliporax installation. For a backup from another OS, specify `--source-platform windows`, `macos`, or `linux`. If the source has no device ID, choose a stable `--source-id` and reuse it on later runs. The script reports skipped records, including items marked sensitive, damaged or oversized payloads, and incompatible file paths. File references require the original files at their recorded paths. App settings, sync credentials, and plugin data stay in Cliporax. Use `--uclip` if the current CLI is outside your PATH.
+<details>
+<summary><strong>Archive format, backup restore & Cliporax migration options</strong></summary>
 
-## Run from source
+- **Plaintext archive**: `export` includes text, images, local file references, collections, pins, timestamps, and Trash—**keep the file private**. Remote file references from other devices are omitted.
+- **Safe import & restore**: Import preserves record IDs, skips already present or permanently deleted IDs, and rolls back completely on capacity or collection-name conflicts. To restore a pre-import backup, stop UClip and any headless sync service, move the current database and its SQLite sidecars (`-wal` / `-shm`) out of the library directory, and copy the backup file to `foundation.sqlite3`.
+- **Cliporax script flags**: Omit `--source` to read the default Cliporax installation. Use `--source-platform windows|macos|linux` for cross-OS backups, `--source-id <id>` (reused across runs) if the source lacks a device ID, and `--uclip <path>` if `uclip` is not on `PATH`. Sensitive, damaged, oversized, or path-incompatible entries are reported as skipped. Original files must exist at their recorded paths. App settings, sync credentials, and plugin data remain in Cliporax.
 
-Install Node.js, Rust, and the [Tauri build prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform, then run:
+</details>
+
+## Development & Packaging
+
+### Prerequisites & Run from Source
+
+Install **Node.js**, **Rust**, and the [Tauri build prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS:
 
 ```bash
 npm ci
 npm run tauri:dev
 ```
 
-Use `npm run dev` for the in-memory browser preview. The browser remembers only language and appearance preferences; reloading resets sample records.
+For a fast in-memory UI preview in the browser (persists only language and theme; reloads reset sample records):
 
-## Install locally on Linux
+```bash
+npm run dev
+```
 
-With the build prerequisites above, run `./scripts/install.sh` from a terminal in your Linux desktop session. The script builds UClip, installs it for your user without `sudo`, adds **UClip** to the applications menu, and starts it. Run it again after updating the source. Once the build is ready, the script closes the running copy of this installation and starts the newly installed build.
+### Local Linux User Install
 
-## Build installers
+From a terminal inside your Linux desktop session (with build prerequisites installed):
+
+```bash
+./scripts/install.sh
+```
+
+Builds UClip, installs it for your user without `sudo`, adds **UClip** to your applications menu, and starts it. Re-run after pulling updates to replace and restart the installed build cleanly.
+
+### Build Installers
 
 ```bash
 npm run package
 ```
 
-Build on the target operating system: Linux produces deb and AppImage packages, Windows produces an NSIS installer, and macOS produces app and dmg bundles.
+Build on the target OS: Linux produces `.deb` and `AppImage`, Windows produces an NSIS installer, and macOS produces `.app` and `.dmg`.
 
-The Windows installer reuses the system's WebView2 Evergreen Runtime and downloads it during setup if it is missing. The MSVC C runtime is statically linked into UClip. Run the setup executable from the `bundle/nsis` directory to install UClip.
+<details>
+<summary><strong>Platform packaging notes & GitHub Actions releases</strong></summary>
 
-Linux deb packages declare the GTK, WebKitGTK, and tray dependencies for the package manager. AppImage includes those libraries and still uses the host's glibc. Build Linux distribution packages on the oldest target distribution you support, using the packaging workflow's Ubuntu 22.04 build environment as a baseline. macOS app bundles use the system's WKWebView.
+- **Windows**: The NSIS setup (`bundle/nsis`) reuses the system WebView2 Evergreen Runtime (downloading it during setup if missing) and links the MSVC C runtime statically.
+- **Linux**: `.deb` packages declare GTK, WebKitGTK, and tray dependencies for the package manager. `AppImage` bundles those libraries while relying on host `glibc`—build distribution packages on the oldest target distro you support (CI baseline: Ubuntu 22.04).
+- **macOS**: App bundles use the system `WKWebView`.
+- **GitHub Actions packaging & preview releases**:
+  - From a clean, up-to-date `main`, run `npm run release -- <version> --package-only` to bump versions and build all five installers (Linux, Windows, Apple Silicon & Intel macOS) in **UClip CI**.
+  - Track progress with `npm run release:watch -- <version>` (add `--once` for a single check).
+  - Run `npm run release -- <version>` to publish a verified GitHub preview release (also works to promote a `--package-only` build). See the full [release procedure](AGENTS.md).
 
-## Build installers in GitHub Actions
-
-From a clean, up-to-date `main`, run `npm run release -- <version> --package-only` to bump the version and push the version commit to `main`. A single **UClip CI** run checks and builds installers for Linux, Windows, and both Apple Silicon and Intel Macs. Find the five installers in that run's artifacts.
-
-Use `npm run release:watch -- <version>` to follow packaging, or add `--once` for its current status. Run `npm run release -- <version>` to request a GitHub preview release. GitHub Actions tags and publishes the verified build even if the local command exits after pushing the request. The same command can publish a version previously built with `--package-only`. See the [release procedure](AGENTS.md).
+</details>

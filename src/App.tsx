@@ -1521,7 +1521,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   >
                     <span
                       className="row-leading"
-                      style={{ minInlineSize: `${String(total).length}ch` }}
+                      style={{ minInlineSize: `${Math.max(2, String(total).length)}ch` }}
                       aria-hidden="true"
                     >
                       <span className="row-numbers">
@@ -1535,7 +1535,12 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                           </span>
                         )}
                       </span>
-                      <Icon name={clip.type} size={12} />
+                    </span>
+                    <span
+                      className={`row-type-badge row-type-badge--${clip.type}`}
+                      aria-hidden="true"
+                    >
+                      <Icon name={clip.type} size={13} />
                     </span>
                     {clip.type === 'image' &&
                       (clip.image ? (
@@ -1731,7 +1736,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
             title={captureLabel}
             onClick={() => void saveCapture(!live.status?.policy.enabled)}
           >
-            <Icon name="copy" size={16} />
+            <span className="capture-dot" aria-hidden="true" />
+            <Icon name="copy" size={15} />
             <span aria-live="polite">{searching ? '…' : recordCount}</span>
           </button>
           <div className="footer-tools">
@@ -2440,9 +2446,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                 {(
                   [
                     ['capture', t('capture'), 'history'],
-                    ...(appearance.native
-                      ? ([['sync', t('sync_settings'), 'history']] as const)
-                      : []),
+                    ...(appearance.native ? ([['sync', t('sync_settings'), 'sync']] as const) : []),
                     ['desktop', t('desktop'), 'monitor'],
                     ['keyboard', t('shortcuts'), 'keyboard'],
                     ['appearance', t('appearance'), 'sun'],
@@ -2469,77 +2473,83 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   hidden={settingsWindow && settingsPage !== 'capture'}
                 >
                   <h3>{t('capture')}</h3>
-                  <label className="setting-row">
-                    {t('record_future_copies')}
-                    <input
-                      type="checkbox"
-                      checked={!!live.status?.policy.enabled}
-                      disabled={
-                        !live.status ||
-                        live.mutating ||
-                        (!live.status.available && !live.status.policy.enabled)
-                      }
-                      onChange={(event) => void saveCapture(event.target.checked)}
-                    />
-                  </label>
+                  <div className="settings-card">
+                    <label className="setting-row">
+                      {t('record_future_copies')}
+                      <input
+                        type="checkbox"
+                        checked={!!live.status?.policy.enabled}
+                        disabled={
+                          !live.status ||
+                          live.mutating ||
+                          (!live.status.available && !live.status.policy.enabled)
+                        }
+                        onChange={(event) => void saveCapture(event.target.checked)}
+                      />
+                    </label>
+                  </div>
                   <p className="settings-feedback">
                     {t(
                       'only_copies_made_after_enabling_capture_are_recorded_existing_clipboard_content_is_not_imported_unreliable_sources_are_marked_unknown',
                     )}
                   </p>
-                  <label className="policy-field">
-                    {t('exclude_regex_text_and_file_paths')}
-                    <input
-                      aria-label={t('exclude_regex')}
-                      value={policyPattern}
-                      maxLength={4096}
-                      onChange={(event) => setPolicyPattern(event.target.value)}
-                    />
-                  </label>
-                  <label className="policy-field">
-                    {t('maximum_records')}
-                    <input
-                      aria-label={t('maximum_records')}
-                      aria-describedby="history-tab-capacity-hint"
-                      type="number"
-                      min={1}
-                      max={MAX_HISTORY_ITEMS_PER_TAB}
-                      step={1}
-                      value={policyMax}
-                      onChange={(event) => {
-                        const { value, valueAsNumber } = event.currentTarget;
-                        if (value === '' || Number.isNaN(valueAsNumber)) {
-                          setPolicyMax('');
-                          setPolicyMaxAdjusted(false);
-                          return;
-                        }
-                        const clamped = Math.min(
-                          MAX_HISTORY_ITEMS_PER_TAB,
-                          Math.max(1, Math.trunc(valueAsNumber)),
-                        );
-                        setPolicyMax(clamped);
-                        setPolicyMaxAdjusted(clamped !== valueAsNumber);
-                      }}
-                    />
-                  </label>
-                  <p id="history-tab-capacity-hint" className="settings-feedback" role="status">
-                    {policyMaxAdjusted && policyMax !== ''
-                      ? t('history_tab_capacity_adjusted', {
-                          0: new Intl.NumberFormat(appearance.locale).format(policyMax),
-                        })
-                      : t('history_tab_capacity_hint', {
-                          0: new Intl.NumberFormat(appearance.locale).format(
+                  <div className="settings-card settings-card--padded">
+                    <label className="policy-field">
+                      {t('exclude_regex_text_and_file_paths')}
+                      <input
+                        aria-label={t('exclude_regex')}
+                        value={policyPattern}
+                        maxLength={4096}
+                        onChange={(event) => setPolicyPattern(event.target.value)}
+                      />
+                    </label>
+                    <label className="policy-field">
+                      {t('maximum_records')}
+                      <input
+                        aria-label={t('maximum_records')}
+                        aria-describedby="history-tab-capacity-hint"
+                        type="number"
+                        min={1}
+                        max={MAX_HISTORY_ITEMS_PER_TAB}
+                        step={1}
+                        value={policyMax}
+                        onChange={(event) => {
+                          const { value, valueAsNumber } = event.currentTarget;
+                          if (value === '' || Number.isNaN(valueAsNumber)) {
+                            setPolicyMax('');
+                            setPolicyMaxAdjusted(false);
+                            return;
+                          }
+                          const clamped = Math.min(
                             MAX_HISTORY_ITEMS_PER_TAB,
-                          ),
-                        })}
-                  </p>
-                  <button
-                    className="secondary-button"
-                    disabled={!live.status || live.mutating || policyMax === ''}
-                    onClick={() => void saveCapture(!!live.status?.policy.enabled, true)}
-                  >
-                    {t('save_capture_rules')}
-                  </button>
+                            Math.max(1, Math.trunc(valueAsNumber)),
+                          );
+                          setPolicyMax(clamped);
+                          setPolicyMaxAdjusted(clamped !== valueAsNumber);
+                        }}
+                      />
+                    </label>
+                    <p id="history-tab-capacity-hint" className="settings-feedback" role="status">
+                      {policyMaxAdjusted && policyMax !== ''
+                        ? t('history_tab_capacity_adjusted', {
+                            0: new Intl.NumberFormat(appearance.locale).format(policyMax),
+                          })
+                        : t('history_tab_capacity_hint', {
+                            0: new Intl.NumberFormat(appearance.locale).format(
+                              MAX_HISTORY_ITEMS_PER_TAB,
+                            ),
+                          })}
+                    </p>
+                    <div className="settings-card-actions">
+                      <button
+                        className="primary-button"
+                        disabled={!live.status || live.mutating || policyMax === ''}
+                        onClick={() => void saveCapture(!!live.status?.policy.enabled, true)}
+                      >
+                        {t('save_capture_rules')}
+                      </button>
+                    </div>
+                  </div>
                   <p className="settings-feedback">
                     {t('capture_payload_limits')}
                     {desktop.status?.shortcutAvailable
@@ -2554,77 +2564,85 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   hidden={settingsWindow && settingsPage !== 'desktop'}
                 >
                   <h3>{t('desktop')}</h3>
-                  <label className="setting-row">
-                    {t('keep_running_after_closing')}
-                    <input
-                      type="checkbox"
-                      checked={!!desktop.status?.preferences.closeToTray}
-                      disabled={!desktop.status || desktop.busy}
-                      onChange={(event) => void saveDesktop({ closeToTray: event.target.checked })}
-                    />
-                  </label>
-                  <label className="setting-row">
-                    {t('keep_window_visible')}
-                    <input
-                      type="checkbox"
-                      checked={!!desktop.status && !desktop.status.preferences.autoHide}
-                      disabled={!desktop.status || desktop.busy}
-                      onChange={(event) => void saveDesktop({ autoHide: !event.target.checked })}
-                    />
-                  </label>
-                  <label className="setting-row">
-                    {t('launch_at_login')}
-                    <input
-                      type="checkbox"
-                      checked={!!desktop.status?.autostartEnabled}
-                      disabled={
-                        !desktop.status || desktop.status.autostartEnabled === null || desktop.busy
-                      }
-                      onChange={(event) => {
-                        void desktop
-                          .autostart(event.target.checked)
-                          .then(() => setToast({ message: t('autostart_setting_applied') }))
-                          .catch((error) => setToast({ message: safeError(error).message }));
-                      }}
-                    />
-                  </label>
+                  <div className="settings-card">
+                    <label className="setting-row">
+                      {t('keep_running_after_closing')}
+                      <input
+                        type="checkbox"
+                        checked={!!desktop.status?.preferences.closeToTray}
+                        disabled={!desktop.status || desktop.busy}
+                        onChange={(event) =>
+                          void saveDesktop({ closeToTray: event.target.checked })
+                        }
+                      />
+                    </label>
+                    <label className="setting-row">
+                      {t('keep_window_visible')}
+                      <input
+                        type="checkbox"
+                        checked={!!desktop.status && !desktop.status.preferences.autoHide}
+                        disabled={!desktop.status || desktop.busy}
+                        onChange={(event) => void saveDesktop({ autoHide: !event.target.checked })}
+                      />
+                    </label>
+                    <label className="setting-row">
+                      {t('launch_at_login')}
+                      <input
+                        type="checkbox"
+                        checked={!!desktop.status?.autostartEnabled}
+                        disabled={
+                          !desktop.status ||
+                          desktop.status.autostartEnabled === null ||
+                          desktop.busy
+                        }
+                        onChange={(event) => {
+                          void desktop
+                            .autostart(event.target.checked)
+                            .then(() => setToast({ message: t('autostart_setting_applied') }))
+                            .catch((error) => setToast({ message: safeError(error).message }));
+                        }}
+                      />
+                    </label>
+                  </div>
                   <p className="settings-feedback">{t('window_pin_behavior')}</p>
-                  <label className="setting-row">
-                    {t('quick_paste_include_pinned')}
-                    <input
-                      id="quick-paste-include-pinned"
-                      type="checkbox"
-                      checked={quickPaste.snapshot?.preferences.includePinned ?? false}
-                      disabled={!quickPaste.snapshot || quickPaste.busy || desktop.busy}
-                      onChange={(event) => {
-                        const includePinned = event.target.checked;
-                        void windowAction(() => quickPaste.save({ includePinned }));
-                      }}
-                    />
-                  </label>
-                  <label className="setting-row" htmlFor="quick-paste-item-count">
-                    {t('quick_paste_item_count')}
-                    <select
-                      id="quick-paste-item-count"
-                      value={
-                        quickPaste.snapshot?.preferences.itemCount ?? QUICK_PASTE_DEFAULT_ITEMS
-                      }
-                      disabled={!quickPaste.snapshot || quickPaste.busy || desktop.busy}
-                      onChange={(event) => {
-                        const itemCount = Number(event.currentTarget.value);
-                        void windowAction(() => quickPaste.save({ itemCount }));
-                      }}
-                    >
-                      {Array.from(
-                        { length: QUICK_PASTE_MAX_ITEMS - QUICK_PASTE_MIN_ITEMS + 1 },
-                        (_, index) => QUICK_PASTE_MIN_ITEMS + index,
-                      ).map((count) => (
-                        <option key={count} value={count}>
-                          {count}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  <div className="settings-card">
+                    <label className="setting-row">
+                      {t('quick_paste_include_pinned')}
+                      <input
+                        id="quick-paste-include-pinned"
+                        type="checkbox"
+                        checked={quickPaste.snapshot?.preferences.includePinned ?? false}
+                        disabled={!quickPaste.snapshot || quickPaste.busy || desktop.busy}
+                        onChange={(event) => {
+                          const includePinned = event.target.checked;
+                          void windowAction(() => quickPaste.save({ includePinned }));
+                        }}
+                      />
+                    </label>
+                    <label className="setting-row" htmlFor="quick-paste-item-count">
+                      {t('quick_paste_item_count')}
+                      <select
+                        id="quick-paste-item-count"
+                        value={
+                          quickPaste.snapshot?.preferences.itemCount ?? QUICK_PASTE_DEFAULT_ITEMS
+                        }
+                        disabled={!quickPaste.snapshot || quickPaste.busy || desktop.busy}
+                        onChange={(event) => {
+                          const itemCount = Number(event.currentTarget.value);
+                          void windowAction(() => quickPaste.save({ itemCount }));
+                        }}
+                      >
+                        {Array.from(
+                          { length: QUICK_PASTE_MAX_ITEMS - QUICK_PASTE_MIN_ITEMS + 1 },
+                          (_, index) => QUICK_PASTE_MIN_ITEMS + index,
+                        ).map((count) => (
+                          <option key={count} value={count}>
+                            {count}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
                 </section>
               )}
               {appearance.native && (
@@ -2653,37 +2671,41 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                 <h3>{t('appearance')}</h3>
                 {appearance.native && canUseNativeTitlebar && (
                   <>
-                    <label className="setting-row">
-                      {t('use_system_title_bar')}
-                      <input
-                        type="checkbox"
-                        aria-label={t('use_system_title_bar')}
-                        checked={desktop.status?.preferences.nativeTitlebar ?? false}
-                        disabled={!desktop.status || desktop.busy}
-                        onChange={(event) =>
-                          void saveDesktop({ nativeTitlebar: event.target.checked })
-                        }
-                      />
-                    </label>
+                    <div className="settings-card">
+                      <label className="setting-row">
+                        {t('use_system_title_bar')}
+                        <input
+                          type="checkbox"
+                          aria-label={t('use_system_title_bar')}
+                          checked={desktop.status?.preferences.nativeTitlebar ?? false}
+                          disabled={!desktop.status || desktop.busy}
+                          onChange={(event) =>
+                            void saveDesktop({ nativeTitlebar: event.target.checked })
+                          }
+                        />
+                      </label>
+                    </div>
                     <p className="settings-feedback">{t('main_window_titlebar_hint')}</p>
                   </>
                 )}
                 {settingsWindow && hardwareAcceleration && (
                   <>
-                    <label className="setting-row">
-                      {t('hardware_acceleration')}
-                      <input
-                        id="hardware-acceleration"
-                        type="checkbox"
-                        aria-describedby="hardware-acceleration-hint"
-                        checked={hardwareAcceleration.enabled}
-                        disabled={desktop.busy}
-                        onChange={(event) => {
-                          const enabled = event.currentTarget.checked;
-                          void windowAction(() => desktop.saveHardwareAcceleration(enabled));
-                        }}
-                      />
-                    </label>
+                    <div className="settings-card">
+                      <label className="setting-row">
+                        {t('hardware_acceleration')}
+                        <input
+                          id="hardware-acceleration"
+                          type="checkbox"
+                          aria-describedby="hardware-acceleration-hint"
+                          checked={hardwareAcceleration.enabled}
+                          disabled={desktop.busy}
+                          onChange={(event) => {
+                            const enabled = event.currentTarget.checked;
+                            void windowAction(() => desktop.saveHardwareAcceleration(enabled));
+                          }}
+                        />
+                      </label>
+                    </div>
                     <p id="hardware-acceleration-hint" className="settings-feedback" role="status">
                       {t(
                         hardwareAcceleration.enabled === hardwareAcceleration.enabledAtStartup
@@ -2694,64 +2716,68 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   </>
                 )}
                 {settingsWindow && appearance.snapshot?.platform.os === 'macos' && (
-                  <div className="setting-row">
-                    <span>{t('hardware_acceleration')}</span>
-                    <span>{t('hardware_acceleration_system_managed')}</span>
+                  <div className="settings-card">
+                    <div className="setting-row">
+                      <span>{t('hardware_acceleration')}</span>
+                      <span>{t('hardware_acceleration_system_managed')}</span>
+                    </div>
                   </div>
                 )}
-                <label className="setting-row" htmlFor="language">
-                  {t('language')}
-                  <select
-                    id="language"
-                    value={appearance.language}
-                    disabled={
-                      appearance.saving ||
-                      appearance.loading ||
-                      (appearance.native && !appearance.snapshot)
-                    }
-                    onChange={(event) => void chooseLanguage(event.target.value as Language)}
-                  >
-                    <option value="system">{t('follow_system')}</option>
-                    <option value="zh-CN" lang="zh-CN">
-                      {t('simplified_chinese')}
-                    </option>
-                    <option value="en" lang="en">
-                      English
-                    </option>
-                  </select>
-                </label>
-                <label className="setting-row" htmlFor="theme">
-                  {t('theme')}
-                  <select
-                    id="theme"
-                    value={appearance.theme}
-                    disabled={
-                      appearance.saving ||
-                      appearance.loading ||
-                      (appearance.native && !appearance.snapshot)
-                    }
-                    onChange={(event) => void chooseTheme(event.target.value as Theme)}
-                  >
-                    <option value="system">{t('follow_system')}</option>
-                    <option value="light">{t('light')}</option>
-                    <option value="dark">{t('dark')}</option>
-                  </select>
-                </label>
-                <label className="setting-row">
-                  {t('show_search_by_default')}
-                  <input
-                    type="checkbox"
-                    id="show-search-by-default"
-                    checked={appearance.showSearchByDefault}
-                    disabled={
-                      appearance.saving ||
-                      (appearance.native && (appearance.loading || !appearance.snapshot))
-                    }
-                    onChange={(event) =>
-                      void appearance.saveShowSearchByDefault(event.target.checked)
-                    }
-                  />
-                </label>
+                <div className="settings-card">
+                  <label className="setting-row" htmlFor="language">
+                    {t('language')}
+                    <select
+                      id="language"
+                      value={appearance.language}
+                      disabled={
+                        appearance.saving ||
+                        appearance.loading ||
+                        (appearance.native && !appearance.snapshot)
+                      }
+                      onChange={(event) => void chooseLanguage(event.target.value as Language)}
+                    >
+                      <option value="system">{t('follow_system')}</option>
+                      <option value="zh-CN" lang="zh-CN">
+                        {t('simplified_chinese')}
+                      </option>
+                      <option value="en" lang="en">
+                        English
+                      </option>
+                    </select>
+                  </label>
+                  <label className="setting-row" htmlFor="theme">
+                    {t('theme')}
+                    <select
+                      id="theme"
+                      value={appearance.theme}
+                      disabled={
+                        appearance.saving ||
+                        appearance.loading ||
+                        (appearance.native && !appearance.snapshot)
+                      }
+                      onChange={(event) => void chooseTheme(event.target.value as Theme)}
+                    >
+                      <option value="system">{t('follow_system')}</option>
+                      <option value="light">{t('light')}</option>
+                      <option value="dark">{t('dark')}</option>
+                    </select>
+                  </label>
+                  <label className="setting-row">
+                    {t('show_search_by_default')}
+                    <input
+                      type="checkbox"
+                      id="show-search-by-default"
+                      checked={appearance.showSearchByDefault}
+                      disabled={
+                        appearance.saving ||
+                        (appearance.native && (appearance.loading || !appearance.snapshot))
+                      }
+                      onChange={(event) =>
+                        void appearance.saveShowSearchByDefault(event.target.checked)
+                      }
+                    />
+                  </label>
+                </div>
                 <p className="settings-feedback" role="status">
                   {appearance.saving
                     ? t('saving')
