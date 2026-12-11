@@ -107,11 +107,16 @@ export class HistoryViewport extends Component<Props, Metrics, Snapshot> {
   scrollToIndex(index: number) {
     const node = this.node;
     if (!node) return;
-    const { stride, lanes, ratio, logicalTop, rowHeight } = this.layout();
+    const height = this.state.height || node.clientHeight;
+    const { stride, lanes, ratio, logicalTop, rowHeight } = geometry(
+      this.props.total,
+      this.props.grid,
+      { ...this.state, top: node.scrollTop, height },
+    );
     const start = Math.floor(index / lanes) * stride;
     if (start < logicalTop) node.scrollTop = start / ratio;
-    else if (start + rowHeight > logicalTop + this.state.height)
-      node.scrollTop = (start + rowHeight - this.state.height) / ratio;
+    else if (start + rowHeight > logicalTop + height)
+      node.scrollTop = (start + rowHeight - height) / ratio;
     this.measure();
   }
 

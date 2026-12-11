@@ -5,9 +5,11 @@ import {
   QUICK_PASTE_MIN_ITEMS,
 } from '../generated/contracts';
 import {
+  CTRL_MODIFIER_MASK,
   SHIFT_MODIFIER_MASK,
   quickPasteDigitSlot,
-  resolveQuickPasteDigitAction,
+  quickPasteFinalKeyCollidesWithVi,
+  resolveQuickPasteSlot,
 } from './quickPaste';
 
 test('maps Digit1-9 and Numpad1-9 to 0-based quick paste slots and ignores 0 and non-digits', () => {
@@ -23,28 +25,53 @@ test('maps Digit1-9 and Numpad1-9 to 0-based quick paste slots and ignores 0 and
   }
 });
 
-test('routes plain digits and held panel modifiers to paste, and Shift+digits to pin', () => {
-  const ctrlMask = 1;
-  const ctrlShiftMask = 1 | SHIFT_MODIFIER_MASK;
+test('resolves slots for plain digits, Shift+digits, and held panel modifiers outside search', () => {
+  const ctrlShiftMask = CTRL_MODIFIER_MASK | SHIFT_MODIFIER_MASK;
   const altMask = 1 << 2;
 
-  expect(resolveQuickPasteDigitAction('Digit1', 0, ctrlMask)).toEqual({ slot: 0, action: 'paste' });
-  expect(resolveQuickPasteDigitAction('Digit5', ctrlMask, ctrlMask)).toEqual({
-    slot: 4,
-    action: 'paste',
-  });
-  expect(resolveQuickPasteDigitAction('Digit2', ctrlShiftMask, ctrlShiftMask)).toEqual({
-    slot: 1,
-    action: 'paste',
-  });
-  expect(resolveQuickPasteDigitAction('Digit1', SHIFT_MODIFIER_MASK, ctrlMask)).toEqual({
-    slot: 0,
-    action: 'pin',
-  });
-  expect(resolveQuickPasteDigitAction('Numpad5', SHIFT_MODIFIER_MASK, ctrlShiftMask)).toEqual({
-    slot: 4,
-    action: 'pin',
-  });
-  expect(resolveQuickPasteDigitAction('Digit3', altMask, ctrlMask)).toBeNull();
-  expect(resolveQuickPasteDigitAction('KeyV', SHIFT_MODIFIER_MASK, ctrlMask)).toBeNull();
+  expect(resolveQuickPasteSlot('Digit1', 0, CTRL_MODIFIER_MASK)).toBe(0);
+  expect(resolveQuickPasteSlot('Digit5', CTRL_MODIFIER_MASK, CTRL_MODIFIER_MASK)).toBe(4);
+  expect(resolveQuickPasteSlot('Digit2', ctrlShiftMask, ctrlShiftMask)).toBe(1);
+  expect(resolveQuickPasteSlot('Digit1', SHIFT_MODIFIER_MASK, CTRL_MODIFIER_MASK)).toBe(0);
+  expect(resolveQuickPasteSlot('Numpad5', SHIFT_MODIFIER_MASK, ctrlShiftMask)).toBe(4);
+  expect(resolveQuickPasteSlot('Digit3', altMask, CTRL_MODIFIER_MASK)).toBeNull();
+  expect(resolveQuickPasteSlot('KeyV', SHIFT_MODIFIER_MASK, CTRL_MODIFIER_MASK)).toBeNull();
+});
+
+test('resolves only exact Ctrl+digits inside search and leaves plain, Shift, Meta, and panel chords to typing', () => {
+  const ctrlShiftMask = CTRL_MODIFIER_MASK | SHIFT_MODIFIER_MASK;
+  const ctrlAltMask = CTRL_MODIFIER_MASK | (1 << 2);
+  const metaMask = 1 << 3;
+
+  expect(resolveQuickPasteSlot('Digit1', CTRL_MODIFIER_MASK, ctrlAltMask, true)).toBe(0);
+  expect(resolveQuickPasteSlot('Numpad4', CTRL_MODIFIER_MASK, ctrlShiftMask, true)).toBe(3);
+  expect(resolveQuickPasteSlot('Digit1', 0, CTRL_MODIFIER_MASK, true)).toBeNull();
+  expect(resolveQuickPasteSlot('Digit1', SHIFT_MODIFIER_MASK, CTRL_MODIFIER_MASK, true)).toBeNull();
+  expect(resolveQuickPasteSlot('Digit2', SHIFT_MODIFIER_MASK, CTRL_MODIFIER_MASK, true)).toBeNull();
+  expect(resolveQuickPasteSlot('Digit3', SHIFT_MODIFIER_MASK, CTRL_MODIFIER_MASK, true)).toBeNull();
+  expect(resolveQuickPasteSlot('Digit2', ctrlAltMask, ctrlAltMask, true)).toBeNull();
+  expect(resolveQuickPasteSlot('Digit2', ctrlShiftMask, ctrlShiftMask, true)).toBeNull();
+  expect(resolveQuickPasteSlot('Digit2', metaMask, metaMask, true)).toBeNull();
+  expect(resolveQuickPasteSlot('KeyV', CTRL_MODIFIER_MASK, CTRL_MODIFIER_MASK, true)).toBeNull();
+});
+
+test('flags bare vi-colliding final keys only when vi mode is enabled', () => {
+  for (const code of [
+    'KeyJ',
+    'KeyK',
+    'KeyG',
+    'KeyY',
+    'KeyP',
+    'KeyI',
+    'Slash',
+    'NumpadDivide',
+    'Enter',
+    'NumpadEnter',
+  ]) {
+    expect(quickPasteFinalKeyCollidesWithVi(code, true)).toBe(true);
+    expect(quickPasteFinalKeyCollidesWithVi(code, false)).toBe(false);
+  }
+  for (const code of ['KeyV', 'KeyD', 'F1', null, undefined]) {
+    expect(quickPasteFinalKeyCollidesWithVi(code, true)).toBe(false);
+  }
 });

@@ -589,6 +589,7 @@ pub struct QuickPasteSnapshot {
     pub quick_code: String,
     pub main_modifiers: u8,
     pub quick_modifiers: u8,
+    pub vi_mode: bool,
     pub error: Option<AppError>,
     pub result: Option<CopyResult>,
 }

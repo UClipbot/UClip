@@ -141,6 +141,8 @@ pub fn run() {
             quick_paste::search_quick_paste,
             quick_paste::select_quick_paste,
             quick_paste::pin_quick_paste_image,
+            quick_paste::edit_quick_paste,
+            quick_paste::take_pending_quick_paste_edit,
             quick_paste::expand_quick_paste,
             quick_paste::cancel_quick_paste,
             auxiliary_window::resize_auxiliary_corner,
@@ -278,6 +280,11 @@ pub fn run() {
                         .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?;
                     let _ = desktop::install_tray(&handle).await;
                     if let Ok(core) = &handle.state::<AppState>().core {
+                        if let Ok(keyboard) = core.keyboard_bindings().await {
+                            handle
+                                .state::<quick_paste::QuickPasteState>()
+                                .cache_keyboard_mode(&keyboard);
+                        }
                         if let Ok(prefs) = core.quick_paste_preferences().await {
                             let result = match prefs.shortcut.as_deref() {
                                 Some(_) if desktop::wayland() => {

@@ -49,6 +49,7 @@ def main():
     parser.add_argument('--manual-only',action='store_true',help='Isolated real manual text creation.')
     parser.add_argument('--titlebar-only',action='store_true',help='Isolated native/custom titlebar and window controls.')
     parser.add_argument('--settings-only',action='store_true',help='Independent settings window, IPC grants and integrated main chrome.')
+    parser.add_argument('--vi-mode-only', action='store_true', help='Main history Vi mode persistence, navigation, virtual jumps, actions and guards.')
     parser.add_argument('--hover-preview-only', action='store_true', help='Native preview close, reopen and main-window geometry changes.')
     parser.add_argument('--source-only',action='store_true',help='Real Google Chrome copy source attribution on isolated X11.')
     parser.add_argument('--desktop-defaults-only',action='store_true',help='Fresh desktop defaults and one-time OS autostart, with optional failure fixture.')
@@ -60,6 +61,8 @@ def main():
     parser.add_argument('--wayland-restrictions', action='store_true', help='Read-only/restricted capability checks in isolated native Wayland.')
     parser.add_argument('--clipboard-fixtures', action='store_true', help='Synthetic three-type and automatic paste checks; requires isolated-copy-paste.py.')
     args = parser.parse_args()
+    if args.vi_mode_only and os.environ.get('UCLIP_FIXTURE_DISPLAY') != '1':
+        parser.error('Run the Vi checks through scripts/isolated-copy-paste.py --vi-mode-only.')
     binary = str(Path(args.binary).resolve())
     if not Path(binary).is_file():
         raise RuntimeError('Build the desktop binary first.')
@@ -254,6 +257,17 @@ def main():
                     wait_for(lambda: execute('return !!document.querySelector("#history-search")'), 'graphics preference restart UI')
                     assert invoke('desktop_status')['value']['hardwareAcceleration'] == {'enabled': enabled, 'enabledAtStartup': enabled}
                     print('PASS hardware acceleration preference: scoped setting, both choices, restart pending and startup persistence.', flush=True)
+                    return
+                if args.vi_mode_only:
+                    from vi_mode_native_check import run_pre_restart, run_post_restart
+                    run_pre_restart(invoke, invoke_current, execute, execute_main, click, close_settings, wait_for)
+                    assert invoke('quit_app')['ok']
+                    wait_for(lambda: not owned_processes(), 'vi mode test process exits')
+                    try: request('DELETE', f'/session/{session}')
+                    except (OSError, RuntimeError): pass
+                    session = start()
+                    wait_for(lambda: execute('return !!document.querySelector(".history-scroll")'), 'vi mode restart UI')
+                    run_post_restart(invoke, invoke_current, execute, execute_main, click, close_settings, wait_for, env)
                     return
                 if args.source_only:
                     from source_native_check import run

@@ -2064,7 +2064,8 @@ kbd {
 }
 
 .quick-paste-items button:hover:enabled,
-.quick-paste-items button:focus-visible {
+.quick-paste-items button:focus-visible,
+.quick-paste-panel[data-vi-mode='true'] .quick-paste-items button:focus {
   border-color: var(--border-strong);
   background: var(--selected);
 }

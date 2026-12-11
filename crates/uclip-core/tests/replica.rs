@@ -126,7 +126,7 @@ fn remote_collection_deletion_keeps_unshared_records_in_active_local_history() {
         .unwrap();
     legacy
         .execute_batch(
-            "DROP TRIGGER replica_clips_UPDATE; ALTER TABLE clips DROP COLUMN note; ALTER TABLE quick_paste_preferences DROP COLUMN item_count; PRAGMA user_version=20;",
+            "DROP TRIGGER replica_clips_UPDATE; ALTER TABLE clips DROP COLUMN note; ALTER TABLE keyboard_bindings DROP COLUMN vi_mode; ALTER TABLE quick_paste_preferences DROP COLUMN item_count; PRAGMA user_version=20;",
         )
         .unwrap();
     drop(legacy);
@@ -931,6 +931,7 @@ fn make_legacy_schema(connection: &rusqlite::Connection, version: u32) {
          ALTER TABLE replica_heads DROP COLUMN changed_at;
          DROP TRIGGER replica_clips_UPDATE;
          ALTER TABLE clips DROP COLUMN note;
+         ALTER TABLE keyboard_bindings DROP COLUMN vi_mode;
          CREATE TRIGGER replica_clips_UPDATE AFTER UPDATE ON clips BEGIN SELECT 1; END;
          ALTER TABLE quick_paste_preferences DROP COLUMN item_count;",
         )

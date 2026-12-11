@@ -314,7 +314,7 @@ fn capacity_upgrade_replaces_the_old_default_and_preserves_other_preferences() {
             .unwrap();
         connection
             .execute_batch(
-                "DROP TRIGGER replica_clips_UPDATE; ALTER TABLE clips DROP COLUMN note; ALTER TABLE quick_paste_preferences DROP COLUMN item_count; PRAGMA user_version=18;",
+                "DROP TRIGGER replica_clips_UPDATE; ALTER TABLE clips DROP COLUMN note; ALTER TABLE keyboard_bindings DROP COLUMN vi_mode; ALTER TABLE quick_paste_preferences DROP COLUMN item_count; PRAGMA user_version=18;",
             )
             .unwrap();
         drop(connection);
@@ -369,6 +369,7 @@ fn local_payload_budget_evicts_old_captures_and_preserves_oversized_libraries_on
          VALUES('00000000-0000-4000-8000-000000000001','text','legacy overflow',X'',zeroblob(32),0,0,0);
          DROP TRIGGER replica_clips_UPDATE;
          ALTER TABLE clips DROP COLUMN note;
+         ALTER TABLE keyboard_bindings DROP COLUMN vi_mode;
          ALTER TABLE quick_paste_preferences DROP COLUMN item_count;
          PRAGMA user_version=20;",
     ).unwrap();
@@ -481,7 +482,7 @@ fn capture_default_upgrade_only_enables_untouched_policies_once() {
         common::remove_replica_schema(&connection);
         connection
             .execute_batch(
-                "ALTER TABLE clips DROP COLUMN note; ALTER TABLE settings DROP COLUMN show_search_by_default; DROP TABLE quick_paste_preferences; DROP TABLE auxiliary_window_sizes; PRAGMA user_version=10;",
+                "ALTER TABLE clips DROP COLUMN note; ALTER TABLE keyboard_bindings DROP COLUMN vi_mode; ALTER TABLE settings DROP COLUMN show_search_by_default; DROP TABLE quick_paste_preferences; DROP TABLE auxiliary_window_sizes; PRAGMA user_version=10;",
             )
             .unwrap();
         connection
@@ -1220,6 +1221,7 @@ fn image_blobs_migrate_out_of_clips_and_metadata_updates_never_rewrite_blobs() {
              UPDATE clip_changes SET ordinal=7 WHERE id=(SELECT id FROM clips LIMIT 1);
              DROP TRIGGER replica_clips_UPDATE;
              ALTER TABLE clips DROP COLUMN note;
+             ALTER TABLE keyboard_bindings DROP COLUMN vi_mode;
              PRAGMA user_version=22;",
         )
         .unwrap();
@@ -1511,7 +1513,7 @@ fn clip_notes_work_for_all_types_are_searchable_copied_and_survive_v23_migration
     let legacy = Connection::open(&path).unwrap();
     legacy
         .execute_batch(
-            "DROP TRIGGER replica_clips_UPDATE; ALTER TABLE clips DROP COLUMN note; PRAGMA user_version=23;",
+            "DROP TRIGGER replica_clips_UPDATE; ALTER TABLE clips DROP COLUMN note; ALTER TABLE keyboard_bindings DROP COLUMN vi_mode; PRAGMA user_version=23;",
         )
         .unwrap();
     drop(legacy);

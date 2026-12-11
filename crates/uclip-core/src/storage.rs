@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
 use crate::{AppError, ErrorCode, Language, SettingsSnapshot, Theme, UpdateSettings};
 
-pub const SCHEMA_VERSION: u32 = 24;
+pub const SCHEMA_VERSION: u32 = 25;
 pub(crate) const APPLICATION_ID: i64 = 0x434c4e58; // Stable database format ID (CLNX), independent of the product name.
 
 /// Owned by one dedicated worker. No Tauri handles or frontend state enter storage.
@@ -243,6 +243,12 @@ impl Storage {
             ))?;
             crate::replica::migrate_clip_note(&tx)?;
             tx.pragma_update(None, "user_version", 24)?;
+        }
+        if version < 25 {
+            tx.execute_batch(
+                "ALTER TABLE keyboard_bindings ADD COLUMN vi_mode INTEGER NOT NULL DEFAULT 0 CHECK(vi_mode IN (0,1));",
+            )?;
+            tx.pragma_update(None, "user_version", 25)?;
         }
         tx.commit()?;
         connection.pragma_update(None, "journal_mode", "WAL")?;

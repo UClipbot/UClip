@@ -642,6 +642,7 @@ export function useHistory(
     items,
     itemsByPosition,
     displayedScope,
+    snapshotKey: page?.key ?? '',
     hasSnapshot: !!page,
     // Rows for this visit remain usable while a newer history revision loads.
     rowsReady: !mutating && sameVisit,

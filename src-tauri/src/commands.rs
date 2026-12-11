@@ -982,6 +982,8 @@ pub async fn update_key_bindings(
         .map_err(Clone::clone)?
         .update_key_bindings(request)
         .await?;
+    app.state::<crate::quick_paste::QuickPasteState>()
+        .cache_keyboard_mode(&saved);
     let _ = app.emit("settings-changed", ());
     Ok(saved)
 }

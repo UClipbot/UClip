@@ -142,31 +142,36 @@ impl KeyBindings {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KeyboardSnapshot {
     pub bindings: KeyBindings,
+    pub vi_mode: bool,
     pub revision: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateKeyBindings {
     pub bindings: KeyBindings,
+    /// Omitted by older clients or standard binding saves to preserve the current vi mode.
+    #[serde(default)]
+    pub vi_mode: Option<bool>,
     pub expected_revision: String,
 }
 impl Storage {
     pub fn keyboard_bindings(&self) -> Result<KeyboardSnapshot, AppError> {
-        let (value, revision): (String, i64) = self.connection.query_row(
-            "SELECT value,revision FROM keyboard_bindings WHERE singleton=1",
+        let (value, vi_mode, revision): (String, i64, i64) = self.connection.query_row(
+            "SELECT value,vi_mode,revision FROM keyboard_bindings WHERE singleton=1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let bindings: KeyBindings =
             serde_json::from_str(&value).map_err(|_| AppError::new(ErrorCode::Storage))?;
         bindings
             .validate()
             .map_err(|_| AppError::new(ErrorCode::Storage))?;
-        if revision < 0 {
+        if revision < 0 || !matches!(vi_mode, 0 | 1) {
             return Err(AppError::new(ErrorCode::Storage));
         }
         Ok(KeyboardSnapshot {
             bindings,
+            vi_mode: vi_mode == 1,
             revision: revision.to_string(),
         })
     }
@@ -186,7 +191,13 @@ impl Storage {
         let value = serde_json::to_string(&request.bindings)
             .map_err(|_| AppError::new(ErrorCode::InvalidInput))?;
         let tx = self.connection.transaction()?;
-        if tx.execute("UPDATE keyboard_bindings SET value=?1,revision=revision+1 WHERE singleton=1 AND revision=?2",params![value,revision])?!=1 {return Err(AppError::new(ErrorCode::Conflict));}
+        if tx.execute(
+            "UPDATE keyboard_bindings SET value=?1,vi_mode=coalesce(?2,vi_mode),revision=revision+1 WHERE singleton=1 AND revision=?3",
+            params![value, request.vi_mode, revision],
+        )? != 1
+        {
+            return Err(AppError::new(ErrorCode::Conflict));
+        }
         tx.commit()?;
         self.keyboard_bindings()
     }

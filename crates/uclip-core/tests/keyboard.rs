@@ -10,17 +10,21 @@ fn keyboard_map_is_durable_revision_guarded_and_rejects_conflicts_and_reserved_e
     let mut s = Storage::open(&path).unwrap();
     let old = s.keyboard_bindings().unwrap();
     assert_eq!(old.bindings, KeyBindings::default());
+    assert!(!old.vi_mode);
     let mut bindings = old.bindings.clone();
     bindings.copy.primary = true;
     let saved = s
         .update_key_bindings(UpdateKeyBindings {
             bindings: bindings.clone(),
+            vi_mode: None,
             expected_revision: old.revision.clone(),
         })
         .unwrap();
+    assert!(!saved.vi_mode);
     assert_eq!(
         s.update_key_bindings(UpdateKeyBindings {
             bindings: bindings.clone(),
+            vi_mode: None,
             expected_revision: old.revision
         })
         .unwrap_err()
@@ -32,6 +36,7 @@ fn keyboard_map_is_durable_revision_guarded_and_rejects_conflicts_and_reserved_e
     assert_eq!(
         s.update_key_bindings(UpdateKeyBindings {
             bindings: duplicate,
+            vi_mode: None,
             expected_revision: saved.revision.clone()
         })
         .unwrap_err()
@@ -43,6 +48,7 @@ fn keyboard_map_is_durable_revision_guarded_and_rejects_conflicts_and_reserved_e
     assert_eq!(
         s.update_key_bindings(UpdateKeyBindings {
             bindings: reserved,
+            vi_mode: None,
             expected_revision: saved.revision.clone()
         })
         .unwrap_err()
@@ -55,6 +61,7 @@ fn keyboard_map_is_durable_revision_guarded_and_rejects_conflicts_and_reserved_e
     assert_eq!(
         s.update_key_bindings(UpdateKeyBindings {
             bindings: unmodified,
+            vi_mode: None,
             expected_revision: saved.revision.clone()
         })
         .unwrap_err()
@@ -66,6 +73,7 @@ fn keyboard_map_is_durable_revision_guarded_and_rejects_conflicts_and_reserved_e
     assert_eq!(
         s.update_key_bindings(UpdateKeyBindings {
             bindings: KeyBindings::default(),
+            vi_mode: None,
             expected_revision: saved.revision.clone()
         })
         .unwrap_err()
@@ -131,7 +139,7 @@ fn v11_search_shortcut_migrates_only_the_untouched_default() {
         let c = Connection::open(&path).unwrap();
         common::remove_replica_schema(&c);
         c.execute_batch(
-            "ALTER TABLE clips DROP COLUMN note; ALTER TABLE settings DROP COLUMN show_search_by_default; DROP TABLE quick_paste_preferences; DROP TABLE auxiliary_window_sizes; PRAGMA user_version=11;",
+            "ALTER TABLE keyboard_bindings DROP COLUMN vi_mode; ALTER TABLE clips DROP COLUMN note; ALTER TABLE settings DROP COLUMN show_search_by_default; DROP TABLE quick_paste_preferences; DROP TABLE auxiliary_window_sizes; PRAGMA user_version=11;",
         )
         .unwrap();
         c.execute(
@@ -149,7 +157,98 @@ fn v11_search_shortcut_migrates_only_the_untouched_default() {
         for _ in 0..2 {
             let snapshot = Storage::open(&path).unwrap().keyboard_bindings().unwrap();
             assert_eq!(snapshot.bindings, expected);
+            assert!(!snapshot.vi_mode);
             assert_eq!(snapshot.revision, revision.max(1).to_string());
         }
     }
+}
+
+#[test]
+fn vi_mode_defaults_off_migrates_old_databases_and_preserves_backwards_compatible_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vi-mode.sqlite3");
+    let mut storage = Storage::open(&path).unwrap();
+    let initial = storage.keyboard_bindings().unwrap();
+    assert!(!initial.vi_mode);
+
+    let mut custom = initial.bindings.clone();
+    custom.copy.primary = true;
+    let saved = storage
+        .update_key_bindings(UpdateKeyBindings {
+            bindings: custom.clone(),
+            vi_mode: None,
+            expected_revision: initial.revision,
+        })
+        .unwrap();
+    assert!(!saved.vi_mode);
+    drop(storage);
+
+    // Simulate a v24 database that predates keyboard_bindings.vi_mode.
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE keyboard_bindings DROP COLUMN vi_mode; PRAGMA user_version=24;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut migrated = Storage::open(&path).unwrap();
+    let after = migrated.keyboard_bindings().unwrap();
+    assert_eq!(after.bindings, custom);
+    assert!(!after.vi_mode);
+    assert_eq!(after.revision, saved.revision);
+
+    // Enable vi mode with revision guard.
+    let enabled = migrated
+        .update_key_bindings(UpdateKeyBindings {
+            bindings: after.bindings.clone(),
+            vi_mode: Some(true),
+            expected_revision: after.revision.clone(),
+        })
+        .unwrap();
+    assert!(enabled.vi_mode);
+    assert_eq!(enabled.bindings, custom);
+    assert_eq!(
+        migrated
+            .update_key_bindings(UpdateKeyBindings {
+                bindings: after.bindings,
+                vi_mode: Some(false),
+                expected_revision: after.revision,
+            })
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+
+    // Omitting viMode in JSON preserves the committed vi_mode value.
+    let legacy_request: UpdateKeyBindings = serde_json::from_value(serde_json::json!({
+        "bindings": KeyBindings::default(),
+        "expectedRevision": enabled.revision,
+    }))
+    .unwrap();
+    assert_eq!(legacy_request.vi_mode, None);
+    let restored_bindings = migrated.update_key_bindings(legacy_request).unwrap();
+    assert_eq!(restored_bindings.bindings, KeyBindings::default());
+    assert!(restored_bindings.vi_mode);
+
+    // Persists across reopen and can be disabled cleanly.
+    drop(migrated);
+    let mut reopened = Storage::open(&path).unwrap();
+    let loaded = reopened.keyboard_bindings().unwrap();
+    assert!(loaded.vi_mode);
+    let disabled = reopened
+        .update_key_bindings(UpdateKeyBindings {
+            bindings: loaded.bindings,
+            vi_mode: Some(false),
+            expected_revision: loaded.revision,
+        })
+        .unwrap();
+    assert!(!disabled.vi_mode);
+    drop(reopened);
+    assert!(
+        !Storage::open(&path)
+            .unwrap()
+            .keyboard_bindings()
+            .unwrap()
+            .vi_mode
+    );
 }

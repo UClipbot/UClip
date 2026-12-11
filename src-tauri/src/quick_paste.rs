@@ -10,18 +10,21 @@ use std::{
 use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, WebviewWindow, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use uclip_core::{
-    AppError, AuxiliaryWindow, ClipKind, CopyResult, ErrorCode, QuickPasteItem,
-    QuickPastePreferences, QuickPasteSettings, QuickPasteSlot, QuickPasteSnapshot,
+    AppError, AuxiliaryWindow, ClipKind, ClipVersion, CopyResult, ErrorCode, KeyboardSnapshot,
+    QuickPasteItem, QuickPastePreferences, QuickPasteSettings, QuickPasteSlot, QuickPasteSnapshot,
 };
 
 const LABEL: &str = "quick-paste";
 const CHANGED: &str = "quick-paste-changed";
+const EDIT_REQUESTED: &str = "quick-paste-edit-requested";
 static TRANSITION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Default)]
 pub struct QuickPasteState {
     settings: Mutex<Option<QuickPasteSettings>>,
     session: Mutex<Option<Session>>,
+    pending_edit: Mutex<Option<ClipVersion>>,
+    keyboard_mode: Mutex<(u64, bool)>,
     pressed: AtomicBool,
 }
 
@@ -88,6 +91,24 @@ impl QuickPasteState {
                 error,
             });
         }
+    }
+
+    pub fn cache_keyboard_mode(&self, keyboard: &KeyboardSnapshot) {
+        if let (Ok(revision), Ok(mut mode)) = (keyboard.revision.parse(), self.keyboard_mode.lock())
+        {
+            // Settings notifications can complete out of revision order.
+            if revision >= mode.0 {
+                *mode = (revision, keyboard.vi_mode);
+            }
+        }
+    }
+
+    fn vi_mode(&self) -> bool {
+        self.keyboard_mode.lock().is_ok_and(|mode| mode.1)
+    }
+
+    fn take_pending_edit(&self) -> Result<Option<ClipVersion>, AppError> {
+        Ok(self.pending_edit.lock().map_err(|_| unavailable())?.take())
     }
 }
 
@@ -412,6 +433,7 @@ async fn activate(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppE
             quick_code: final_key,
             main_modifiers: modifiers(main_binding),
             quick_modifiers: modifiers(shortcut),
+            vi_mode: state.vi_mode(),
             error: initial_error,
             result: None,
         },
@@ -752,6 +774,7 @@ pub async fn select_quick_paste(
     token: String,
     slot: usize,
     search: Option<u32>,
+    paste: Option<bool>,
 ) -> Result<CopyResult, AppError> {
     let app = window.app_handle();
     let clipboard = app
@@ -773,8 +796,13 @@ pub async fn select_quick_paste(
             .ok_or_else(target_lost)?;
         let item = session.slot(slot, search)?;
         let (id, revision) = (item.id.clone(), item.revision.clone());
+        let target = if paste.unwrap_or(true) {
+            session.target
+        } else {
+            None
+        };
         session.executing = true;
-        (id, revision, session.target, session.active.clone())
+        (id, revision, target, session.active.clone())
     };
     let result = clipboard
         .quick_paste(id, revision, target, active.clone())
@@ -902,9 +930,107 @@ pub async fn pin_quick_paste_image(
     }
 }
 
+#[tauri::command]
+pub async fn edit_quick_paste(
+    window: WebviewWindow,
+    token: String,
+    slot: usize,
+    search: Option<u32>,
+) -> Result<(), AppError> {
+    let _transition = TRANSITION.lock().await;
+    if !window.is_focused().unwrap_or(false) {
+        return Err(target_lost());
+    }
+    let app = window.app_handle();
+    let state = app.state::<QuickPasteState>();
+    let (version, active) = {
+        let mut sessions = state.session.lock().map_err(|_| unavailable())?;
+        let session = sessions
+            .as_mut()
+            .filter(|s| s.view.token == token && s.active.load(Ordering::Acquire))
+            .ok_or_else(target_lost)?;
+        let item = session.slot(slot, search)?;
+        if item.item.kind == ClipKind::Image {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        let version = ClipVersion {
+            id: item.id.clone(),
+            expected_revision: item.revision.clone(),
+        };
+        session.executing = true;
+        session.view.error = None;
+        (version, session.active.clone())
+    };
+    // Focus main first: an intermediate external focus transition can retarget paste.
+    let window_app = app.clone();
+    let shown = tauri::async_runtime::spawn_blocking({
+        let active = active.clone();
+        move || {
+            if !active.load(Ordering::Acquire) {
+                return Err(target_lost());
+            }
+            desktop::show(&window_app, false)
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err(unavailable()));
+    if let Err(error) = shown {
+        if !active.load(Ordering::Acquire) || error.code == ErrorCode::TargetLost {
+            let _ = close_locked(app, &token);
+            return Err(error);
+        }
+        if let Ok(mut sessions) = state.session.lock() {
+            if let Some(session) = sessions.as_mut().filter(|s| s.view.token == token) {
+                session.executing = false;
+                session.view.error = Some(error.clone());
+            }
+        }
+        notify(app);
+        return Err(error);
+    }
+    *state.pending_edit.lock().map_err(|_| unavailable())? = Some(version);
+    let closed = close_locked(app, &token);
+    let _ = app.emit_to("main", EDIT_REQUESTED, ());
+    closed
+}
+
+#[tauri::command]
+pub fn take_pending_quick_paste_edit(
+    window: WebviewWindow,
+) -> Result<Option<ClipVersion>, AppError> {
+    if window.label() != "main" {
+        return Err(AppError::new(ErrorCode::Restricted));
+    }
+    window
+        .app_handle()
+        .state::<QuickPasteState>()
+        .take_pending_edit()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_mode_cache_keeps_the_latest_saved_revision() {
+        let state = QuickPasteState::default();
+        let mut keyboard = KeyboardSnapshot {
+            bindings: uclip_core::KeyBindings::default(),
+            vi_mode: true,
+            revision: "2".into(),
+        };
+        state.cache_keyboard_mode(&keyboard);
+        assert!(state.vi_mode());
+
+        keyboard.vi_mode = false;
+        keyboard.revision = "1".into();
+        state.cache_keyboard_mode(&keyboard);
+        assert!(state.vi_mode());
+
+        keyboard.revision = "3".into();
+        state.cache_keyboard_mode(&keyboard);
+        assert!(!state.vi_mode());
+    }
 
     #[test]
     fn clamps_at_monitor_edges_including_negative_desktop_coordinates() {

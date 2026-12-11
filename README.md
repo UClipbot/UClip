@@ -44,7 +44,7 @@ UClip captures what you copy into a local SQLite library so you can search, orga
 - **Structured management**: Organize records with **Collections** (create, rename, move, or copy), **Pins & deduplication**, **Manual text snippets**, and **Trash** (restore, delete selected, or empty).
 
 ### Keyboard-first desktop workflow
-- **Searchable Quick Paste**: Open the compact Quick Paste panel, filter inline, or press <kbd>1</kbd>–<kbd>9</kbd> to paste recent items immediately.
+- **Searchable Quick Paste**: Open the compact Quick Paste panel, show search on demand, or press <kbd>1</kbd>–<kbd>9</kbd> to paste recent items immediately.
 - **Focus-free hover previews**: Hover over an item for 1.5 seconds to inspect text, images, or file paths and timestamps in a separate, resizable floating window without losing focus. Click to keep reading, or press <kbd>Esc</kbd> to dismiss.
 - **Pin images to desktop**: Pin images from full preview, hover preview, or Quick Paste as floating desktop reference windows.
 - **Refined desktop integration**: Customizable global and window shortcuts, system tray access, always-on-top and pin-on-blur modes, launch at login, light/dark themes, and optional system title bars on macOS and Linux.
@@ -93,7 +93,8 @@ Download prebuilt preview installers from [**GitHub Releases**](https://github.c
 | Go back, clear search, or hide window | <kbd>Esc</kbd> |
 
 ### Workflow Notes
-- **Quick Paste panel**: Configure global and window shortcuts in **Settings → Shortcuts**. Inside Quick Paste, type to search or press <kbd>1</kbd>–<kbd>9</kbd> to select a recent item (3–9 items configured in **Settings → Desktop → Items shown in Quick Paste**, default `5`). Press the main-window shortcut—or tap the panel shortcut's final non-digit key again—to expand to the main window. Enable **Settings → Desktop → Show pinned items in Quick Paste** to include pins.
+- **Quick Paste panel**: In **Settings → Shortcuts**, configure the main window and Quick Paste panel under **Global shortcuts**. Edit search, paste and navigation in the **Window shortcuts** group on the same page. In Quick Paste, press **1–9** to select a recent item (3–9 items, configured in **Settings → Desktop → Items shown in Quick Paste**, default 5). Use the main-window shortcut to expand the panel. You can also press the panel shortcut's final key again if it is a letter or another non-digit key. Search starts hidden. Click the search button or press **Ctrl+F** to show or hide it. On macOS, **⌘F** also works. Press **Enter** in the search box to paste the first match, **Ctrl+1–9** to paste a numbered result, or **Down** then **1–9** when a global shortcut uses that key. Focus an image row and press **Shift+Enter** to pin it to the desktop. To include pinned items, use **Settings → Desktop → Show pinned items in Quick Paste**.
+- **Vi mode**: Enable **History Vi mode** under **Settings → Shortcuts → Window shortcuts** for the main history list and Quick Paste. Use **j**/**k** to move, **gg**/**G** to jump to the first or last record, and **/** to focus search. **Esc** returns focus to the list and keeps the query. **yy** copies, **p** pastes, and **i** opens the record editor in the main window. In main history, use **dd** to move one selected record to Trash. If a vi key is also the Quick Paste shortcut’s final key, use the full shortcut to expand the panel.
 - **Context menu**: Right-click any record to view full content, pin, organize into collections, or delete.
 - **File references**: File records store paths rather than copies; the original files must still exist when reused.
 - **Search bar visibility**: Search and filters are visible by default and can be toggled in **Settings → Appearance**.

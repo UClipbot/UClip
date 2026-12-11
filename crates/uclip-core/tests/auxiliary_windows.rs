@@ -13,7 +13,7 @@ fn window_sizes_upgrade_from_v14_and_persist_independently() {
     let prior = Connection::open(&path).unwrap();
     common::remove_replica_schema(&prior);
     prior
-        .execute_batch("DROP TABLE auxiliary_window_sizes; ALTER TABLE quick_paste_preferences DROP COLUMN item_count; ALTER TABLE clips DROP COLUMN note; PRAGMA user_version=14;")
+        .execute_batch("DROP TABLE auxiliary_window_sizes; ALTER TABLE quick_paste_preferences DROP COLUMN item_count; ALTER TABLE clips DROP COLUMN note; ALTER TABLE keyboard_bindings DROP COLUMN vi_mode; PRAGMA user_version=14;")
         .unwrap();
     drop(prior);
 

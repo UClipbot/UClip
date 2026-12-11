@@ -96,7 +96,7 @@ fn upgrade_keeps_main_binding_and_persists_quick_settings() {
     let connection = Connection::open(&path).unwrap();
     common::remove_replica_schema(&connection);
     connection
-        .execute_batch("ALTER TABLE clips DROP COLUMN note; DROP TABLE quick_paste_preferences; DROP TABLE auxiliary_window_sizes; PRAGMA user_version=13;")
+        .execute_batch("ALTER TABLE clips DROP COLUMN note; ALTER TABLE keyboard_bindings DROP COLUMN vi_mode; DROP TABLE quick_paste_preferences; DROP TABLE auxiliary_window_sizes; PRAGMA user_version=13;")
         .unwrap();
     drop(connection);
 
@@ -166,7 +166,7 @@ fn v21_upgrade_adds_default_quick_paste_item_count_and_preserves_existing_prefer
     let connection = Connection::open(&path).unwrap();
     connection
         .execute_batch(
-            "DROP TRIGGER replica_clips_UPDATE; ALTER TABLE clips DROP COLUMN note; ALTER TABLE quick_paste_preferences DROP COLUMN item_count; PRAGMA user_version=21;",
+            "DROP TRIGGER replica_clips_UPDATE; ALTER TABLE clips DROP COLUMN note; ALTER TABLE keyboard_bindings DROP COLUMN vi_mode; ALTER TABLE quick_paste_preferences DROP COLUMN item_count; PRAGMA user_version=21;",
         )
         .unwrap();
     drop(connection);

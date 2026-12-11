@@ -3,15 +3,20 @@ import type { QuickPasteItem, QuickPasteSnapshot } from '../generated/contracts'
 import { t } from '../i18n';
 import { safeError } from '../platform/client';
 import {
+  CTRL_MODIFIER_MASK,
+  SHIFT_MODIFIER_MASK,
   cancelQuickPaste,
+  editQuickPaste,
   expandQuickPaste,
   onQuickPasteChanged,
   pinQuickPasteImage,
+  quickPasteFinalKeyCollidesWithVi,
   readQuickPaste,
-  resolveQuickPasteDigitAction,
+  resolveQuickPasteSlot,
   searchQuickPaste,
   selectQuickPaste,
 } from '../platform/quickPaste';
+import { decodeViHistoryKey, type ViPrefixState } from '../platform/keyboard';
 import { useAppearance } from '../platform/useAppearance';
 import { globalShortcutKeyCode } from '../platform/globalShortcut';
 import { WindowResizeGrip } from './WindowResizeGrip';
@@ -45,6 +50,10 @@ export function QuickPasteWindow() {
   } | null>(null);
   const [composing, setComposing] = useState(false);
   const nextRequest = useRef(0);
+  const composingRef = useRef(false);
+  const viPrefixRef = useRef<ViPrefixState>(null);
+  const pressedKeysRef = useRef<Set<string>>(new Set());
+  const main = useRef<HTMLElement>(null);
   const searchField = useRef<HTMLInputElement>(null);
   const searchToggle = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLOListElement>(null);
@@ -52,6 +61,7 @@ export function QuickPasteWindow() {
   const current = useRef(view);
   current.current = view;
   const os = appearance.snapshot?.platform.os;
+  const viMode = !!view?.viMode;
   const activeSearch = search && view?.token === search.token && !view.feedbackOnly ? search : null;
   const searchOpen = activeSearch !== null;
   const query = activeSearch?.query.trim();
@@ -59,6 +69,50 @@ export function QuickPasteWindow() {
   const items = query ? (found?.items ?? noItems) : (view?.items ?? noItems);
   const searchPending = !!query && !found;
   const loading = query ? searchPending : view?.loading;
+
+  function clearViPrefix() {
+    viPrefixRef.current = null;
+  }
+
+  function rowButtons(): HTMLButtonElement[] {
+    return list.current ? Array.from(list.current.querySelectorAll('button')) : [];
+  }
+
+  function focusedRowIndex(): number {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLButtonElement)) return -1;
+    return rowButtons().indexOf(active);
+  }
+
+  function focusRow(index: number) {
+    const buttons = rowButtons();
+    if (!buttons.length) {
+      main.current?.focus();
+      return;
+    }
+    const clamped = Math.max(0, Math.min(buttons.length - 1, index));
+    buttons[clamped]?.focus();
+  }
+
+  function canActivateSlot(session: QuickPasteSnapshot, slotIndex: number): boolean {
+    if (
+      session.token !== view?.token ||
+      acting.current ||
+      busy ||
+      session.result ||
+      session.feedbackOnly ||
+      loading ||
+      composingRef.current
+    )
+      return false;
+    if (searchOpen) {
+      const liveValue = searchField.current?.value.trim() ?? '';
+      if (activeSearch?.request !== nextRequest.current || liveValue !== (query ?? ''))
+        return false;
+      if (query && (found?.request !== activeSearch?.request || !!found?.error)) return false;
+    }
+    return !!items[slotIndex];
+  }
 
   useEffect(() => {
     document.body.classList.add('quick-paste-window');
@@ -71,6 +125,10 @@ export function QuickPasteWindow() {
         const next = await readQuickPaste();
         if (disposed || request !== generation) return;
         if (current.current?.token !== next?.token) {
+          if (next) main.current?.focus({ preventScroll: true });
+          clearViPrefix();
+          pressedKeysRef.current.clear();
+          composingRef.current = false;
           setError('');
           setSearch(null);
           setMatches(null);
@@ -125,20 +183,77 @@ export function QuickPasteWindow() {
     };
   }, [activeSearch, query, composing, view?.result]);
 
+  useEffect(() => {
+    const clearKeys = () => pressedKeysRef.current.clear();
+    const onKeyUp = (event: KeyboardEvent) => {
+      pressedKeysRef.current.delete(event.code || event.key);
+    };
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', clearKeys);
+    return () => {
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', clearKeys);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!viMode) {
+      clearViPrefix();
+      return;
+    }
+    const cancel = () => clearViPrefix();
+    window.addEventListener('pointerdown', cancel, true);
+    window.addEventListener('blur', cancel);
+    return () => {
+      window.removeEventListener('pointerdown', cancel, true);
+      window.removeEventListener('blur', cancel);
+    };
+  }, [viMode]);
+
+  useEffect(() => {
+    clearViPrefix();
+  }, [searchOpen, query]);
+
+  useEffect(() => {
+    if (
+      !viMode ||
+      !view ||
+      view.feedbackOnly ||
+      view.result ||
+      searchOpen ||
+      loading ||
+      !items.length
+    ) {
+      return;
+    }
+    const active = document.activeElement;
+    if (active === document.body || active === main.current) {
+      rowButtons()[0]?.focus({ preventScroll: true });
+    }
+  }, [viMode, view?.token, view?.feedbackOnly, view?.result, searchOpen, loading, items.length]);
+
   function closeSearch() {
+    clearViPrefix();
+    composingRef.current = false;
+    ++nextRequest.current;
     setSearch(null);
     setMatches(null);
     setComposing(false);
-    searchToggle.current?.focus();
+    if (viMode) main.current?.focus({ preventScroll: true });
+    else searchToggle.current?.focus();
   }
 
   function openSearch(token: string) {
-    if (searchField.current) {
-      searchField.current.focus();
-      searchField.current.select();
-    } else {
-      setSearch({ token, query: '', request: ++nextRequest.current });
-    }
+    clearViPrefix();
+    composingRef.current = false;
+    updateSearch(token, '');
+  }
+
+  function updateSearch(token: string, query: string) {
+    const request = ++nextRequest.current;
+    setError('');
+    setMatches(null);
+    setSearch({ token, query, request });
   }
 
   async function act(session: QuickPasteSnapshot, action: () => Promise<unknown>) {
@@ -159,6 +274,7 @@ export function QuickPasteWindow() {
   useEffect(() => {
     const handle = (event: KeyboardEvent) => {
       const session = current.current;
+      const typingInSearch = event.target === searchField.current;
       if (
         !session ||
         session.feedbackOnly ||
@@ -166,9 +282,16 @@ export function QuickPasteWindow() {
         !document.hasFocus() ||
         event.defaultPrevented ||
         event.isComposing ||
-        event.keyCode === 229
-      )
+        composingRef.current ||
+        event.keyCode === 229 ||
+        event.key === 'Process'
+      ) {
+        clearViPrefix();
         return;
+      }
+      const keyId = event.code || event.key;
+      const isRepeat = event.repeat && pressedKeysRef.current.has(keyId);
+      pressedKeysRef.current.add(keyId);
       const mask = modifiers(event);
       const keyCode = globalShortcutKeyCode(event, os);
       // A globally registered chord is handled by Rust. Some WebViews also deliver it locally.
@@ -176,65 +299,192 @@ export function QuickPasteWindow() {
         (keyCode === session.mainCode && mask === session.mainModifiers) ||
         (keyCode === session.quickCode && mask === session.quickModifiers)
       ) {
+        clearViPrefix();
         event.preventDefault();
         return;
       }
-      if (event.key.toLowerCase() === 'f' && (mask === 1 || (os === 'macos' && mask === 8))) {
+      if (
+        event.key.toLowerCase() === 'f' &&
+        (mask === CTRL_MODIFIER_MASK || (os === 'macos' && mask === 8))
+      ) {
+        clearViPrefix();
         event.preventDefault();
-        if (!event.repeat && !session.result && !busy) openSearch(session.token);
-        return;
-      }
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        if (!event.repeat) {
+        if (!isRepeat && !session.result && !busy) {
           if (searchOpen) closeSearch();
-          else void act(session, () => cancelQuickPaste(session.token));
+          else openSearch(session.token);
         }
         return;
       }
-      if (event.target === searchField.current) {
+      if (event.key === 'Escape') {
+        clearViPrefix();
+        event.preventDefault();
+        if (!isRepeat) {
+          if (session.result) {
+            void act(session, () => cancelQuickPaste(session.token));
+          } else if (viMode && typingInSearch) {
+            if (items.length > 0) focusRow(0);
+            else main.current?.focus();
+          } else if (searchOpen || event.target === searchField.current) {
+            closeSearch();
+          } else {
+            void act(session, () => cancelQuickPaste(session.token));
+          }
+        }
+        return;
+      }
+      const slot = resolveQuickPasteSlot(event.code, mask, session.quickModifiers, typingInSearch);
+      if (slot !== null) {
+        clearViPrefix();
+        event.preventDefault();
+        if (!isRepeat && canActivateSlot(session, slot)) {
+          void act(session, () => selectQuickPaste(session.token, slot, found?.request));
+        }
+        return;
+      }
+      if (typingInSearch) {
         if (mask === 0 && event.key === 'ArrowDown' && items.length) {
           event.preventDefault();
           list.current?.querySelector('button')?.focus();
         }
         if (mask === 0 && event.key === 'Enter') {
           event.preventDefault();
-          if (!event.repeat && !loading && !session.result && items.length) {
+          if (!isRepeat && canActivateSlot(session, 0)) {
             void act(session, () => selectQuickPaste(session.token, 0, found?.request));
           }
         }
         return;
       }
-      const digitAction = resolveQuickPasteDigitAction(event.code, mask, session.quickModifiers);
-      if (digitAction) {
-        event.preventDefault();
-        if (event.repeat || loading || session.result) return;
-        const item = items[digitAction.slot];
-        if (!item) return;
-        if (digitAction.action === 'pin') {
-          if (item.kind !== 'image') {
-            setError('quick_paste_pin_image_only');
-            return;
+      if (
+        mask === SHIFT_MODIFIER_MASK &&
+        event.key === 'Enter' &&
+        event.target instanceof HTMLButtonElement &&
+        list.current
+      ) {
+        const focusedSlot = Array.from(list.current.querySelectorAll('button')).indexOf(
+          event.target,
+        );
+        if (focusedSlot !== -1 && items[focusedSlot]?.kind === 'image') {
+          clearViPrefix();
+          event.preventDefault();
+          if (!isRepeat && canActivateSlot(session, focusedSlot)) {
+            void act(session, () => pinQuickPasteImage(session.token, focusedSlot, found?.request));
           }
-          void act(session, () =>
-            pinQuickPasteImage(session.token, digitAction.slot, found?.request),
-          );
-        } else {
-          void act(session, () =>
-            selectQuickPaste(session.token, digitAction.slot, found?.request),
-          );
+          return;
+        }
+      }
+      const target = event.target;
+      const inListContext =
+        target instanceof HTMLElement &&
+        !target.matches('input, textarea, select') &&
+        !target.isContentEditable &&
+        (target === main.current ||
+          target === document.body ||
+          target === list.current ||
+          (list.current !== null && list.current.contains(target) && target.tagName === 'BUTTON'));
+      if (viMode && inListContext && mask === 0 && event.key === 'Enter') {
+        clearViPrefix();
+        event.preventDefault();
+        const focusedSlot = Math.max(0, focusedRowIndex());
+        if (!isRepeat && canActivateSlot(session, focusedSlot)) {
+          void act(session, () => selectQuickPaste(session.token, focusedSlot, found?.request));
         }
         return;
       }
+      if (viMode) {
+        if (!inListContext || window.getSelection()?.isCollapsed === false || event.key === 'd') {
+          clearViPrefix();
+        } else {
+          const decoded = decodeViHistoryKey(
+            viPrefixRef.current,
+            {
+              key: event.key,
+              ctrlKey: event.ctrlKey,
+              metaKey: event.metaKey,
+              altKey: event.altKey,
+              repeat: isRepeat,
+              isComposing: event.isComposing,
+              keyCode: event.keyCode,
+            },
+            performance.now(),
+          );
+          viPrefixRef.current = decoded.state;
+          if (decoded.consumed) {
+            event.preventDefault();
+            if (decoded.action === 'search') {
+              if (!session.result && !busy) {
+                if (searchOpen) searchField.current?.focus();
+                else openSearch(session.token);
+              }
+            } else if (
+              decoded.action === 'down' ||
+              decoded.action === 'up' ||
+              decoded.action === 'top' ||
+              decoded.action === 'bottom'
+            ) {
+              if (!loading && !session.result && !busy && !found?.error && items.length > 0) {
+                const currentIdx = Math.max(0, focusedRowIndex());
+                if (decoded.action === 'down') {
+                  focusRow(currentIdx + 1);
+                } else if (decoded.action === 'up') {
+                  focusRow(currentIdx - 1);
+                } else if (decoded.action === 'top') {
+                  focusRow(0);
+                } else {
+                  focusRow(items.length - 1);
+                }
+              }
+            } else if (
+              decoded.action === 'paste' ||
+              decoded.action === 'yank' ||
+              decoded.action === 'edit'
+            ) {
+              const targetSlot = Math.max(0, focusedRowIndex());
+              if (canActivateSlot(session, targetSlot)) {
+                if (decoded.action === 'paste') {
+                  void act(session, () =>
+                    selectQuickPaste(session.token, targetSlot, found?.request, true),
+                  );
+                } else if (decoded.action === 'yank') {
+                  void act(session, () =>
+                    selectQuickPaste(session.token, targetSlot, found?.request, false),
+                  );
+                } else if (items[targetSlot]?.kind !== 'image') {
+                  void act(session, () =>
+                    editQuickPaste(session.token, targetSlot, found?.request),
+                  );
+                }
+              }
+            }
+            return;
+          }
+        }
+      }
       if (mask !== 0 && mask !== session.quickModifiers) return;
-      if (!searchOpen && keyCode === session.finalKey) {
+      if (
+        !searchOpen &&
+        keyCode === session.finalKey &&
+        !(mask === 0 && quickPasteFinalKeyCollidesWithVi(session.finalKey, viMode))
+      ) {
+        clearViPrefix();
         event.preventDefault();
         if (!event.repeat) void act(session, () => expandQuickPaste(session.token));
       }
     };
     window.addEventListener('keydown', handle);
     return () => window.removeEventListener('keydown', handle);
-  }, [os, items, found?.request, loading, searchOpen, busy]);
+  }, [
+    os,
+    view?.token,
+    items,
+    found?.request,
+    found?.error,
+    loading,
+    searchOpen,
+    activeSearch?.request,
+    busy,
+    query,
+    viMode,
+  ]);
 
   const warning = view?.result?.warning;
   const failure =
@@ -247,7 +497,13 @@ export function QuickPasteWindow() {
   const finalKey = view?.finalKey?.replace(/^Key/, '') ?? view?.mainShortcut ?? '';
   const feedbackOnly = view?.feedbackOnly ?? false;
   return (
-    <main className="quick-paste-panel" aria-label={t('quick_paste')}>
+    <main
+      ref={main}
+      tabIndex={-1}
+      className="quick-paste-panel"
+      data-vi-mode={viMode ? 'true' : undefined}
+      aria-label={t('quick_paste')}
+    >
       {!feedbackOnly && os && os !== 'macos' && <WindowResizeGrip os={os} onError={setError} />}
       {!feedbackOnly && os === 'windows' && <WindowResizeHandles os={os} onError={setError} />}
       <header className="quick-paste-header">
@@ -260,6 +516,7 @@ export function QuickPasteWindow() {
               className="icon-button"
               type="button"
               aria-label={t('search_history')}
+              aria-controls="quick-paste-search"
               aria-expanded={searchOpen}
               aria-keyshortcuts={os === 'macos' ? 'Control+F Meta+F' : 'Control+F'}
               title={`${t('search_history')} (${os === 'macos' ? '⌘F' : 'Ctrl+F'})`}
@@ -271,26 +528,35 @@ export function QuickPasteWindow() {
           </div>
         )}
       </header>
-      {activeSearch && (
-        <label className="search-box quick-paste-search">
+      {view && !feedbackOnly && (
+        <label
+          id="quick-paste-search"
+          className="search-box quick-paste-search"
+          hidden={!searchOpen}
+        >
           <Icon name="search" size={16} />
+          {/* WebKitGTK can stall the first Quick Paste action when mounting a search input. */}
           <input
             ref={searchField}
-            type="search"
+            type="text"
+            role="searchbox"
             aria-label={t('search_history')}
             placeholder={t('search_history_2')}
-            value={activeSearch.query}
+            value={activeSearch?.query ?? ''}
             readOnly={busy || !!result}
             onChange={(event) => {
-              setError('');
-              setSearch({
-                ...activeSearch,
-                query: event.target.value,
-                request: ++nextRequest.current,
-              });
+              if (activeSearch) updateSearch(view.token, event.target.value);
             }}
-            onCompositionStart={() => setComposing(true)}
-            onCompositionEnd={() => setComposing(false)}
+            onCompositionStart={() => {
+              clearViPrefix();
+              composingRef.current = true;
+              setComposing(true);
+            }}
+            onCompositionEnd={(event) => {
+              composingRef.current = false;
+              if (activeSearch) updateSearch(view.token, event.currentTarget.value);
+              setComposing(false);
+            }}
           />
         </label>
       )}
@@ -300,10 +566,13 @@ export function QuickPasteWindow() {
             <li key={index}>
               <button
                 type="button"
+                aria-keyshortcuts={item.kind === 'image' ? 'Shift+Enter' : undefined}
                 disabled={busy || !!result}
-                onClick={() =>
-                  void act(view, () => selectQuickPaste(view.token, index, found?.request))
-                }
+                onClick={() => {
+                  if (canActivateSlot(view, index)) {
+                    void act(view, () => selectQuickPaste(view.token, index, found?.request));
+                  }
+                }}
               >
                 <kbd>{index + 1}</kbd>
                 {item.thumbnail ? (
@@ -362,10 +631,16 @@ export function QuickPasteWindow() {
       {view && !feedbackOnly && (
         <footer className="quick-paste-footer">
           <span>
-            {t('quick_paste_open_main_0', { 0: searchOpen ? view.mainShortcut : finalKey })}
+            {t('quick_paste_open_main_0', {
+              0:
+                searchOpen || quickPasteFinalKeyCollidesWithVi(view.finalKey, viMode)
+                  ? view.mainShortcut
+                  : finalKey,
+            })}
           </span>
+          {searchOpen && items.length > 0 && <span>{t('quick_paste_ctrl_paste')}</span>}
           {items.some((item) => item.kind === 'image') && <span>{t('quick_paste_shift_pin')}</span>}
-          <span>{t('quick_paste_esc_close')}</span>
+          <span>{t(searchOpen && viMode ? 'quick_paste_vi_esc' : 'quick_paste_esc_close')}</span>
         </footer>
       )}
     </main>

@@ -1,5 +1,5 @@
 import { t } from '../i18n';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { KeyBindings, KeyboardSnapshot, UpdateKeyBindings } from '../generated/contracts';
 import { DEFAULT_KEYS, bindingError, formatKey, keyLabels } from '../platform/keyboard';
 import { safeError } from '../platform/client';
@@ -18,9 +18,15 @@ export function KeyboardSettings({
   const [draft, setDraft] = useState<KeyBindings>(DEFAULT_KEYS);
   const [recording, setRecording] = useState<keyof KeyBindings | null>(null);
   const [feedback, setFeedback] = useState('');
+  const committedBindings = useRef('');
+  const bindingsKey = snapshot ? JSON.stringify(snapshot.bindings) : '';
   useEffect(() => {
-    if (snapshot) setDraft(snapshot.bindings);
-  }, [snapshot?.revision]);
+    if (!snapshot) return;
+    if (committedBindings.current !== bindingsKey) {
+      committedBindings.current = bindingsKey;
+      setDraft(snapshot.bindings);
+    }
+  }, [snapshot, bindingsKey]);
   const error = bindingError(draft);
   return (
     <section className="settings-section" aria-labelledby="window-shortcuts-heading">
@@ -31,6 +37,35 @@ export function KeyboardSettings({
         )}
       </p>
       <div className="settings-card">
+        <label className="setting-row" htmlFor="history-vi-mode">
+          <span>{t('history_vi_mode')}</span>
+          <input
+            id="history-vi-mode"
+            data-testid="history-vi-mode"
+            type="checkbox"
+            aria-describedby="history-vi-mode-hint"
+            checked={!!snapshot?.viMode}
+            disabled={!snapshot || busy}
+            onChange={(event) => {
+              if (!snapshot || busy) return;
+              const viMode = event.target.checked;
+              setRecording(null);
+              setFeedback('');
+              void save({
+                bindings: snapshot.bindings,
+                viMode,
+                expectedRevision: snapshot.revision,
+              })
+                .then(() =>
+                  setFeedback(viMode ? 'history_vi_mode_enabled' : 'history_vi_mode_disabled'),
+                )
+                .catch((failure) => setFeedback(safeError(failure).message));
+            }}
+          />
+        </label>
+        <p id="history-vi-mode-hint" className="settings-feedback">
+          {t('history_vi_mode_hint')}
+        </p>
         {(Object.keys(keyLabels) as (keyof KeyBindings)[]).map((action) => (
           <div className="setting-row" key={action}>
             <span>{t(keyLabels[action])}</span>
@@ -99,7 +134,7 @@ export function KeyboardSettings({
           disabled={!snapshot || busy || !!error || !!recording}
           onClick={() => {
             if (snapshot)
-              void save({ bindings: draft, expectedRevision: snapshot.revision })
+              void save({ bindings: draft, viMode: null, expectedRevision: snapshot.revision })
                 .then(() => setFeedback('window_shortcuts_saved'))
                 .catch((error) => setFeedback(safeError(error).message));
           }}

@@ -10,9 +10,13 @@ export type KeyChord = { code: string, primary: boolean, alt: boolean, shift: bo
 
 export type KeyBindings = { search: KeyChord, settings: KeyChord, copy: KeyChord, preview: KeyChord, remove: KeyChord, up: KeyChord, down: KeyChord, dismiss: KeyChord, };
 
-export type KeyboardSnapshot = { bindings: KeyBindings, revision: string, };
+export type KeyboardSnapshot = { bindings: KeyBindings, viMode: boolean, revision: string, };
 
-export type UpdateKeyBindings = { bindings: KeyBindings, expectedRevision: string, };
+export type UpdateKeyBindings = { bindings: KeyBindings,
+/**
+ * Omitted by older clients or standard binding saves to preserve the current vi mode.
+ */
+viMode: boolean | null, expectedRevision: string, };
 
 export type DesktopPreferences = { closeToTray: boolean, autoHide: boolean, nativeTitlebar: boolean, shortcut: string, revision: string, };
 
@@ -30,7 +34,7 @@ export type QuickPasteSettings = { preferences: QuickPastePreferences, available
 
 export type QuickPasteItem = { kind: ClipKind, text: string, fileCount: number | null, thumbnail: string | null, originalPosition: number | null, };
 
-export type QuickPasteSnapshot = { token: string, items: Array<QuickPasteItem>, loading: boolean, copyOnly: boolean, feedbackOnly: boolean, finalKey: string | null, mainShortcut: string, mainCode: string, quickCode: string, mainModifiers: number, quickModifiers: number, error: AppError | null, result: CopyResult | null, };
+export type QuickPasteSnapshot = { token: string, items: Array<QuickPasteItem>, loading: boolean, copyOnly: boolean, feedbackOnly: boolean, finalKey: string | null, mainShortcut: string, mainCode: string, quickCode: string, mainModifiers: number, quickModifiers: number, viMode: boolean, error: AppError | null, result: CopyResult | null, };
 
 export type ChangeClipDeletion = { id: string, expectedRevision: string, deleted: boolean, };
 

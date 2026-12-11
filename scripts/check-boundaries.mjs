@@ -15,6 +15,7 @@ const quickSessionCommands = [
   'search_quick_paste',
   'select_quick_paste',
   'pin_quick_paste_image',
+  'edit_quick_paste',
   'expand_quick_paste',
   'cancel_quick_paste',
 ];

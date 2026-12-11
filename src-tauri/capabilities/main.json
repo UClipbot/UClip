@@ -40,6 +40,7 @@
     "allow-update-desktop-preferences",
     "allow-quick-paste-settings",
     "allow-update-quick-paste-settings",
+    "allow-take-pending-quick-paste-edit",
     "allow-set-autostart",
     "allow-set-desktop-interaction",
     "allow-hide-main-window",

@@ -1,10 +1,24 @@
 import { t, formatHistoryTime, getLocale } from './i18n';
 import { selectionRange } from './platform/selection';
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import {
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+} from 'react';
 import { WindowResizeGrip } from './components/WindowResizeGrip';
 import { WindowResizeHandles } from './components/WindowResizeHandles';
 import { GlobalShortcutSettings } from './components/GlobalShortcutSettings';
-import { onQuickPasteUnavailable, quickPasteDigitSlot } from './platform/quickPaste';
+import {
+  onQuickPasteEditRequested,
+  onQuickPasteUnavailable,
+  quickPasteDigitSlot,
+  takePendingQuickPasteEdit,
+} from './platform/quickPaste';
+import type { ClipVersion } from './generated/contracts';
 import { Icon } from './components/Icon';
 import { Modal } from './components/Modal';
 import { ActionMenu } from './components/ActionMenu';
@@ -32,10 +46,17 @@ import { HistoryViewport } from './components/HistoryViewport';
 import { HoverPreview } from './components/HoverPreview';
 import {
   DEFAULT_KEYS,
-  matchesKey,
+  clampHistoryIndex,
+  decodeViHistoryKey,
   formatKey,
+  isViHistoryFocusTarget,
+  matchesKey,
+  resolvePendingHistoryTarget,
   type HistoryKeyAction,
   type HistoryKeymap,
+  type PendingHistoryFocus,
+  type PendingHistoryTarget,
+  type ViPrefixState,
 } from './platform/keyboard';
 import { useDesktop } from './platform/useDesktop';
 import { useQuickPastePreferences } from './platform/useQuickPastePreferences';
@@ -106,6 +127,14 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const [preview, setPreview] = useState<{ id: string; focus: HTMLElement | null } | null>(null);
   const [menu, setMenu] = useState<Menu | null>(null);
   const [modal, setModal] = useState<AppModal | null>(null);
+  const previewRef = useRef(preview);
+  previewRef.current = preview;
+  const menuRef = useRef(menu);
+  menuRef.current = menu;
+  const modalRef = useRef<AppModal | null>(modal);
+  modalRef.current = modal;
+  const searchQueryRef = useRef(searchQuery);
+  searchQueryRef.current = searchQuery;
   const [settingsPage, setSettingsPage] = useState('capture');
   const [collectionName, setCollectionName] = useState('');
   const [editingCollection, setEditingCollection] = useState<CollectionItem | null>(null);
@@ -115,7 +144,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     mode: TransferMode;
     completed: number;
   } | null>(null);
-  const [editingClip, setEditingClip] = useState<Clip | null>(null);
+  const [editingClip, setEditingClip] = useState<ClipVersion | null>(null);
   const [noteClip, setNoteClip] = useState<Clip | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
   const [noteError, setNoteError] = useState('');
@@ -131,6 +160,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const settingsWindow =
     appearance.native && new URLSearchParams(window.location.search).get('window') === 'settings';
   const desktop = useDesktop(appearance.native, !!(modal || menu || preview), !settingsWindow);
+  const viMode = appearance.native && !settingsWindow && !!desktop.status?.keyboard.viMode;
+  const desktopReady = !appearance.native || !!desktop.status || !!desktop.error;
   const hardwareAcceleration = desktop.status?.hardwareAcceleration;
   const quickPaste = useQuickPastePreferences(settingsWindow);
   const canUseNativeTitlebar = windowFrame?.canUseNativeTitlebar ?? true;
@@ -172,6 +203,13 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const search = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const viewport = useRef<HistoryViewport>(null);
+  const viPrefixRef = useRef<ViPrefixState>(null);
+  const [pendingTarget, setPendingTargetState] = useState<PendingHistoryTarget | null>(null);
+  const pendingTargetRef = useRef<PendingHistoryTarget | null>(null);
+  const pendingRowFocusRef = useRef<{ index: number; id: string; scope: string } | null>(null);
+  const transferringToListRef = useRef(false);
+  const explicitSearchFocusRef = useRef(false);
+  const wasHiddenRef = useRef(false);
   const nativeCollectionId =
     appearance.native && view.startsWith('collection:') ? view.slice(11) : null;
   const live = useHistory(
@@ -235,7 +273,23 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   }, [result.items, result.pending, result.error, selectedId]);
   const selectionQuery = JSON.stringify([query, regex, type, view, oldest]);
   const selectionScope = JSON.stringify([selectionQuery, live.revision]);
+  const currentSnapshotKey = appearance.native
+    ? `${live.snapshotKey}:${live.partial ? '1' : '0'}`
+    : selectionScope;
   currentSelectionScope.current = selectionScope;
+  function clearViPrefix() {
+    viPrefixRef.current = null;
+  }
+  function setPendingTarget(next: PendingHistoryTarget | null) {
+    pendingTargetRef.current = next;
+    setPendingTargetState(next);
+  }
+  function clearPendingTarget() {
+    pendingRowFocusRef.current = null;
+    if (!pendingTargetRef.current) return;
+    pendingTargetRef.current = null;
+    setPendingTargetState(null);
+  }
   const replaceSelection = (entries: SelectionEntry[]) =>
     setSelection({ scope: selectionScope, query: selectionQuery, entries });
   useEffect(() => {
@@ -269,6 +323,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const selectedIds = new Set(selectedClips.map(({ id }) => id));
   function selectClip(id: string, extend = false, toggle = false) {
     if (!ready || batchLock.current) return;
+    clearPendingTarget();
     const index = positions.get(id);
     if (index === undefined) return;
     setSelectedId(id);
@@ -312,6 +367,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   }
   function clearSelection() {
     if (batchLock.current) return;
+    clearPendingTarget();
     replaceSelection([]);
     anchorIndex.current = null;
   }
@@ -733,15 +789,21 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       void windowAction(desktop.close);
       return;
     }
+    modalRef.current = null;
     setModal(null);
     requestAnimationFrame(() => {
       const previous = modalFocus.current;
-      (previous?.getClientRects().length ? previous : list.current)?.focus({
+      (previous && previous !== document.body && previous.getClientRects().length
+        ? previous
+        : list.current
+      )?.focus({
         preventScroll: true,
       });
     });
   }
   function openModal(next: AppModal) {
+    clearViPrefix();
+    clearPendingTarget();
     if (next === 'settings' && appearance.native && !settingsWindow) {
       setMenu(null);
       void desktop.openSettings().catch((error) => setToast({ message: safeError(error).message }));
@@ -749,7 +811,29 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     }
     modalFocus.current = menu?.anchor ?? (document.activeElement as HTMLElement);
     setMenu(null);
+    modalRef.current = next;
     setModal(next);
+  }
+  function canEditClip(clip: Clip | undefined): clip is Clip & { revision: string } {
+    return !!(
+      appearance.native &&
+      ready &&
+      !live.mutating &&
+      !batchLock.current &&
+      !copying.current &&
+      !pendingTargetRef.current &&
+      selectedClips.length <= 1 &&
+      view !== 'trash' &&
+      clip &&
+      !clip.deleted &&
+      clip.type !== 'image' &&
+      clip.revision
+    );
+  }
+  function openClipEditor(clip: Clip | undefined) {
+    if (!canEditClip(clip)) return;
+    setEditingClip({ id: clip.id, expectedRevision: clip.revision });
+    openModal('edit');
   }
   function openCollectionEditor(collection: CollectionItem | null) {
     setEditingCollection(collection);
@@ -936,10 +1020,83 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     setQuery('');
     setRegex(false);
   }
+  function findRowMain(index: number, id: string) {
+    const article = list.current?.querySelector<HTMLElement>(`[data-history-index="${index}"]`);
+    if (!article || article.dataset.clipId !== id) return null;
+    return article.querySelector<HTMLElement>('[data-row-main]');
+  }
+  function focusRowOrList(index: number, id: string, focusMode: PendingHistoryFocus) {
+    if (focusMode !== 'row') return;
+    const row = findRowMain(index, id);
+    if (row) {
+      pendingRowFocusRef.current = null;
+      row.focus({ preventScroll: true });
+      return;
+    }
+    pendingRowFocusRef.current = { index, id, scope: selectionScope };
+    transferringToListRef.current = true;
+    list.current?.focus({ preventScroll: true });
+    transferringToListRef.current = false;
+  }
+  function navigateToIndex(
+    rawIndex: number,
+    {
+      extend = false,
+      focusMode = 'list',
+    }: { extend?: boolean; focusMode?: PendingHistoryFocus } = {},
+  ) {
+    if (!ready || !total || batchLock.current) return;
+    const nextIndex = clampHistoryIndex(rawIndex, total);
+    if (nextIndex < 0) return;
+    const next = itemsByPosition.get(nextIndex);
+    if (next) {
+      clearPendingTarget();
+      viewport.current?.scrollToIndex(nextIndex);
+      selectClip(next.id, extend);
+      focusRowOrList(nextIndex, next.id, focusMode);
+      return;
+    }
+    if (extend || !viMode) {
+      viewport.current?.scrollToIndex(nextIndex);
+      return;
+    }
+    const effectiveFocusMode: PendingHistoryFocus =
+      focusMode === 'row' || pendingTargetRef.current?.focusMode === 'row' ? 'row' : focusMode;
+    setPendingTarget({
+      index: nextIndex,
+      scope: selectionScope,
+      snapshotKey: currentSnapshotKey,
+      focusMode: effectiveFocusMode,
+    });
+    if (effectiveFocusMode === 'row' && document.activeElement !== list.current) {
+      transferringToListRef.current = true;
+      list.current?.focus({ preventScroll: true });
+      transferringToListRef.current = false;
+    }
+    viewport.current?.scrollToIndex(nextIndex);
+  }
   function toggleSearch() {
+    clearViPrefix();
+    clearPendingTarget();
     setPreview(null);
-    if (searchVisible) setQuery('');
+    if (searchVisible) {
+      explicitSearchFocusRef.current = false;
+      setQuery('');
+    } else {
+      explicitSearchFocusRef.current = true;
+    }
     setSearchOverride(!searchVisible);
+  }
+  function openOrFocusSearch() {
+    clearViPrefix();
+    clearPendingTarget();
+    setPreview(null);
+    if (searchVisible) {
+      search.current?.focus({ preventScroll: true });
+      return;
+    }
+    explicitSearchFocusRef.current = true;
+    setSearchOverride(true);
   }
 
   useEffect(() => {
@@ -947,9 +1104,206 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   }, [appearance.showSearchByDefault]);
   useEffect(() => {
     if (!searchVisible) setQuery('');
-    if (!settingsWindow && !modal && !preview && !menu)
-      (searchVisible ? search.current : list.current)?.focus({ preventScroll: true });
-  }, [searchVisible, settingsWindow]);
+    if (settingsWindow || modalRef.current || previewRef.current || menuRef.current) return;
+    if (searchVisible) {
+      if (explicitSearchFocusRef.current) {
+        explicitSearchFocusRef.current = false;
+        search.current?.focus({ preventScroll: true });
+        return;
+      }
+      if (!desktopReady) return;
+      if (viMode) {
+        if (!isViHistoryFocusTarget(document.activeElement, list.current)) {
+          list.current?.focus({ preventScroll: true });
+        }
+        return;
+      }
+      search.current?.focus({ preventScroll: true });
+      return;
+    }
+    list.current?.focus({ preventScroll: true });
+  }, [searchVisible, settingsWindow, desktopReady, viMode]);
+  const openQuickPasteEditor = useEffectEvent((clip: ClipVersion) => {
+    if (modalRef.current) {
+      setToast({ message: t('quick_paste_unavailable') });
+      return;
+    }
+    setPreview(null);
+    setEditingClip(clip);
+    openModal('edit');
+    modalFocus.current = list.current;
+  });
+  useEffect(() => {
+    if (!appearance.native || settingsWindow) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const consumePendingEdit = () => {
+      void takePendingQuickPasteEdit().then(
+        (pending) => {
+          if (disposed || !pending) return;
+          openQuickPasteEditor(pending);
+        },
+        () => {},
+      );
+    };
+    void onQuickPasteEditRequested(consumePendingEdit).then(
+      (stop) => {
+        if (disposed) stop();
+        else {
+          unlisten = stop;
+          consumePendingEdit();
+        }
+      },
+      () => consumePendingEdit(),
+    );
+    window.addEventListener('focus', consumePendingEdit);
+    return () => {
+      disposed = true;
+      window.removeEventListener('focus', consumePendingEdit);
+      unlisten?.();
+    };
+  }, [appearance.native, settingsWindow]);
+
+  useEffect(() => {
+    if (!viMode || settingsWindow) return;
+    const focusHistoryOnWake = () => {
+      if (modalRef.current || menuRef.current || previewRef.current) return;
+      const active = document.activeElement;
+      if (isViHistoryFocusTarget(active, list.current)) {
+        wasHiddenRef.current = false;
+        return;
+      }
+      if (wasHiddenRef.current || active !== search.current || !searchQueryRef.current) {
+        list.current?.focus({ preventScroll: true });
+      }
+      wasHiddenRef.current = false;
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        wasHiddenRef.current = true;
+        clearViPrefix();
+        clearPendingTarget();
+      } else if (document.visibilityState === 'visible' && document.hasFocus()) {
+        focusHistoryOnWake();
+      }
+    };
+    window.addEventListener('focus', focusHistoryOnWake);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('focus', focusHistoryOnWake);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [viMode, settingsWindow]);
+  useEffect(() => {
+    clearViPrefix();
+  }, [selectionScope, currentSnapshotKey, modal, menu, preview, settingsWindow, viMode]);
+  useEffect(() => {
+    if (!viMode) clearPendingTarget();
+  }, [viMode]);
+  useEffect(() => {
+    const onBlur = () => {
+      clearViPrefix();
+      clearPendingTarget();
+    };
+    const onPointerDown = () => {
+      clearViPrefix();
+      clearPendingTarget();
+    };
+    const onCompositionStart = () => {
+      clearViPrefix();
+    };
+    const onSelectionChange = () => {
+      if (window.getSelection()?.isCollapsed === false) clearViPrefix();
+    };
+    const onFocusOut = (event: FocusEvent) => {
+      if (transferringToListRef.current) return;
+      if (
+        !(event.target instanceof Node) ||
+        !list.current ||
+        (event.target !== list.current && !list.current.contains(event.target))
+      )
+        return;
+      if (!isViHistoryFocusTarget(event.relatedTarget, list.current)) {
+        clearViPrefix();
+        clearPendingTarget();
+      }
+    };
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('compositionstart', onCompositionStart, true);
+    document.addEventListener('selectionchange', onSelectionChange);
+    document.addEventListener('focusout', onFocusOut);
+    return () => {
+      clearViPrefix();
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('compositionstart', onCompositionStart, true);
+      document.removeEventListener('selectionchange', onSelectionChange);
+      document.removeEventListener('focusout', onFocusOut);
+    };
+  }, []);
+  useEffect(() => {
+    if (!pendingTarget || pendingTargetRef.current !== pendingTarget) return;
+    const resolution = resolvePendingHistoryTarget(pendingTarget, {
+      scope: selectionScope,
+      snapshotKey: currentSnapshotKey,
+      total,
+      ready,
+      blocked: !!(modal || menu || preview || settingsWindow || live.mutating || batchBusy),
+      failed: !!(result.error || live.moreError),
+      itemsByPosition,
+    });
+    if (resolution.status === 'idle' || resolution.status === 'waiting') return;
+    if (resolution.status === 'discard') {
+      clearPendingTarget();
+      return;
+    }
+    const active = document.activeElement;
+    const hasExpectedFocus =
+      resolution.focusMode === 'keep'
+        ? active === search.current
+        : active === list.current || (active instanceof Node && !!list.current?.contains(active));
+    clearPendingTarget();
+    if (!hasExpectedFocus) return;
+    setSelectedId(resolution.clip.id);
+    anchorIndex.current = resolution.index;
+    replaceSelection([{ clip: resolution.clip, index: resolution.index }]);
+    viewport.current?.scrollToIndex(resolution.index);
+    focusRowOrList(resolution.index, resolution.clip.id, resolution.focusMode);
+  }, [
+    pendingTarget,
+    selectionScope,
+    currentSnapshotKey,
+    total,
+    ready,
+    modal,
+    menu,
+    preview,
+    settingsWindow,
+    live.mutating,
+    batchBusy,
+    result.error,
+    live.moreError,
+    itemsByPosition,
+  ]);
+  useEffect(() => {
+    const wanted = pendingRowFocusRef.current;
+    if (!wanted) return;
+    if (wanted.scope !== selectionScope || modal || menu || preview || settingsWindow) {
+      pendingRowFocusRef.current = null;
+      return;
+    }
+    const active = document.activeElement;
+    if (active !== list.current && !(active instanceof Node && list.current?.contains(active))) {
+      pendingRowFocusRef.current = null;
+      return;
+    }
+    const row = findRowMain(wanted.index, wanted.id);
+    if (row) {
+      pendingRowFocusRef.current = null;
+      row.focus({ preventScroll: true });
+    }
+  });
   useEffect(() => {
     if (!toast) return;
     const timer = setTimeout(() => setToast(null), toast.undo ? 6000 : 4000);
@@ -962,14 +1316,11 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   });
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (
-        settingsWindow ||
-        event.isComposing ||
-        event.keyCode === 229 ||
-        event.defaultPrevented ||
-        menu
-      )
+      if (settingsWindow || event.defaultPrevented || menu) return;
+      if (event.isComposing || event.keyCode === 229 || event.key === 'Process') {
+        clearViPrefix();
         return;
+      }
       const keys = appearance.native ? desktop.status?.keyboard.bindings : DEFAULT_KEYS;
       if (!keys) return;
       const inListMovement = (action: string) =>
@@ -992,16 +1343,38 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
           modifier === '⌘',
           action === 'search' || action === 'up' || action === 'down',
         );
-      if (is('settings') && !modal) {
+      if (is('settings') && !modal && !modalRef.current) {
+        clearViPrefix();
+        clearPendingTarget();
         event.preventDefault();
         openModal('settings');
         return;
       }
-      if (modal) return;
+      if (modal || modalRef.current) {
+        clearViPrefix();
+        return;
+      }
       if (event.key === 'Escape' || is('dismiss')) {
+        if (viMode && event.repeat) {
+          event.preventDefault();
+          return;
+        }
+        clearViPrefix();
+        clearPendingTarget();
         if (preview) {
           event.preventDefault();
           closePreview();
+        } else if (
+          viMode &&
+          event.target === search.current &&
+          event.key === 'Escape' &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey &&
+          !event.shiftKey
+        ) {
+          event.preventDefault();
+          list.current?.focus({ preventScroll: true });
         } else if (
           selectedClips.length > 1 ||
           (selectedClips.length === 1 &&
@@ -1019,9 +1392,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         return;
       }
       const target = event.target;
-      const inList =
-        target instanceof HTMLElement &&
-        (target === list.current || target.matches('[data-row-main]'));
+      const inList = isViHistoryFocusTarget(target, list.current);
       const mappedAction =
         historyKeymap &&
         !preview &&
@@ -1035,11 +1406,16 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       const isHistoryAction = (action: HistoryKeyAction) =>
         mappedAction === undefined ? is(action) : mappedAction === action;
       if (isHistoryAction('search')) {
+        clearViPrefix();
+        clearPendingTarget();
         event.preventDefault();
         if (!event.repeat) toggleSearch();
         return;
       }
-      if (preview || !(target instanceof HTMLElement)) return;
+      if (preview || !(target instanceof HTMLElement)) {
+        clearViPrefix();
+        return;
+      }
       const withinList = target === list.current || !!list.current?.contains(target);
       if (
         view !== 'trash' &&
@@ -1051,7 +1427,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       ) {
         const index = quickPasteDigitSlot(event.code);
         if (index !== null) {
+          clearViPrefix();
           event.preventDefault();
+          if (pendingTargetRef.current) return;
           const clip = itemsByPosition.get(index);
           if (!event.repeat && ready && clip && !clip.deleted)
             void copyClip(clip, { paste: true, fallbackToCopy: true, numberedShortcut: true });
@@ -1065,8 +1443,13 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         !event.shiftKey &&
         (modifier === '⌘' ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
       ) {
+        clearViPrefix();
         // Let the system copy an explicit text selection, and keep input editing native.
         if (window.getSelection()?.isCollapsed === false) return;
+        if (pendingTargetRef.current) {
+          event.preventDefault();
+          return;
+        }
         if (selectedClips.length && view !== 'trash') {
           event.preventDefault();
           if (!event.repeat) void copySelected();
@@ -1074,11 +1457,16 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         return;
       }
       if (withinList && isHistoryAction('remove') && (!appearance.native || view !== 'trash')) {
+        clearViPrefix();
         event.preventDefault();
+        if (pendingTargetRef.current) return;
         if (!event.repeat) void removeSelected();
         return;
       }
-      if (target !== search.current && !inList) return;
+      if (target !== search.current && !inList) {
+        clearViPrefix();
+        return;
+      }
       // Option/Alt character entry in the search field keeps its native editing behavior.
       if (
         target === search.current &&
@@ -1089,44 +1477,128 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       )
         return;
       if (inList && (event.ctrlKey || event.metaKey) && !event.altKey && event.code === 'KeyA') {
+        clearViPrefix();
         event.preventDefault();
+        if (pendingTargetRef.current) return;
         if (ready && !batchLock.current)
           replaceSelection([...itemsByPosition].map(([index, clip]) => ({ clip, index })));
         return;
       }
+      const focusedRow = inList && target !== list.current;
+      const focusedId = focusedRow
+        ? target.closest('[data-clip-id]')?.getAttribute('data-clip-id')
+        : null;
+      const focusedPosition = focusedId ? positions.get(focusedId) : undefined;
+      const selectedPosition = selected ? positions.get(selected.id) : undefined;
+      const stepIndex = (direction: 1 | -1) => {
+        if (pendingTargetRef.current) return pendingTargetRef.current.index + direction;
+        const position = focusedPosition ?? selectedPosition;
+        return position !== undefined &&
+          (target === search.current || viewport.current?.isRendered(position))
+          ? position + direction
+          : (viewport.current?.firstVisible() ?? 0);
+      };
       if (isHistoryAction('down') || isHistoryAction('up')) {
+        clearViPrefix();
         if (!ready || !total) return;
         event.preventDefault();
         const direction = isHistoryAction('down') ? 1 : -1;
-        const position = selected ? positions.get(selected.id) : undefined;
-        const index =
-          position !== undefined &&
-          (target === search.current || viewport.current?.isRendered(position))
-            ? position + direction
-            : (viewport.current?.firstVisible() ?? 0);
-        const nextIndex = Math.max(0, Math.min(total - 1, index));
-        const next = itemsByPosition.get(nextIndex);
-        viewport.current?.scrollToIndex(nextIndex);
-        if (next) {
-          selectClip(next.id, event.shiftKey);
-          if (inList && target !== list.current)
-            list.current
-              ?.querySelector<HTMLElement>(`[data-history-index="${nextIndex}"] [data-row-main]`)
-              ?.focus({ preventScroll: true });
-        }
+        navigateToIndex(stepIndex(direction), {
+          extend: event.shiftKey,
+          focusMode: !inList ? 'keep' : target !== list.current ? 'row' : 'list',
+        });
+        return;
       }
       if (isHistoryAction('copy')) {
+        clearViPrefix();
         event.preventDefault();
+        if (pendingTargetRef.current) return;
         if (!event.repeat && ready && selected) {
           if (selectedClips.length && view === 'trash') void removeSelected();
           else if (selectedClips.length === 1) void copySelected(true, true);
           else if (selectedClips.length) void copySelected();
           else if (target === search.current && !selected.deleted) void copyClip(selected);
         }
+        return;
       }
       if (isHistoryAction('preview') && inList) {
+        clearViPrefix();
         event.preventDefault();
+        if (pendingTargetRef.current) return;
         if (!event.repeat && ready && selectedClips.length === 1) openPreview(selectedClips[0]!);
+        return;
+      }
+      if (!viMode) return;
+      if (
+        !inList ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        window.getSelection()?.isCollapsed === false
+      ) {
+        clearViPrefix();
+        return;
+      }
+      const decoded = decodeViHistoryKey(viPrefixRef.current, event, performance.now());
+      viPrefixRef.current = decoded.state;
+      if (decoded.consumed) event.preventDefault();
+      if (!decoded.action) return;
+      if (decoded.action === 'search') {
+        openOrFocusSearch();
+        return;
+      }
+      if (decoded.action === 'down' || decoded.action === 'up') {
+        navigateToIndex(stepIndex(decoded.action === 'down' ? 1 : -1), {
+          focusMode: target !== list.current ? 'row' : 'list',
+        });
+        return;
+      }
+      if (decoded.action === 'top') {
+        navigateToIndex(0, { focusMode: target !== list.current ? 'row' : 'list' });
+        return;
+      }
+      if (decoded.action === 'bottom') {
+        if (live.partial) return;
+        navigateToIndex(total - 1, { focusMode: target !== list.current ? 'row' : 'list' });
+        return;
+      }
+      if (
+        pendingTargetRef.current ||
+        !ready ||
+        live.pending ||
+        live.mutating ||
+        batchLock.current ||
+        copying.current ||
+        view === 'trash'
+      )
+        return;
+      if (selectedClips.length > 1) {
+        if (decoded.action === 'yank') void copySelected();
+        return;
+      }
+      const explicitlySelected = selectedClips[0];
+      const current = focusedRow
+        ? focusedPosition === undefined
+          ? undefined
+          : itemsByPosition.get(focusedPosition)
+        : (explicitlySelected ??
+          (selectedPosition !== undefined && viewport.current?.isRendered(selectedPosition)
+            ? selected
+            : undefined));
+      if (!current || current.deleted) return;
+      switch (decoded.action) {
+        case 'yank':
+          void copyClip(current);
+          break;
+        case 'paste':
+          void copyClip(current, { paste: true, fallbackToCopy: true });
+          break;
+        case 'delete':
+          if (explicitlySelected?.id === current.id) void removeSelected();
+          break;
+        case 'edit':
+          openClipEditor(current);
+          break;
       }
     };
     window.addEventListener('keydown', onKey);
@@ -1504,6 +1976,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                       .filter(Boolean)
                       .join(' · ')}
                     onFocus={() => {
+                      clearPendingTarget();
                       setSelectedId(clip.id);
                     }}
                     onClick={(event) =>
@@ -1836,11 +2309,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                     <button
                       role="menuitem"
                       data-testid="edit-clip"
-                      disabled={!ready || live.mutating}
-                      onClick={() => {
-                        setEditingClip(menuClip);
-                        openModal('edit');
-                      }}
+                      disabled={!canEditClip(menuClip)}
+                      onClick={() => openClipEditor(menuClip)}
                     >
                       <Icon name="text" size={15} />
                       {t('edit_record')}
@@ -2160,9 +2630,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
           </div>
         </Modal>
       )}
-      {modal === 'edit' && editingClip?.revision && (
+      {modal === 'edit' && editingClip && (
         <ClipEditor
-          clip={{ id: editingClip.id, expectedRevision: editingClip.revision }}
+          clip={editingClip}
           load={live.editableContent}
           save={live.editClip}
           onClose={closeModal}
@@ -2892,6 +3362,30 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               <kbd>{formatKey(activeKeys.settings, modifier)}</kbd>
             </div>
           </div>
+          {appearance.native && viMode && (
+            <div className="shortcut-list">
+              <div>
+                <span>{t('history_vi_mode_move')}</span>
+                <kbd>j / k</kbd>
+              </div>
+              <div>
+                <span>{t('history_vi_mode_jump')}</span>
+                <kbd>gg / G</kbd>
+              </div>
+              <div>
+                <span>{t('history_vi_mode_search')}</span>
+                <kbd>/ · Esc</kbd>
+              </div>
+              <div>
+                <span>{t('history_vi_mode_copy_paste')}</span>
+                <kbd>yy / p</kbd>
+              </div>
+              <div>
+                <span>{t('history_vi_mode_delete_edit')}</span>
+                <kbd>dd / i</kbd>
+              </div>
+            </div>
+          )}
           <p className="settings-feedback">
             {t('these_shortcuts_apply_only_in_the_current_window')}
             {appearance.native

@@ -268,7 +268,7 @@ fn v8_migration_preserves_settings_and_defaults_to_system_language() {
     let connection = Connection::open(&path).unwrap();
     common::remove_replica_schema(&connection);
     connection
-        .execute_batch("ALTER TABLE clips DROP COLUMN note; ALTER TABLE settings DROP COLUMN show_search_by_default; DROP TABLE quick_paste_preferences; DROP TABLE auxiliary_window_sizes; ALTER TABLE settings DROP COLUMN language; PRAGMA user_version=8;")
+        .execute_batch("ALTER TABLE clips DROP COLUMN note; ALTER TABLE keyboard_bindings DROP COLUMN vi_mode; ALTER TABLE settings DROP COLUMN show_search_by_default; DROP TABLE quick_paste_preferences; DROP TABLE auxiliary_window_sizes; ALTER TABLE settings DROP COLUMN language; PRAGMA user_version=8;")
         .unwrap();
     drop(connection);
     let storage = Storage::open(&path).unwrap();
@@ -310,7 +310,7 @@ fn search_toolbar_defaults_to_visible_and_keeps_a_saved_opt_out() {
     common::remove_replica_schema(&connection);
     connection
         .execute_batch(
-            "ALTER TABLE clips DROP COLUMN note; ALTER TABLE settings DROP COLUMN show_search_by_default; DROP TABLE quick_paste_preferences; DROP TABLE auxiliary_window_sizes; PRAGMA user_version=12;",
+            "ALTER TABLE clips DROP COLUMN note; ALTER TABLE keyboard_bindings DROP COLUMN vi_mode; ALTER TABLE settings DROP COLUMN show_search_by_default; DROP TABLE quick_paste_preferences; DROP TABLE auxiliary_window_sizes; PRAGMA user_version=12;",
         )
         .unwrap();
     drop(connection);

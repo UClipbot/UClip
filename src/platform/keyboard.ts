@@ -7,6 +7,144 @@ export type HistoryKeymap = (
   event: Pick<KeyboardEvent, 'key' | 'code' | 'shiftKey' | 'repeat'>,
 ) => HistoryKeyAction | undefined;
 
+export const VI_PREFIX_TIMEOUT_MS = 1000;
+
+export type ViPrefixKey = 'g' | 'd' | 'y';
+
+export type ViPrefixState = {
+  key: ViPrefixKey;
+  at: number;
+} | null;
+
+export type ViHistoryAction =
+  'down' | 'up' | 'top' | 'bottom' | 'search' | 'yank' | 'paste' | 'delete' | 'edit';
+
+export type ViKeyEvent = Pick<
+  KeyboardEvent,
+  'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'repeat' | 'isComposing'
+> & {
+  keyCode?: number;
+};
+
+export type ViDecodeResult = {
+  state: ViPrefixState;
+  action?: ViHistoryAction;
+  /** True when the key was handled by vi decoding (matched action, prefix, or suppressed repeat). */
+  consumed: boolean;
+};
+
+export function decodeViHistoryKey(
+  state: ViPrefixState,
+  event: ViKeyEvent,
+  now: number,
+): ViDecodeResult {
+  if (event.isComposing || event.keyCode === 229 || event.key === 'Process') {
+    return { state: null, consumed: false };
+  }
+  if (event.ctrlKey || event.metaKey || event.altKey) {
+    return { state: null, consumed: false };
+  }
+
+  const activePrefix =
+    state && now >= state.at && now - state.at < VI_PREFIX_TIMEOUT_MS ? state : null;
+  const key = event.key;
+
+  if (key === 'g' || key === 'd' || key === 'y') {
+    if (event.repeat) {
+      return {
+        state: activePrefix?.key === key ? activePrefix : null,
+        consumed: true,
+      };
+    }
+    if (activePrefix?.key === key) {
+      const action: ViHistoryAction = key === 'g' ? 'top' : key === 'd' ? 'delete' : 'yank';
+      return { state: null, action, consumed: true };
+    }
+    return { state: { key, at: now }, consumed: true };
+  }
+
+  if (key === 'j') return { state: null, action: 'down', consumed: true };
+  if (key === 'k') return { state: null, action: 'up', consumed: true };
+  if (key === 'G') {
+    return { state: null, action: event.repeat ? undefined : 'bottom', consumed: true };
+  }
+  if (key === '/') {
+    return { state: null, action: event.repeat ? undefined : 'search', consumed: true };
+  }
+  if (key === 'p') {
+    return { state: null, action: event.repeat ? undefined : 'paste', consumed: true };
+  }
+  if (key === 'i') {
+    return { state: null, action: event.repeat ? undefined : 'edit', consumed: true };
+  }
+
+  return { state: null, consumed: false };
+}
+
+export type PendingHistoryFocus = 'list' | 'row' | 'keep';
+
+export type PendingHistoryTarget = {
+  index: number;
+  scope: string;
+  snapshotKey: string;
+  focusMode: PendingHistoryFocus;
+};
+
+export type PendingTargetResolution<T extends { id: string }> =
+  | { status: 'idle' }
+  | { status: 'waiting' }
+  | { status: 'discard'; reason: 'scope' | 'snapshot' | 'error' | 'bounds' | 'blocked' }
+  | {
+      status: 'resolved';
+      index: number;
+      clip: T;
+      focusMode: PendingHistoryFocus;
+    };
+
+export function clampHistoryIndex(index: number, total: number) {
+  if (total <= 0) return -1;
+  return Math.max(0, Math.min(total - 1, index));
+}
+
+export function resolvePendingHistoryTarget<T extends { id: string }>(
+  pending: PendingHistoryTarget | null,
+  state: {
+    scope: string;
+    snapshotKey: string;
+    total: number;
+    ready: boolean;
+    blocked: boolean;
+    failed: boolean;
+    itemsByPosition: ReadonlyMap<number, T>;
+  },
+): PendingTargetResolution<T> {
+  if (!pending) return { status: 'idle' };
+  if (pending.scope !== state.scope) return { status: 'discard', reason: 'scope' };
+  if (pending.snapshotKey !== state.snapshotKey) return { status: 'discard', reason: 'snapshot' };
+  if (state.failed) return { status: 'discard', reason: 'error' };
+  if (state.blocked || !state.ready) return { status: 'discard', reason: 'blocked' };
+  if (pending.index < 0 || pending.index >= state.total) {
+    return { status: 'discard', reason: 'bounds' };
+  }
+  const clip = state.itemsByPosition.get(pending.index);
+  if (!clip) return { status: 'waiting' };
+  return {
+    status: 'resolved',
+    index: pending.index,
+    clip,
+    focusMode: pending.focusMode,
+  };
+}
+
+export function isViHistoryFocusTarget(
+  target: EventTarget | null,
+  list: HTMLElement | null,
+): target is HTMLElement {
+  if (!(target instanceof HTMLElement) || !list) return false;
+  if (target.matches('input, textarea, select') || target.isContentEditable) return false;
+  return target === list || (list.contains(target) && target.matches('[data-row-main]'));
+}
+
 const plain = (code: string): KeyChord => ({ code, primary: false, alt: false, shift: false });
 export const DEFAULT_KEYS: KeyBindings = {
   search: { ...plain('KeyF'), primary: true },

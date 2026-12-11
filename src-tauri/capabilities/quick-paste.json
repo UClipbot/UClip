@@ -16,6 +16,7 @@
     "allow-search-quick-paste",
     "allow-select-quick-paste",
     "allow-pin-quick-paste-image",
+    "allow-edit-quick-paste",
     "allow-expand-quick-paste",
     "allow-cancel-quick-paste"
   ]
