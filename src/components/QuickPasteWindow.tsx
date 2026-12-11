@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import type { QuickPasteItem, QuickPasteSnapshot } from '../generated/contracts';
 import { t } from '../i18n';
 import { safeError } from '../platform/client';
@@ -8,9 +8,11 @@ import {
   cancelQuickPaste,
   editQuickPaste,
   expandQuickPaste,
+  fitQuickPaste,
   onQuickPasteChanged,
   pinQuickPasteImage,
   quickPasteFinalKeyCollidesWithVi,
+  quickPasteWindowHeight,
   readQuickPaste,
   resolveQuickPasteSlot,
   searchQuickPaste,
@@ -53,13 +55,13 @@ export function QuickPasteWindow() {
   const composingRef = useRef(false);
   const viPrefixRef = useRef<ViPrefixState>(null);
   const pressedKeysRef = useRef<Set<string>>(new Set());
+  const focusGeneration = useRef(0);
   const main = useRef<HTMLElement>(null);
   const searchField = useRef<HTMLInputElement>(null);
   const searchToggle = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLOListElement>(null);
   const acting = useRef(false);
   const current = useRef(view);
-  current.current = view;
   const os = appearance.snapshot?.platform.os;
   const viMode = !!view?.viMode;
   const activeSearch = search && view?.token === search.token && !view.feedbackOnly ? search : null;
@@ -135,6 +137,7 @@ export function QuickPasteWindow() {
           setComposing(false);
         }
         setRefreshError('');
+        current.current = next;
         setView(next);
       } catch (failure) {
         if (!disposed && request === generation) setRefreshError(safeError(failure).message);
@@ -183,8 +186,40 @@ export function QuickPasteWindow() {
     };
   }, [activeSearch, query, composing, view?.result]);
 
+  // Ask native code for a window height that fits the visible content. It never persists a size.
+  const lastFit = useRef<{ token: string; height: number } | null>(null);
+  const fitWindow = useEffectEvent((force: boolean) => {
+    if (!main.current || !view) return;
+    const { token } = view;
+    const height = quickPasteWindowHeight(main.current, list.current);
+    if (!force && token === lastFit.current?.token && height === lastFit.current.height) return;
+    const request = { token, height };
+    lastFit.current = request;
+    void fitQuickPaste(token, height).catch(() => {
+      if (lastFit.current === request) lastFit.current = null;
+    });
+  });
   useEffect(() => {
-    const clearKeys = () => pressedKeysRef.current.clear();
+    fitWindow(false);
+  });
+  useEffect(() => {
+    const panel = main.current;
+    if (!panel) return;
+    const observer = new ResizeObserver(() => fitWindow(false));
+    observer.observe(panel);
+    const onFocus = () => fitWindow(true);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('focus', onFocus);
+    };
+  }, []);
+
+  useEffect(() => {
+    const clearKeys = () => {
+      pressedKeysRef.current.clear();
+      focusGeneration.current++;
+    };
     const onKeyUp = (event: KeyboardEvent) => {
       pressedKeysRef.current.delete(event.code || event.key);
     };
@@ -276,8 +311,7 @@ export function QuickPasteWindow() {
       const session = current.current;
       const typingInSearch = event.target === searchField.current;
       if (
-        !session ||
-        session.feedbackOnly ||
+        session?.feedbackOnly ||
         !os ||
         !document.hasFocus() ||
         event.defaultPrevented ||
@@ -294,6 +328,30 @@ export function QuickPasteWindow() {
       pressedKeysRef.current.add(keyId);
       const mask = modifiers(event);
       const keyCode = globalShortcutKeyCode(event, os);
+      if (!session) {
+        // Native focus can arrive before the first session snapshot reaches the WebView.
+        // Look up a possible bare expansion key without replaying any slot or Vi action.
+        if (mask === 0 && !isRepeat && !typingInSearch) {
+          const generation = focusGeneration.current;
+          void readQuickPaste().then(
+            (next) => {
+              if (
+                !next ||
+                next.feedbackOnly ||
+                keyCode !== next.finalKey ||
+                quickPasteFinalKeyCollidesWithVi(next.finalKey, next.viMode) ||
+                focusGeneration.current !== generation ||
+                !document.hasFocus()
+              ) {
+                return;
+              }
+              void act(next, () => expandQuickPaste(next.token));
+            },
+            () => {},
+          );
+        }
+        return;
+      }
       // A globally registered chord is handled by Rust. Some WebViews also deliver it locally.
       if (
         (keyCode === session.mainCode && mask === session.mainModifiers) ||
@@ -333,6 +391,14 @@ export function QuickPasteWindow() {
         return;
       }
       const slot = resolveQuickPasteSlot(event.code, mask, session.quickModifiers, typingInSearch);
+      if (slot !== null && session.viMode && mask === SHIFT_MODIFIER_MASK) {
+        clearViPrefix();
+        event.preventDefault();
+        if (!event.repeat && items[slot]?.kind === 'image' && canActivateSlot(session, slot)) {
+          void act(session, () => pinQuickPasteImage(session.token, slot, found?.request));
+        }
+        return;
+      }
       if (slot !== null) {
         clearViPrefix();
         event.preventDefault();
@@ -463,11 +529,12 @@ export function QuickPasteWindow() {
       if (
         !searchOpen &&
         keyCode === session.finalKey &&
-        !(mask === 0 && quickPasteFinalKeyCollidesWithVi(session.finalKey, viMode))
+        !(mask === 0 && quickPasteFinalKeyCollidesWithVi(session.finalKey, session.viMode))
       ) {
         clearViPrefix();
         event.preventDefault();
-        if (!event.repeat) void act(session, () => expandQuickPaste(session.token));
+        // WebKit can mark the first bare press as a repeat after the global grab.
+        if (!isRepeat) void act(session, () => expandQuickPaste(session.token));
       }
     };
     window.addEventListener('keydown', handle);
@@ -639,7 +706,9 @@ export function QuickPasteWindow() {
             })}
           </span>
           {searchOpen && items.length > 0 && <span>{t('quick_paste_ctrl_paste')}</span>}
-          {items.some((item) => item.kind === 'image') && <span>{t('quick_paste_shift_pin')}</span>}
+          {items.some((item) => item.kind === 'image') && (
+            <span>{t(viMode ? 'quick_paste_vi_shift_pin' : 'quick_paste_shift_pin')}</span>
+          )}
           <span>{t(searchOpen && viMode ? 'quick_paste_vi_esc' : 'quick_paste_esc_close')}</span>
         </footer>
       )}

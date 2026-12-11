@@ -409,6 +409,14 @@ impl CoreService {
         self.operation(move |s| s.auxiliary_window_size(window))
             .await
     }
+
+    pub async fn saved_auxiliary_window_size(
+        &self,
+        window: crate::AuxiliaryWindow,
+    ) -> Result<Option<crate::AuxiliaryWindowSize>, AppError> {
+        self.operation(move |s| s.saved_auxiliary_window_size(window))
+            .await
+    }
     pub async fn save_auxiliary_window_size(
         &self,
         window: crate::AuxiliaryWindow,

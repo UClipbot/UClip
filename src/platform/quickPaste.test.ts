@@ -7,6 +7,7 @@ import {
 import {
   CTRL_MODIFIER_MASK,
   SHIFT_MODIFIER_MASK,
+  quickPasteContentHeight,
   quickPasteDigitSlot,
   quickPasteFinalKeyCollidesWithVi,
   resolveQuickPasteSlot,
@@ -74,4 +75,11 @@ test('flags bare vi-colliding final keys only when vi mode is enabled', () => {
   for (const code of ['KeyV', 'KeyD', 'F1', null, undefined]) {
     expect(quickPasteFinalKeyCollidesWithVi(code, true)).toBe(false);
   }
+});
+
+test('sums only visible panel blocks plus flex gaps for the window fit', () => {
+  // 5 collapsed-search rows at 520 px: 26 chrome + header 30 + list 212 + footer 25 + 2 gaps of 8.
+  expect(quickPasteContentHeight(26, 8, [30, 212, 25])).toBe(309);
+  expect(quickPasteContentHeight(26, 8, [])).toBe(26);
+  expect(quickPasteContentHeight(26, 8, [30.2])).toBe(57);
 });

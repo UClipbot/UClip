@@ -54,7 +54,7 @@ impl AuxiliaryWindow {
             },
             Self::QuickPaste => AuxiliaryWindowSize {
                 width: 360,
-                height: 290,
+                height: 112,
             },
         }
     }
@@ -156,6 +156,15 @@ impl Storage {
         &self,
         window: AuxiliaryWindow,
     ) -> Result<AuxiliaryWindowSize, AppError> {
+        Ok(self
+            .saved_auxiliary_window_size(window)?
+            .unwrap_or_else(|| window.default_size()))
+    }
+
+    pub fn saved_auxiliary_window_size(
+        &self,
+        window: AuxiliaryWindow,
+    ) -> Result<Option<AuxiliaryWindowSize>, AppError> {
         let saved = self
             .connection
             .query_row(
@@ -169,11 +178,10 @@ impl Storage {
                 },
             )
             .optional()?;
-        let size = saved.unwrap_or_else(|| window.default_size());
-        if !window.accepts(size) {
+        if saved.is_some_and(|size| !window.accepts(size)) {
             return Err(AppError::new(ErrorCode::Storage));
         }
-        Ok(size)
+        Ok(saved)
     }
 
     pub fn save_auxiliary_window_size(

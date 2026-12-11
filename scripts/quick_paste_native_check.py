@@ -224,9 +224,42 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
 
         panel = popup('ctrl+alt+v', at_edge=False)
         assert viewport(execute)[0] >= 520, viewport(execute)
+        layout = """const list = document.querySelector('.quick-paste-items');
+          const row = list?.querySelector('button')?.getBoundingClientRect();
+          const footer = document.querySelector('.quick-paste-footer')?.getBoundingClientRect();
+          if (!row || !footer) return null;
+          const box = list.getBoundingClientRect();
+          return {left: box.left, right: innerWidth - box.right, top: box.top,
+                  firstTop: row.top, firstBottom: row.bottom, bottom: box.bottom,
+                  gap: footer.top - box.bottom, overflow: list.scrollHeight - list.clientHeight};"""
+        compact = wait(lambda: (box := execute(layout)) and box['overflow'] == 0
+                       and box['gap'] <= 9 and viewport(execute)[1] < 350 and box,
+                       'compact five-row automatic layout')
+        assert 6 <= compact['right'] <= 9 and compact['left'] < 12, compact
+        assert compact['firstTop'] >= compact['top'], compact
+        full_height = viewport(execute)[1]
+        xdo('key', 'ctrl+f')
+        wait(lambda: execute('return document.activeElement?.matches("#quick-paste-search input")'),
+             'automatic layout search focused')
+        wait(lambda: viewport(execute)[1] > full_height + 25, 'automatic height includes search')
+        xdo('type', 'quick sample 5')
+        wait(lambda: execute('return document.querySelectorAll(".quick-paste-items button").length === 1')
+             and viewport(execute)[1] < full_height - 50, 'single search result shrinks the window')
+        xdo('key', 'Escape')
+        wait(lambda: viewport(execute)[1] == full_height, 'collapsed search restores compact height')
+        layout_database, = Path(directory, 'data').rglob('foundation.sqlite3')
+        with sqlite3.connect(layout_database) as database:
+            assert database.execute("SELECT width,height FROM auxiliary_window_sizes WHERE window='quick-paste'").fetchone() is None
+
         panel_size = drag_corner(execute, wait, xdo, panel)
-        xdo('windowsize', panel, '430', '310')
-        wait(lambda: viewport(execute) != panel_size, 'programmatic panel resize')
+        xdo('windowsize', panel, '430', '220')
+        clipped = wait(lambda: (box := execute(layout)) and box['overflow'] > 0 and box,
+                       'programmatic panel resize causes list scrolling')
+        assert clipped['firstTop'] >= clipped['top'] and clipped['firstBottom'] <= clipped['bottom'], clipped
+        assert 6 <= clipped['right'] <= 9 and clipped['bottom'] <= viewport(execute)[1] - 24, clipped
+        assert execute("""const list = document.querySelector('.quick-paste-items');
+          list.scrollTop = list.scrollHeight;
+          return list.scrollTop > 0;""")
         xdo('key', 'Escape')
         wait(lambda: xdo('getactivewindow') == target, 'closed resized quick panel')
         popup('ctrl+alt+v')
@@ -426,8 +459,12 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
             return action('history_query', request={
                 'query': '', 'regex': False, 'kind': kind, 'collectionId': None,
                 'offset': 0, 'expectedRevision': None,
-            })['total']
-        wait(lambda: query_kind('image') == 1, 'native image captured')
+            })['items']
+        [image_item] = wait(lambda: query_kind('image'), 'native image captured')
+        image_note = 'quick native pin fixture'
+        action('update_clip_note', request={
+            'id': image_item['id'], 'expectedRevision': image_item['revision'], 'note': image_note,
+        })
         popup('ctrl+1')
         wait(lambda: execute('return !!document.querySelector(".quick-paste-items button img")'), 'image thumbnail')
         previous_paste = received()
@@ -436,7 +473,8 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         image_pin = wait(lambda: find_window('^UClip Pin$'), 'Shift+Enter pinned the focused image')[0]
         wait(lambda: invoke_current('quick_paste_snapshot')['value'] is None, 'image pin closed the panel')
         assert received() == previous_paste
-        xdo('windowclose', image_pin)
+        xdo('windowactivate', '--sync', image_pin)
+        xdo('key', 'Escape')
         wait(lambda: not find_window('^UClip Pin$'), 'desktop image pin closed')
 
         popup('ctrl+1')
@@ -447,7 +485,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         file_path = Path(directory) / 'quick file with spaces.txt'
         file_path.write_text('synthetic file')
         source.send({'op': 'set', 'kind': 'files', 'files': [str(file_path)]})
-        wait(lambda: query_kind('files') == 1, 'native file reference captured')
+        wait(lambda: len(query_kind('files')) == 1, 'native file reference captured')
         popup('ctrl+1')
         xdo('key', '1')
         assert wait(lambda: (value := received()) and value.get('kind') == 'files' and value,
@@ -527,7 +565,8 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         image_pin = wait(lambda: find_window('^UClip Pin$'), 'Shift+Enter pins the vi-focused image')[0]
         wait(lambda: invoke_current('quick_paste_snapshot')['value'] is None, 'vi image pin closed the panel')
         assert received() == previous_paste
-        xdo('windowclose', image_pin)
+        xdo('windowactivate', '--sync', image_pin)
+        xdo('key', 'Escape')
         wait(lambda: not find_window('^UClip Pin$'), 'vi image pin closed')
 
         # Reopening after focusing row 2 starts fresh at row 0; search Escape returns to list, second Escape closes search and keeps Vi active.
@@ -613,6 +652,75 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         xdo('key', 'Return')
         wait(lambda: (received() or {}).get('text', '').endswith('quick sample 5'), 'Enter in vi mode pastes the focused row')
         wait(lambda: xdo('getactivewindow') == target, 'vi Enter restored receiver focus')
+
+        # Expand with the first bare e after either release order. Avoid waiting for WebView
+        # rendering between native focus and the first key.
+        assert set_quick('Alt+E', True)['ok']
+        for opening, release in ((('alt+e',), ()), (('alt', 'e'), ('e', 'alt')),
+                                 (('alt', 'e'), ('alt', 'e'))):
+            xdo('windowactivate', '--sync', target)
+            if release:
+                xdo('keydown', *opening)
+                time.sleep(0.65)
+                xdo('keyup', *release)
+            else:
+                xdo('key', *opening)
+            wait(lambda: xdo('getactivewindow') not in (target, main_xid), 'Alt+E focused Quick Paste')
+            xdo('key', 'e')
+            main_focused()
+        assert set_quick('Control+Alt+J', True)['ok']
+
+        popup('ctrl+alt+j')
+        previous_paste = received()
+        clipboard_before = source.send({'op': 'read', 'kind': 'text'})
+        snapshot = invoke_current('quick_paste_snapshot')['value']
+        stale = invoke_current('pin_quick_paste_image', {'token': 'stale', 'slot': 2})
+        assert not stale['ok'] and stale['error']['code'] == 'target_lost', stale
+        execute('''window.dispatchEvent(new KeyboardEvent('keydown', {
+            key: '#', code: 'Digit3', shiftKey: true, repeat: true, cancelable: true
+        }));
+        window.dispatchEvent(new KeyboardEvent('keyup', {key: '#', code: 'Digit3'}));''')
+        xdo('key', 'shift+1', 'shift+9')
+        time.sleep(0.2)
+        assert not find_window('^UClip Pin$'), 'repeat, non-image and empty Shift+number slots must not pin'
+        assert invoke_current('quick_paste_snapshot')['value']['token'] == snapshot['token']
+        assert received() == previous_paste
+
+        def pin_with(keys, message):
+            xdo('key', *keys)
+            pinned = wait(lambda: find_window('^UClip Pin$'), message)[0]
+            wait(lambda: invoke_current('quick_paste_snapshot')['value'] is None, 'Shift+number pin closed the panel')
+            assert received() == previous_paste
+            assert source.send({'op': 'read', 'kind': 'text'}) == clipboard_before
+            xdo('windowactivate', '--sync', pinned)
+            xdo('key', 'Escape')
+            wait(lambda: not find_window('^UClip Pin$'), 'Shift+number image pin closed')
+
+        xdo('key', 'j')
+        wait(lambda: focused_row() == 1, 'focus a different row before pinning by number')
+        pin_with(('shift+3',), 'Shift+3 pins the image natively')
+        popup('ctrl+alt+j')
+        pin_with(('shift+KP_Next',), 'Shift+keypad 3 pins the image natively')
+
+        popup('ctrl+alt+j')
+        xdo('key', 'slash')
+        wait(lambda: execute('return document.activeElement.matches(arguments[0])', [search]), 'Vi image search focused')
+        xdo('key', 'shift+1')
+        wait(lambda: execute('return document.querySelector(arguments[0]).value === "!"', [search]),
+             'Shift+1 in the search field types punctuation')
+        xdo('key', 'BackSpace')
+        wait(lambda: execute('return document.querySelector(arguments[0]).value === ""', [search]),
+             'cleared punctuation from image search')
+        xdo('type', image_note)
+        wait(lambda: execute('''const rows = document.querySelectorAll('.quick-paste-items button');
+          return rows.length === 1 && rows[0].querySelector('.original-position')?.textContent === '#3';'''),
+             'matching image appeared at its search result slot')
+        xdo('key', 'Escape')
+        snapshot = invoke_current('quick_paste_snapshot')['value']
+        stale = invoke_current('pin_quick_paste_image', {'token': snapshot['token'], 'slot': 0, 'search': 0})
+        assert not stale['ok'] and stale['error']['code'] == 'conflict', stale
+        pin_with(('shift+1',), 'Shift+1 pins the searched image at its result slot')
+        print('PASS Quick Paste Vi Alt+E expansion and Shift+number native image pin', flush=True)
 
         set_vi_mode(False)
         popup('ctrl+alt+j')

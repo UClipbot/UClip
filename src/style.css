@@ -2003,6 +2003,7 @@ kbd {
 .quick-paste-header,
 .quick-paste-footer {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -2040,23 +2041,33 @@ kbd {
 
 .quick-paste-items {
   display: grid;
+  align-content: start;
   gap: 3px;
-  padding: 0;
-  margin: 0;
+  padding: 0 2px 0 0;
+  /* The 7px right inset clears the 6px Windows resize edge. */
+  margin: 0 -6px 0 -4px;
   list-style: none;
   min-height: 0;
-  overflow: auto;
+  overflow: hidden auto;
+}
+
+.quick-paste-items:empty {
+  display: none;
+}
+
+.quick-paste-items li {
+  min-width: 0;
 }
 
 .quick-paste-items button {
   display: grid;
-  grid-template-columns: 24px 32px minmax(0, 1fr);
+  grid-template-columns: 22px 32px minmax(0, 1fr);
   align-items: center;
   justify-items: start;
-  gap: 9px;
+  gap: 6px;
   width: 100%;
   min-height: 40px;
-  padding: 4px 8px;
+  padding: 4px 6px;
   text-align: start;
   border: 1px solid transparent;
   border-radius: 7px;
@@ -2071,7 +2082,7 @@ kbd {
 }
 
 .quick-paste-items button:has(.original-position) {
-  grid-template-columns: 24px 32px minmax(0, 1fr) auto;
+  grid-template-columns: 22px 32px minmax(0, 1fr) auto;
 }
 
 .quick-paste-items .original-position {
@@ -2103,15 +2114,20 @@ kbd {
   max-width: 100%;
 }
 
+.quick-paste-status {
+  flex: none;
+  overflow-wrap: anywhere;
+}
+
 .quick-paste-status:empty {
   display: none;
 }
 
 .quick-paste-footer {
   flex-wrap: wrap;
-  margin-top: auto;
   padding: 6px 4px 0;
   border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
 }
 
 .window-resize-grip {

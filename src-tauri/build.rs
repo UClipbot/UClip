@@ -48,6 +48,7 @@ fn main() {
             "edit_quick_paste",
             "take_pending_quick_paste_edit",
             "expand_quick_paste",
+            "fit_quick_paste",
             "cancel_quick_paste",
             "resize_auxiliary_corner",
             "window_resize_available",

@@ -221,7 +221,7 @@ fn place(
     window: &WebviewWindow,
     pointer: PhysicalPosition<f64>,
     monitor: Option<tauri::Monitor>,
-    item_count: u32,
+    opening_rows: u32,
 ) -> Result<(), AppError> {
     let scale = window.scale_factor().map_err(|_| unavailable())?;
     let inner = window
@@ -232,25 +232,36 @@ fn place(
         .outer_size()
         .map_err(|_| unavailable())?
         .to_logical::<f64>(scale);
+    let frame_width = (outer.width - inner.width).max(0.0);
     let frame_height = (outer.height - inner.height).max(0.0);
     let kind = AuxiliaryWindow::QuickPaste;
-    let available_height = monitor.as_ref().map(|monitor| {
-        (f64::from(monitor.work_area().size.height) / monitor.scale_factor() - frame_height).floor()
-            as u32
-    });
     let sizes = window.state::<crate::auxiliary_window::SizeState>();
-    sizes.set_quick_minimum_height(panel_minimum_height(item_count, available_height));
-    let minimum = sizes.minimum(kind);
-    let desired = sizes.fit(kind, monitor.as_ref());
+    let mut desired = sizes.fit(kind, monitor.as_ref());
+    if !sizes.has_preferred_size(kind) {
+        // A first-frame estimate while the WebView measures the actual content.
+        desired.height = estimate_height(opening_rows);
+    }
+    let minimum = kind.minimum_size();
+    let (width_limit, height_limit) = monitor.as_ref().map_or((u32::MAX, u32::MAX), |monitor| {
+        let work = monitor.work_area().size;
+        let scale = monitor.scale_factor();
+        (
+            available_dimension(work.width, scale, frame_width),
+            available_dimension(work.height, scale, frame_height),
+        )
+    });
+    desired.width = desired.width.min(width_limit);
+    desired.height = panel_height(desired.height, height_limit);
     window
-        .set_min_size(Some(LogicalSize::new(minimum.width, minimum.height)))
+        .set_min_size(Some(LogicalSize::new(
+            minimum.width.min(width_limit),
+            minimum.height.min(height_limit),
+        )))
         .map_err(|_| unavailable())?;
-    let height = desired
-        .height
-        .min(available_height.unwrap_or(u32::MAX).max(minimum.height));
-    if inner.width.round() as u32 != desired.width || inner.height.round() as u32 != height {
+    if inner.width.round() as u32 != desired.width || inner.height.round() as u32 != desired.height
+    {
         window
-            .set_size(LogicalSize::new(desired.width, height))
+            .set_size(LogicalSize::new(desired.width, desired.height))
             .map_err(|_| unavailable())?;
     }
     let Some(monitor) = monitor else {
@@ -258,8 +269,8 @@ fn place(
     };
     let work = monitor.work_area();
     let target_scale = monitor.scale_factor();
-    let width = f64::from(desired.width) + (outer.width - inner.width).max(0.0);
-    let height = f64::from(height) + frame_height;
+    let width = f64::from(desired.width) + frame_width;
+    let height = f64::from(desired.height) + frame_height;
     let offset = (12.0 * target_scale).round() as i64;
     let x = panel_axis(
         pointer.x as i64,
@@ -280,16 +291,95 @@ fn place(
         .map_err(|_| unavailable())
 }
 
-fn panel_minimum_height(item_count: u32, available_height: Option<u32>) -> u32 {
-    // Keep in step with the 40 px rows, 3 px list gap, and panel chrome in style.css.
-    // The chrome budget includes the search field and a wrapping footer.
-    (176 + item_count * 43)
-        .max(AuxiliaryWindow::QuickPaste.minimum_size().height)
-        .min(
-            available_height
-                .filter(|height| *height > 0)
-                .unwrap_or(u32::MAX),
+/// Content fitting only changes the presentation of the current automatic-size session.
+#[tauri::command]
+pub fn fit_quick_paste(window: WebviewWindow, token: String, height: u32) -> Result<(), AppError> {
+    if window.label() != LABEL {
+        return Err(AppError::new(ErrorCode::Restricted));
+    }
+    let kind = AuxiliaryWindow::QuickPaste;
+    let sizes = window.state::<crate::auxiliary_window::SizeState>();
+    if sizes.has_preferred_size(kind) || !window.is_visible().unwrap_or(false) {
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    if sizes.is_sizing(kind) {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    if crate::auxiliary_window::macos_window_in_live_resize(&window) {
+        return Ok(());
+    }
+    let state = window.state::<QuickPasteState>();
+    if state
+        .session
+        .lock()
+        .map_err(|_| unavailable())?
+        .as_ref()
+        .is_none_or(|session| session.view.token != token)
+    {
+        return Ok(());
+    }
+
+    let scale = window.scale_factor().map_err(|_| unavailable())?;
+    let inner = window
+        .inner_size()
+        .map_err(|_| unavailable())?
+        .to_logical::<f64>(scale);
+    let outer = window
+        .outer_size()
+        .map_err(|_| unavailable())?
+        .to_logical::<f64>(scale);
+    let monitor = window.current_monitor().ok().flatten();
+    let frame_height = (outer.height - inner.height).max(0.0);
+    let target = panel_height(
+        height,
+        monitor.as_ref().map_or(u32::MAX, |monitor| {
+            available_dimension(
+                monitor.work_area().size.height,
+                monitor.scale_factor(),
+                frame_height,
+            )
+        }),
+    );
+    if inner.height.round() as u32 == target {
+        return Ok(());
+    }
+
+    if let Some(monitor) = monitor {
+        let work = monitor.work_area();
+        let position = window.outer_position().map_err(|_| unavailable())?;
+        let scaled = ((f64::from(target) + frame_height) * monitor.scale_factor()).ceil() as i64;
+        let first = i64::from(work.position.y);
+        let last = first + (i64::from(work.size.height) - scaled).max(0);
+        let y = i64::from(position.y).clamp(first, last) as i32;
+        if y != position.y {
+            window
+                .set_position(PhysicalPosition::new(position.x, y))
+                .map_err(|_| unavailable())?;
+        }
+    }
+    window
+        .set_size(LogicalSize::new(inner.width, f64::from(target)))
+        .map_err(|_| unavailable())
+}
+
+/// Temporary estimate for collapsed search, before the first WebView measurement.
+fn estimate_height(rows: u32) -> u32 {
+    96 + rows * 43
+}
+
+fn available_dimension(physical: u32, scale: f64, frame: f64) -> u32 {
+    ((f64::from(physical) / scale - frame).floor() as u32).max(1)
+}
+
+fn panel_height(measured: u32, available: u32) -> u32 {
+    measured
+        .clamp(
+            AuxiliaryWindow::QuickPaste.minimum_size().height,
+            AuxiliaryWindow::MAXIMUM_DIMENSION,
         )
+        .min(available)
 }
 
 fn panel_axis(pointer: i64, origin: i64, extent: i64, size: i64, offset: i64) -> i64 {
@@ -418,6 +508,11 @@ async fn activate(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppE
         Some(Err(error)) => (false, vec![], vec![], Some(error), vec![]),
         None => (true, vec![], vec![], None, vec![]),
     };
+    let opening_rows = if loading {
+        preferences.item_count
+    } else {
+        initial_items.len() as u32
+    };
     let token = uuid::Uuid::new_v4().to_string();
     let final_key = code(shortcut);
     *state.session.lock().map_err(|_| unavailable())? = Some(Session {
@@ -460,7 +555,7 @@ async fn activate(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppE
     });
     let shown = async {
         crate::hover_preview::hide(app, None, false)?;
-        place(&window, pointer, monitor, preferences.item_count)?;
+        place(&window, pointer, monitor, opening_rows)?;
         let focused_window = window.clone();
         tauri::async_runtime::spawn_blocking(move || {
             #[cfg(target_os = "linux")]
@@ -843,13 +938,13 @@ pub async fn select_quick_paste(
             session.view.feedback_only = true;
         }
     }
-    notify(app);
     if let Some(warning) = copied_with_warning.filter(|_| feedback_only) {
         if show_feedback(&window, &token).await.is_err() {
             let _ = close_locked(app, &token);
             report(app, warning);
         }
     }
+    notify(app);
     result
 }
 
@@ -1050,11 +1145,11 @@ mod tests {
     }
 
     #[test]
-    fn minimum_height_reserves_space_for_each_configured_row_until_the_monitor_limit() {
-        assert_eq!(panel_minimum_height(3, None), 305);
-        assert_eq!(panel_minimum_height(5, Some(900)), 391);
-        assert_eq!(panel_minimum_height(9, Some(900)), 563);
-        assert_eq!(panel_minimum_height(9, Some(400)), 400);
-        assert_eq!(panel_minimum_height(9, Some(250)), 250);
+    fn height_follows_measured_content_until_the_monitor_limit() {
+        assert_eq!(panel_height(150, 900), 150);
+        assert_eq!(panel_height(80, 900), 112);
+        assert_eq!(panel_height(700, 400), 400);
+        assert_eq!(panel_height(700, 80), 80);
+        assert_eq!(available_dimension(601, 1.5, 0.0), 400);
     }
 }

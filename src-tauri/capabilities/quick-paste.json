@@ -18,6 +18,7 @@
     "allow-pin-quick-paste-image",
     "allow-edit-quick-paste",
     "allow-expand-quick-paste",
+    "allow-fit-quick-paste",
     "allow-cancel-quick-paste"
   ]
 }

@@ -2,12 +2,12 @@
 use crate::AppState;
 use std::{
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Mutex,
     },
     time::Duration,
 };
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 use tauri::WebviewWindow;
 use tauri::{Manager, Monitor, Window, WindowEvent};
 use tauri_runtime::ResizeDirection;
@@ -17,7 +17,6 @@ use uclip_core::{AppError, AuxiliaryWindow, AuxiliaryWindowSize, CoreService, Er
 pub struct SizeState {
     settings: TrackedSize,
     quick: TrackedSize,
-    quick_minimum_height: AtomicU32,
 }
 
 #[derive(Default)]
@@ -25,6 +24,8 @@ struct TrackedSize {
     geometry: Mutex<Geometry>,
     epoch: AtomicU64,
     writer: tokio::sync::Mutex<()>,
+    #[cfg(target_os = "windows")]
+    sizing: std::sync::atomic::AtomicBool,
     #[cfg(target_os = "linux")]
     x11_drag: AtomicU64,
 }
@@ -38,19 +39,16 @@ struct Geometry {
 }
 
 impl SizeState {
-    pub fn set_quick_minimum_height(&self, height: u32) {
-        self.quick_minimum_height.store(height, Ordering::Relaxed);
+    pub fn has_preferred_size(&self, kind: AuxiliaryWindow) -> bool {
+        self.tracked(kind)
+            .geometry
+            .lock()
+            .is_ok_and(|geometry| geometry.preferred.is_some())
     }
 
-    pub fn minimum(&self, kind: AuxiliaryWindow) -> AuxiliaryWindowSize {
-        let mut minimum = kind.minimum_size();
-        if kind == AuxiliaryWindow::QuickPaste {
-            let height = self.quick_minimum_height.load(Ordering::Relaxed);
-            if height > 0 {
-                minimum.height = height;
-            }
-        }
-        minimum
+    #[cfg(target_os = "windows")]
+    pub fn is_sizing(&self, kind: AuxiliaryWindow) -> bool {
+        self.tracked(kind).sizing.load(Ordering::Relaxed)
     }
 
     fn tracked(&self, kind: AuxiliaryWindow) -> &TrackedSize {
@@ -62,11 +60,11 @@ impl SizeState {
 
     pub async fn restore(&self, core: &CoreService) {
         for kind in [AuxiliaryWindow::Settings, AuxiliaryWindow::QuickPaste] {
-            match core.auxiliary_window_size(kind).await {
+            match core.saved_auxiliary_window_size(kind).await {
                 Ok(size) => {
                     if let Ok(mut geometry) = self.tracked(kind).geometry.lock() {
-                        geometry.preferred = Some(size);
-                        geometry.persisted = Some(size);
+                        geometry.preferred = size;
+                        geometry.persisted = size;
                     }
                 }
                 Err(error) => eprintln!(
@@ -89,7 +87,7 @@ impl SizeState {
         else {
             return kind.default_size();
         };
-        let minimum = self.minimum(kind);
+        let minimum = kind.minimum_size();
         if let Some(monitor) = monitor {
             let work = monitor.work_area().size;
             let scale = monitor.scale_factor();
@@ -119,6 +117,21 @@ impl SizeState {
             geometry.drag_request = None;
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_window_in_live_resize(window: &WebviewWindow) -> bool {
+    window.ns_window().is_ok_and(macos_in_live_resize)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_in_live_resize(pointer: *mut std::ffi::c_void) -> bool {
+    if objc2::MainThreadMarker::new().is_none() {
+        return false;
+    }
+    // SAFETY: Tauri supplies the live NSWindow on the main thread.
+    unsafe { pointer.cast::<objc2_app_kit::NSWindow>().as_ref() }
+        .is_some_and(|window| window.inLiveResize())
 }
 
 fn kind_for(label: &str) -> Option<AuxiliaryWindow> {
@@ -233,17 +246,7 @@ fn track_resize(window: &Window, event: &WindowEvent, kind: AuxiliaryWindow) {
     };
     #[cfg(target_os = "macos")]
     let size = {
-        if objc2::MainThreadMarker::new().is_none() {
-            return;
-        }
-        let Ok(pointer) = window.ns_window() else {
-            return;
-        };
-        // SAFETY: the resize callback supplies a live NSWindow on the main thread.
-        let Some(native) = (unsafe { pointer.cast::<objc2_app_kit::NSWindow>().as_ref() }) else {
-            return;
-        };
-        if !native.inLiveResize() {
+        if !window.ns_window().is_ok_and(macos_in_live_resize) {
             return;
         }
         let Ok(scale) = window.scale_factor() else {
@@ -377,7 +380,7 @@ pub fn attach_resize_tracking(
                     .filter(|window| window.scale_factor() == scale)
                 {
                     let (x, y) = event.root();
-                    let minimum = app.state::<SizeState>().minimum(kind);
+                    let minimum = kind.minimum_size();
                     let maximum = AuxiliaryWindow::MAXIMUM_DIMENSION as i32;
                     let width =
                         (width + (x - start_x).round() as i32).clamp(minimum.width as i32, maximum);
@@ -456,7 +459,7 @@ fn resize_x11(
         ResizeDirection::West => (-1, 0),
         ResizeDirection::NorthWest => (-1, -1),
     };
-    let minimum = sizes.minimum(kind);
+    let minimum = kind.minimum_size();
     let maximum = AuxiliaryWindow::MAXIMUM_DIMENSION;
     let requested = |initial: u32, delta: i32, minimum: u32| {
         let lower = (f64::from(minimum) * scale).round() as u32;
@@ -563,18 +566,26 @@ mod windows_resize {
             // SAFETY: the subclass owns the box and receives the last message on the owner thread.
             unsafe {
                 let _ = RemoveWindowSubclass(hwnd, Some(resize_event), id);
-                drop(Box::from_raw(data as *mut Drag));
+                let drag = Box::from_raw(data as *mut Drag);
+                drag.set_sizing(false);
+                drop(drag);
                 return DefSubclassProc(hwnd, message, wparam, lparam);
             }
         }
         // SAFETY: data belongs to this subclass and remains live until WM_NCDESTROY.
         let drag = unsafe { &*(data as *const Drag) };
         match message {
-            WM_ENTERSIZEMOVE | WM_DPICHANGED => drag.sizing.set(false),
+            WM_ENTERSIZEMOVE => {
+                drag.set_sizing(true);
+                drag.sizing.set(false);
+            }
+            WM_DPICHANGED => drag.sizing.set(false),
             WM_SIZING => drag.sizing.set(true),
-            WM_EXITSIZEMOVE if drag.sizing.replace(false) => {
+            WM_EXITSIZEMOVE => {
+                drag.set_sizing(false);
                 let window = &drag.window;
-                if !window.is_maximized().unwrap_or(true)
+                if drag.sizing.replace(false)
+                    && !window.is_maximized().unwrap_or(true)
                     && !window.is_fullscreen().unwrap_or(true)
                     && !window.is_minimized().unwrap_or(true)
                 {
@@ -587,6 +598,16 @@ mod windows_resize {
         }
         // SAFETY: forward the current message to the remaining subclasses and original procedure.
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    }
+
+    impl Drag {
+        fn set_sizing(&self, sizing: bool) {
+            self.window
+                .state::<SizeState>()
+                .tracked(self.kind)
+                .sizing
+                .store(sizing, Ordering::Relaxed);
+        }
     }
 }
 

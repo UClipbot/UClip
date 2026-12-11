@@ -17,6 +17,7 @@ const quickSessionCommands = [
   'pin_quick_paste_image',
   'edit_quick_paste',
   'expand_quick_paste',
+  'fit_quick_paste',
   'cancel_quick_paste',
 ];
 const registered = read('src-tauri/src/lib.rs').match(/generate_handler!\[([\s\S]*?)\]/)?.[1];

@@ -22,11 +22,9 @@ fn window_sizes_upgrade_from_v14_and_persist_independently() {
     let settings = AuxiliaryWindow::Settings;
     assert_eq!(storage.auxiliary_window_size(quick).unwrap().width, 520);
     assert_eq!(storage.auxiliary_window_size(settings).unwrap().width, 720);
+    assert_eq!(storage.saved_auxiliary_window_size(quick).unwrap(), None);
 
-    let panel = AuxiliaryWindowSize {
-        width: 640,
-        height: 400,
-    };
+    let panel = quick.default_size();
     let preferences = AuxiliaryWindowSize {
         width: 810,
         height: 675,
@@ -52,6 +50,10 @@ fn window_sizes_upgrade_from_v14_and_persist_independently() {
 
     let storage = Storage::open(&path).unwrap();
     assert_eq!(storage.auxiliary_window_size(quick).unwrap(), panel);
+    assert_eq!(
+        storage.saved_auxiliary_window_size(quick).unwrap(),
+        Some(panel)
+    );
     assert_eq!(
         storage.auxiliary_window_size(settings).unwrap(),
         preferences

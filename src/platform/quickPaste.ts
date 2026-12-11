@@ -23,6 +23,8 @@ export const takePendingQuickPasteEdit = () =>
   invoke<ClipVersion | null>('take_pending_quick_paste_edit');
 export const onQuickPasteEditRequested = (handler: () => void) =>
   getCurrentWebviewWindow().listen('quick-paste-edit-requested', handler);
+export const fitQuickPaste = (token: string, height: number) =>
+  invoke<void>('fit_quick_paste', { token, height });
 export const expandQuickPaste = (token: string) => invoke('expand_quick_paste', { token });
 export const cancelQuickPaste = (token: string) => invoke('cancel_quick_paste', { token });
 export const onQuickPasteChanged = (refresh: () => void) =>
@@ -76,4 +78,36 @@ export function quickPasteFinalKeyCollidesWithVi(
   viMode: boolean,
 ): boolean {
   return viMode && !!finalKey && VI_QUICK_PASTE_COLLIDING_CODES.has(finalKey);
+}
+
+/** Pure layout sum behind quickPasteWindowHeight: panel chrome, visible blocks and flex gaps. */
+export function quickPasteContentHeight(chrome: number, gap: number, blocks: number[]): number {
+  const gaps = Math.max(blocks.length - 1, 0) * gap;
+  return Math.ceil(chrome + gaps + blocks.reduce((sum, height) => sum + height, 0));
+}
+
+/**
+ * Logical window height that shows every visible block of the panel without clipping.
+ * The list reports its full scroll height even when the current window clips it.
+ */
+export function quickPasteWindowHeight(panel: HTMLElement, list: HTMLElement | null): number {
+  const style = getComputedStyle(panel);
+  const px = (value: string) => Number.parseFloat(value) || 0;
+  const chrome =
+    px(style.paddingTop) +
+    px(style.paddingBottom) +
+    px(style.borderTopWidth) +
+    px(style.borderBottomWidth);
+  const blocks: number[] = [];
+  for (const child of Array.from(panel.children)) {
+    const box = getComputedStyle(child);
+    if (box.display === 'none' || box.position === 'absolute' || box.position === 'fixed') continue;
+    const height =
+      child === list
+        ? (child as HTMLElement).scrollHeight + px(box.borderTopWidth) + px(box.borderBottomWidth)
+        : child.getBoundingClientRect().height;
+    blocks.push(height);
+  }
+  const frame = Math.max(window.innerHeight - panel.getBoundingClientRect().height, 0);
+  return quickPasteContentHeight(chrome, px(style.rowGap), blocks) + Math.ceil(frame);
 }

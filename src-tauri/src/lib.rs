@@ -144,6 +144,7 @@ pub fn run() {
             quick_paste::edit_quick_paste,
             quick_paste::take_pending_quick_paste_edit,
             quick_paste::expand_quick_paste,
+            quick_paste::fit_quick_paste,
             quick_paste::cancel_quick_paste,
             auxiliary_window::resize_auxiliary_corner,
             auxiliary_window::window_resize_available,
