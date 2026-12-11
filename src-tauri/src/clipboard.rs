@@ -108,9 +108,51 @@ impl ObservedGeneration {
 }
 
 const CAPTURE_RETRY: Duration = Duration::from_millis(500);
+const CAPTURE_POLL_IDLE: Duration = Duration::from_millis(20);
+const CAPTURE_POLL_ACTIVE: Duration = Duration::from_millis(2);
+const READ_RETRY_BACKOFF: [Duration; 5] = [
+    Duration::from_millis(25),
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    CAPTURE_RETRY,
+];
 const MAX_PENDING_CAPTURES: usize = 32;
 const MAX_PENDING_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 type CaptureResult = Result<Option<String>, AppError>;
+
+#[derive(Default)]
+struct ReadRetry {
+    state: Option<(u64, Instant, usize)>,
+}
+
+impl ReadRetry {
+    fn clear(&mut self) {
+        self.state = None;
+    }
+
+    fn is_waiting(&self, generation: u64, now: Instant) -> bool {
+        self.state
+            .is_some_and(|(expected, at, _)| expected == generation && now < at)
+    }
+
+    fn schedule(&mut self, generation: u64, now: Instant) -> (Duration, usize) {
+        let attempt = match self.state {
+            Some((expected, _, previous)) if expected == generation => {
+                (previous + 1).min(READ_RETRY_BACKOFF.len() - 1)
+            }
+            _ => 0,
+        };
+        let delay = READ_RETRY_BACKOFF[attempt];
+        self.state = Some((generation, now + delay, attempt));
+        (delay, attempt)
+    }
+
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        let (_, at, _) = self.state?;
+        Some(at.saturating_duration_since(now))
+    }
+}
 
 #[derive(Default)]
 struct CaptureQueue {
@@ -128,6 +170,10 @@ fn capture_rejected(error: &AppError) -> bool {
 }
 
 impl CaptureQueue {
+    fn has_in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
     fn push(&mut self, snapshot: Captured) -> Result<(), AppError> {
         let bytes = match &snapshot.payload {
             ClipPayload::Text(text) => text.len(),
@@ -231,7 +277,7 @@ impl ClipboardService {
         let (sender, receiver) = mpsc::sync_channel(32);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let state = Arc::new(Mutex::new(State::default()));
-        let paste = Arc::new(crate::paste::PasteService::start(app));
+        let paste = Arc::new(crate::paste::PasteService::start(app.clone()));
         let service = Self {
             sender,
             state: state.clone(),
@@ -260,22 +306,34 @@ impl ClipboardService {
                 let mut enabled = block(core.capture_policy()).is_ok_and(|p| p.enabled);
                 let mut tracker = ObservedGeneration::default();
                 let generation = tracker.sync(watch.generation());
-                let mut read_retry = None;
+                let mut read_retry = ReadRetry::default();
                 let mut captures = CaptureQueue::default();
                 if let Ok(mut s) = state.lock() {
                     s.set_availability(generation.is_ok(), generation.err());
                 }
                 let _ = ready_tx.send(Ok(()));
+                let notify_main = |app: &Option<tauri::AppHandle>| {
+                    if let Some(app) = app {
+                        let _ = tauri::Emitter::emit_to(app, "main", "history-changed", ());
+                    }
+                };
                 loop {
                     #[cfg(target_os = "windows")]
                     context.pump();
-                    match receiver.recv_timeout(Duration::from_millis(20)) {
+                    let wait = if captures.has_in_flight() {
+                        CAPTURE_POLL_ACTIVE
+                    } else if let Some(remaining) = read_retry.remaining(Instant::now()) {
+                        remaining.clamp(CAPTURE_POLL_ACTIVE, CAPTURE_POLL_IDLE)
+                    } else {
+                        CAPTURE_POLL_IDLE
+                    };
+                    match receiver.recv_timeout(wait) {
                         Ok(Request::Policy(input, reply)) => {
                             let response = block(core.update_capture_policy(input));
                             if let Ok(policy) = &response {
                                 let was_enabled = enabled;
                                 enabled = policy.enabled;
-                                read_retry = None;
+                                read_retry.clear();
                                 if !was_enabled || !enabled {
                                     let generation = tracker.sync(watch.generation());
                                     captures = CaptureQueue::default();
@@ -373,7 +431,7 @@ impl ClipboardService {
                                     Ok(None)
                                 };
                                 let usage =
-                                    ids.into_iter().try_for_each(|id| block(core.mark_used(id)));
+                                    ids.iter().try_for_each(|id| block(core.mark_used(id.clone())));
                                 let mut result = CopyResult {
                                     copied: true,
                                     usage_saved: usage.is_ok(),
@@ -396,7 +454,16 @@ impl ClipboardService {
                                         )
                                     })();
                                     match dispatched {
-                                        Ok(()) => result.paste_requested = true,
+                                        Ok(()) => {
+                                            result.paste_requested = true;
+                                            match block(core.promote_pasted(ids)) {
+                                                Ok(()) => notify_main(&app),
+                                                Err(error) => {
+                                                    result.usage_saved = false;
+                                                    result.warning = Some(error);
+                                                }
+                                            }
+                                        }
                                         Err(e) => result.warning = Some(e),
                                     }
                                 }
@@ -420,8 +487,14 @@ impl ClipboardService {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
                     if let Some(outcome) = captures.advance(&core) {
+                        let mut notify = outcome.is_err();
                         if let Ok(mut s) = state.lock() {
+                            let had_error = s.error.is_some();
                             s.report_capture(outcome.map(|id| id.is_some()));
+                            notify |= had_error && s.error.is_none();
+                        }
+                        if notify {
+                            notify_main(&app);
                         }
                     }
                     let observed = match watch.generation() {
@@ -446,10 +519,8 @@ impl ClipboardService {
                         tracker.record(observed);
                         continue;
                     }
-                    if !tracker.should_capture(observed)
-                        || read_retry
-                            .is_some_and(|(generation, at)| generation == observed && Instant::now() < at)
-                    {
+                    let now = Instant::now();
+                    if !tracker.should_capture(observed) || read_retry.is_waiting(observed, now) {
                         continue;
                     }
                     let captured = stable_read(&context, &marker, &mut watch, observed)
@@ -466,23 +537,49 @@ impl ClipboardService {
                     match captured {
                         Ok(queued) => {
                             tracker.record(observed);
-                            read_retry = None;
+                            read_retry.clear();
                             // An empty clipboard confirms access has recovered. Keep content
                             // rejections visible if the clipboard changes without a new save.
-                            if !queued {
-                                if let Ok(mut s) = state.lock() {
+                            if queued {
+                                // Submit to storage immediately instead of waiting for the next poll tick.
+                                if let Some(outcome) = captures.advance(&core) {
+                                    let mut notify = outcome.is_err();
+                                    if let Ok(mut s) = state.lock() {
+                                        let had_error = s.error.is_some();
+                                        s.report_capture(outcome.map(|id| id.is_some()));
+                                        notify |= had_error && s.error.is_none();
+                                    }
+                                    if notify {
+                                        notify_main(&app);
+                                    }
+                                }
+                            } else {
+                                let cleared = state.lock().is_ok_and(|mut s| {
+                                    let had_error = s.error.is_some();
                                     s.capture_finished(false);
+                                    had_error && s.error.is_none()
+                                });
+                                if cleared {
+                                    notify_main(&app);
                                 }
                             }
                         }
                         Err(e) => {
-                            if capture_rejected(&e) {
+                            let surface_error = if capture_rejected(&e) {
                                 tracker.record(observed);
+                                read_retry.clear();
+                                true
                             } else {
-                                read_retry = Some((observed, Instant::now() + CAPTURE_RETRY));
-                            }
-                            if let Ok(mut s) = state.lock() {
-                                s.report_capture(Err(e));
+                                // Windows apps briefly hold OpenClipboard while publishing formats;
+                                // retry quietly at 25ms/50ms before surfacing a transient error.
+                                let (_, attempt) = read_retry.schedule(observed, Instant::now());
+                                attempt >= 2
+                            };
+                            if surface_error {
+                                if let Ok(mut s) = state.lock() {
+                                    s.report_capture(Err(e));
+                                }
+                                notify_main(&app);
                             }
                         }
                     }
@@ -501,8 +598,7 @@ impl ClipboardService {
         })
     }
     pub async fn status(&self) -> Result<ClipboardStatus, AppError> {
-        let policy = self.core.capture_policy().await?;
-        let history_revision = self.core.history_revision().await?;
+        let (policy, history_revision) = self.core.clipboard_status_snapshot().await?;
         let s = self.state.lock().map_err(|_| error())?;
         Ok(ClipboardStatus {
             policy,
@@ -786,6 +882,38 @@ mod tests {
         assert_eq!(tracker.sync(Ok(10)).unwrap(), 10);
         assert!(!tracker.should_capture(10));
         assert!(tracker.should_capture(11));
+    }
+
+    #[test]
+    fn read_retry_uses_fast_progressive_backoff_and_resets_per_generation() {
+        let mut retry = ReadRetry::default();
+        let start = Instant::now();
+        assert!(!retry.is_waiting(1, start));
+        assert!(retry.remaining(start).is_none());
+
+        let expected_delays = [
+            Duration::from_millis(25),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+            Duration::from_millis(500),
+        ];
+        let mut now = start;
+        for (index, delay) in expected_delays.into_iter().enumerate() {
+            let expected_attempt = index.min(READ_RETRY_BACKOFF.len() - 1);
+            assert_eq!(retry.schedule(1, now), (delay, expected_attempt));
+            assert!(retry.is_waiting(1, now + Duration::from_millis(1)));
+            assert!(!retry.is_waiting(2, now + Duration::from_millis(1)));
+            now += delay;
+            assert!(!retry.is_waiting(1, now));
+        }
+
+        // A new clipboard generation starts back at the shortest retry interval.
+        assert_eq!(retry.schedule(2, now), (Duration::from_millis(25), 0));
+        retry.clear();
+        assert!(!retry.is_waiting(2, now));
+        assert!(retry.remaining(now).is_none());
     }
 
     #[test]

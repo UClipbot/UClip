@@ -258,7 +258,11 @@ pub struct HistoryItem {
     pub height: Option<u32>,
     pub file_count: u32,
     pub revision: String,
-    /// UTF-16 offsets into preview. Matching stays in the bounded Rust regex engine.
+    /// Context around a search match in the content or note.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub match_preview: Option<String>,
+    /// UTF-16 offsets into match_preview when present, otherwise into preview.
     pub match_ranges: Vec<(u32, u32)>,
     /// One-based position in the same scope before applying the search term.
     pub original_position: Option<u32>,

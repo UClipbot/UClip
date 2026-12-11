@@ -1,7 +1,9 @@
 import { t, formatHistoryDate, formatHistoryTime, getLocale } from '../i18n';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { safeError } from './client';
+import { createRefreshScheduler, sameClipboardStatus } from './historyRefresh';
 import { useClipDetail } from './useClipDetail';
 import { HISTORY_BATCH, MAX_CACHED_ROWS, missingWindow, type HistoryRange } from './historyWindow';
 import { omitHistoryRows } from './selection';
@@ -202,7 +204,7 @@ export function useHistory(
     }),
     [query, regex, pinnedOnly, collectionId, type],
   );
-  const refresh = useCallback(
+  const runRefresh = useCallback(
     async (force = false) => {
       if (!native || (!force && mutation.current)) return;
       const generation = ++statusGeneration.current;
@@ -213,7 +215,7 @@ export function useHistory(
       try {
         const next = await invoke<ClipboardStatus>('clipboard_status');
         if (!current()) return;
-        setStatus(next);
+        setStatus((previous) => (sameClipboardStatus(previous, next) ? previous : next));
         if (!settingsOnly && collectionsRevision.current !== next.historyRevision) {
           const updateCollections = invoke<CollectionsSnapshot>('collections_list')
             .then((categories) => {
@@ -234,24 +236,47 @@ export function useHistory(
     },
     [native, settingsOnly],
   );
+  const refreshScheduler = useMemo(() => createRefreshScheduler(runRefresh), [runRefresh]);
+  const refresh = useCallback((force = false) => refreshScheduler.run(force), [refreshScheduler]);
   const refreshStatus = useCallback(() => refresh(false), [refresh]);
   useEffect(() => {
     mounted.current = true;
     if (!native) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
+    let unlisten: (() => void) | undefined;
+    const wake = () => {
+      if (!stopped) void refresh();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') wake();
+    };
     const tick = async () => {
       await refresh();
       if (!stopped) timer = setTimeout(tick, 750);
     };
     void tick();
+    window.addEventListener('focus', wake);
+    document.addEventListener('visibilitychange', onVisibility);
+    if (!settingsOnly) {
+      void listen('history-changed', wake)
+        .then((stop) => {
+          if (stopped) stop();
+          else unlisten = stop;
+        })
+        .catch(() => {});
+    }
     return () => {
       mounted.current = false;
       stopped = true;
+      refreshScheduler.cancel();
       statusGeneration.current++;
       clearTimeout(timer);
+      window.removeEventListener('focus', wake);
+      document.removeEventListener('visibilitychange', onVisibility);
+      unlisten?.();
     };
-  }, [native, refresh]);
+  }, [native, settingsOnly, refresh, refreshScheduler]);
   useEffect(() => {
     if (!native || settingsOnly || mutating || queryError || current) return;
     let active = true;
@@ -572,6 +597,7 @@ export function useHistory(
         id: item.id,
         revision: item.revision,
         savedAt: item.capturedAt,
+        matchPreview: item.matchPreview ?? undefined,
         matchRanges: item.matchRanges,
         originalPosition: item.originalPosition ?? undefined,
         native: true,

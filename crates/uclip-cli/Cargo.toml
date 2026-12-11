@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 uclip-core = { path = "../uclip-core" }
 uclip-runtime = { path = "../uclip-runtime" }
+chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 serde.workspace = true

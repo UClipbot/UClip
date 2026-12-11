@@ -1,6 +1,6 @@
 use std::{path::PathBuf, sync::Arc};
 
-use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Semaphore};
 
 use crate::{AppError, ErrorCode, SettingsSnapshot, Storage, SyncCapacity, UpdateSettings};
 
@@ -14,12 +14,15 @@ enum Request {
     Shutdown(Reply<()>),
 }
 
-/// Bounded admission, one SQLite writer, and a WAL read-only connection for latency-sensitive reads.
+/// Bounded admission, one SQLite writer, and WAL read-only connections for latency-sensitive reads.
 #[derive(Clone)]
 pub struct CoreService {
     sender: mpsc::Sender<Request>,
     reader: Arc<Mutex<Option<rusqlite::Connection>>>,
     read_admission: Arc<Semaphore>,
+    history_reader: Arc<Mutex<Option<rusqlite::Connection>>>,
+    history_read_admission: Arc<Semaphore>,
+    history_changes: watch::Sender<i64>,
 }
 
 impl CoreService {
@@ -28,14 +31,27 @@ impl CoreService {
         let (ready_tx, ready_rx) = oneshot::channel();
         let reader = Arc::new(Mutex::new(None));
         let worker_reader = reader.clone();
+        let history_reader = Arc::new(Mutex::new(None));
+        let worker_history_reader = history_reader.clone();
+        let (history_changes, _) = watch::channel(0);
+        let worker_history_changes = history_changes.clone();
         std::thread::Builder::new()
             .name("uclip-storage".into())
             .spawn(move || {
-                let mut storage = match Storage::open(&path)
-                    .and_then(|storage| Ok((storage, Storage::open_readonly(&path)?)))
-                {
-                    Ok((storage, read_connection)) => {
+                let mut storage = match Storage::open(&path).and_then(|storage| {
+                    let initial_revision =
+                        crate::history::history_revision_number(&storage.connection)?;
+                    Ok((
+                        storage,
+                        Storage::open_readonly(&path)?,
+                        Storage::open_readonly(&path)?,
+                        initial_revision,
+                    ))
+                }) {
+                    Ok((storage, read_connection, history_connection, initial_revision)) => {
                         *worker_reader.blocking_lock() = Some(read_connection);
+                        *worker_history_reader.blocking_lock() = Some(history_connection);
+                        worker_history_changes.send_replace(initial_revision);
                         let _ = ready_tx.send(Ok(()));
                         storage
                     }
@@ -46,13 +62,31 @@ impl CoreService {
                 };
                 while let Some(request) = receiver.blocking_recv() {
                     match request {
-                        Request::Operation(run) => run(Ok(&mut storage)),
+                        Request::Operation(run) => {
+                            let before_changes = storage.connection.total_changes();
+                            run(Ok(&mut storage));
+                            if storage.connection.total_changes() != before_changes {
+                                if let Ok(revision) =
+                                    crate::history::history_revision_number(&storage.connection)
+                                {
+                                    worker_history_changes.send_if_modified(|current| {
+                                        if *current != revision {
+                                            *current = revision;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    });
+                                }
+                            }
+                        }
                         Request::Update(input, reply) => {
                             let _ = reply.send(storage.update_settings(input));
                         }
                         Request::Shutdown(reply) => {
                             receiver.close();
                             *worker_reader.blocking_lock() = None;
+                            *worker_history_reader.blocking_lock() = None;
                             // Requests admitted behind shutdown are rejected explicitly.
                             while let Some(pending) = receiver.blocking_recv() {
                                 match pending {
@@ -83,30 +117,61 @@ impl CoreService {
             sender,
             reader,
             read_admission: Arc::new(Semaphore::new(QUEUE_CAPACITY)),
+            history_reader,
+            history_read_admission: Arc::new(Semaphore::new(QUEUE_CAPACITY)),
+            history_changes,
         })
     }
 
-    async fn read_only<T: Send + 'static>(
-        &self,
+    pub fn subscribe_history_changes(&self) -> watch::Receiver<i64> {
+        self.history_changes.subscribe()
+    }
+
+    async fn read_on<T: Send + 'static>(
+        reader: &Arc<Mutex<Option<rusqlite::Connection>>>,
+        admission: &Arc<Semaphore>,
         operation: impl FnOnce(&rusqlite::Connection) -> Result<T, AppError> + Send + 'static,
     ) -> Result<T, AppError> {
-        let permit = self
-            .read_admission
+        let permit = admission
             .clone()
             .try_acquire_owned()
             .map_err(|_| AppError::new(ErrorCode::Busy))?;
         // Queue behind the connection asynchronously so only one read occupies the blocking pool.
-        let guard = self.reader.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || {
+        let guard = reader.clone().lock_owned().await;
+        let run = move || {
             // Keep admission and connection ownership even if the caller stops waiting.
             let _permit = permit;
             let connection = guard
                 .as_ref()
                 .ok_or_else(|| AppError::new(ErrorCode::Unavailable))?;
             operation(connection)
-        })
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle
+                .spawn_blocking(run)
+                .await
+                .map_err(|_| AppError::new(ErrorCode::Unavailable))?,
+            Err(_) => run(),
+        }
+    }
+
+    async fn read_only<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&rusqlite::Connection) -> Result<T, AppError> + Send + 'static,
+    ) -> Result<T, AppError> {
+        Self::read_on(&self.reader, &self.read_admission, operation).await
+    }
+
+    async fn history_read_only<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&rusqlite::Connection) -> Result<T, AppError> + Send + 'static,
+    ) -> Result<T, AppError> {
+        Self::read_on(
+            &self.history_reader,
+            &self.history_read_admission,
+            operation,
+        )
         .await
-        .map_err(|_| AppError::new(ErrorCode::Unavailable))?
     }
 
     fn submit(&self, request: Request) -> Result<(), AppError> {
@@ -187,9 +252,21 @@ impl CoreService {
         self.operation(|s| s.replica_inventory()).await
     }
 
-    pub async fn replica_usage(&self) -> Result<(SyncCapacity, u32), AppError> {
-        self.operation(|s| Ok((s.replica_capacity()?, s.replica_local_only_count()?)))
+    pub async fn replica_paste_order(&self) -> Result<crate::ReplicaPasteOrder, AppError> {
+        self.history_read_only(Storage::replica_paste_order_on)
             .await
+    }
+
+    pub async fn apply_replica_paste_order(
+        &self,
+        order: crate::ReplicaPasteOrder,
+    ) -> Result<bool, AppError> {
+        self.operation(move |s| s.apply_replica_paste_order(order))
+            .await
+    }
+
+    pub async fn replica_usage(&self) -> Result<(SyncCapacity, u32), AppError> {
+        self.history_read_only(Storage::replica_usage_on).await
     }
 
     pub async fn replica_entry(
@@ -217,8 +294,9 @@ impl CoreService {
         slot_revision: Option<String>,
         staged: Vec<crate::FileReplacement>,
     ) -> Result<crate::ClipPayload, AppError> {
-        self.operation(move |s| {
-            s.clipboard_payload(
+        self.history_read_only(move |conn| {
+            Storage::clipboard_payload_on(
+                conn,
                 &ids,
                 history_revision.as_deref(),
                 slot_revision.as_deref(),
@@ -233,10 +311,16 @@ impl CoreService {
     }
 
     pub async fn capture_policy(&self) -> Result<crate::CapturePolicy, AppError> {
-        self.operation(|s| s.capture_policy()).await
+        self.read_only(crate::history::read_capture_policy).await
     }
     pub async fn history_revision(&self) -> Result<String, AppError> {
-        self.operation(|s| s.history_revision()).await
+        self.read_only(crate::history::read_history_revision).await
+    }
+    pub async fn clipboard_status_snapshot(
+        &self,
+    ) -> Result<(crate::CapturePolicy, String), AppError> {
+        self.read_only(crate::history::read_clipboard_status_snapshot)
+            .await
     }
     pub async fn update_capture_policy(
         &self,
@@ -266,10 +350,10 @@ impl CoreService {
             .await
     }
     pub async fn collections(&self) -> Result<crate::CollectionsSnapshot, AppError> {
-        self.operation(|s| s.collections()).await
+        self.read_only(Storage::collections_on).await
     }
     pub async fn collection_counts(&self) -> Result<crate::CollectionCounts, AppError> {
-        self.operation(|s| s.collection_counts()).await
+        self.history_read_only(Storage::collection_counts_on).await
     }
     pub async fn create_collection(
         &self,
@@ -308,7 +392,8 @@ impl CoreService {
         &self,
         clip: crate::ClipVersion,
     ) -> Result<crate::EditableContent, AppError> {
-        self.operation(move |s| s.editable_content(clip)).await
+        self.history_read_only(move |conn| Storage::editable_content_on(conn, &clip))
+            .await
     }
 
     pub async fn edit_clip(&self, request: crate::EditClip) -> Result<(), AppError> {
@@ -337,7 +422,7 @@ impl CoreService {
         &self,
         request: crate::HistoryQuery,
     ) -> Result<crate::HistoryPage, AppError> {
-        self.operation(move |s| s.history(request)).await
+        self.history_window(request, false, None).await
     }
     pub async fn history_window(
         &self,
@@ -345,7 +430,7 @@ impl CoreService {
         trash: bool,
         count: Option<u32>,
     ) -> Result<crate::HistoryPage, AppError> {
-        self.operation(move |s| s.history_window(request, trash, count))
+        self.history_read_only(move |conn| Storage::history_window_on(conn, request, trash, count))
             .await
     }
     pub async fn history_content(
@@ -364,8 +449,10 @@ impl CoreService {
         on_first_page: Option<impl FnOnce(crate::HistoryPage) + Send + 'static>,
         is_current: impl Fn() -> bool + Send + 'static,
     ) -> Result<crate::HistoryPage, AppError> {
-        self.operation(move |s| s.search_history(request, trash, count, on_first_page, is_current))
-            .await
+        self.history_read_only(move |conn| {
+            Storage::search_history_on(conn, request, trash, count, on_first_page, is_current)
+        })
+        .await
     }
     pub async fn quick_paste_slots(
         &self,
@@ -436,18 +523,20 @@ impl CoreService {
             .await
     }
     pub async fn read_clip(&self, id: String) -> Result<crate::ClipPayload, AppError> {
-        self.operation(move |s| s.read_clip(&id)).await
+        self.read_clip_in_history(id, None).await
     }
     pub async fn read_clip_in_history(
         &self,
         id: String,
         expected_revision: Option<String>,
     ) -> Result<crate::ClipPayload, AppError> {
-        self.operation(move |s| s.read_clip_in_history(&id, expected_revision.as_deref()))
-            .await
+        self.history_read_only(move |conn| {
+            Storage::read_clip_in_history_on(conn, &id, expected_revision.as_deref())
+        })
+        .await
     }
     pub async fn read_clips(&self, ids: Vec<String>) -> Result<crate::ClipPayload, AppError> {
-        self.operation(move |s| s.read_clips(&ids)).await
+        self.clipboard_payload(ids, None, None, Vec::new()).await
     }
     pub async fn read_clips_at_revision(
         &self,
@@ -479,6 +568,9 @@ impl CoreService {
     }
     pub async fn mark_used(&self, id: String) -> Result<(), AppError> {
         self.operation(move |s| s.mark_used(&id)).await
+    }
+    pub async fn promote_pasted(&self, ids: Vec<String>) -> Result<(), AppError> {
+        self.operation(move |s| s.promote_pasted(&ids)).await
     }
     pub async fn change_clip_pin(
         &self,
@@ -553,10 +645,14 @@ mod tests {
     async fn full_queue_returns_busy_before_accepting_work() {
         // Keep receiver alive without a consumer to test admission deterministically.
         let (sender, _receiver) = mpsc::channel(1);
+        let (history_changes, _) = watch::channel(0);
         let service = CoreService {
             sender,
             reader: Arc::new(Mutex::new(None)),
             read_admission: Arc::new(Semaphore::new(QUEUE_CAPACITY)),
+            history_reader: Arc::new(Mutex::new(None)),
+            history_read_admission: Arc::new(Semaphore::new(QUEUE_CAPACITY)),
+            history_changes,
         };
         let _first = service.submit_operation(|_| Ok(())).unwrap();
         assert_eq!(
@@ -605,5 +701,90 @@ mod tests {
                 assert_eq!(service.settings().await.unwrap().revision, "0");
                 service.shutdown().await.unwrap();
             });
+    }
+
+    #[tokio::test]
+    async fn history_changes_notify_on_capture_and_reads_bypass_blocked_writer() {
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let service = CoreService::open(directory.path().join("notify.sqlite3"))
+            .await
+            .unwrap();
+        let mut changes = service.subscribe_history_changes();
+        assert_eq!(*changes.borrow(), 0);
+
+        let id = service
+            .capture_with_source(
+                crate::ClipPayload::Text("captured item".into()),
+                Some("Terminal".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), changes.changed())
+            .await
+            .expect("capture commit should notify subscribers")
+            .unwrap();
+        let revision = *changes.borrow_and_update();
+        assert_eq!(revision, 1);
+
+        // Hold the writer thread open and verify status, collections, and history reads still finish.
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocked = service
+            .submit_operation(move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            })
+            .unwrap();
+        entered_rx.await.unwrap();
+
+        let (policy, status_rev) =
+            tokio::time::timeout(Duration::from_secs(1), service.clipboard_status_snapshot())
+                .await
+                .expect("clipboard status read should not wait behind writer")
+                .unwrap();
+        assert!(policy.enabled);
+        assert_eq!(status_rev, "1");
+
+        let collections = tokio::time::timeout(Duration::from_secs(1), service.collections())
+            .await
+            .expect("collections read should not wait behind writer")
+            .unwrap();
+        assert_eq!(collections.revision, "1");
+
+        let page = tokio::time::timeout(
+            Duration::from_secs(1),
+            service.history(crate::HistoryQuery {
+                query: String::new(),
+                regex: false,
+                kind: None,
+                pinned_only: false,
+                collection_id: None,
+                offset: 0,
+                expected_revision: None,
+            }),
+        )
+        .await
+        .expect("history read should not wait behind writer")
+        .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, id);
+
+        // Holding history_reader must not stall clipboard_status_snapshot on the fast reader.
+        let _history_guard = service.history_reader.lock().await;
+        let (_, fast_rev) =
+            tokio::time::timeout(Duration::from_secs(1), service.clipboard_status_snapshot())
+                .await
+                .expect("status read should not wait behind history search reader")
+                .unwrap();
+        assert_eq!(fast_rev, "1");
+        drop(_history_guard);
+
+        let _ = release_tx.send(());
+        blocked.await.unwrap().unwrap();
+        service.shutdown().await.unwrap();
     }
 }

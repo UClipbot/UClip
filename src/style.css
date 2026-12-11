@@ -22,6 +22,8 @@ body,
 body {
   background: var(--background);
   color: var(--text);
+  -webkit-user-select: none;
+  user-select: none;
   font:
     14px/1.5 Inter,
     -apple-system,
@@ -107,6 +109,13 @@ button:hover {
 }
 ::selection {
   background: var(--selection);
+}
+input,
+textarea,
+.full-content,
+.clip-note-card-body {
+  -webkit-user-select: text;
+  user-select: text;
 }
 ::-webkit-scrollbar {
   width: 6px;
@@ -773,7 +782,7 @@ option {
   gap: 4px;
   height: auto;
 }
-.clip-grid .clip-excerpt {
+.clip-grid .clip-excerpt:not(.clip-excerpt--matched) {
   white-space: pre-wrap;
 }
 .clip-grid .row-leading {
@@ -928,7 +937,6 @@ option {
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  user-select: text;
 }
 .code-content {
   font:
@@ -1847,8 +1855,6 @@ kbd {
   background: var(--raised);
   color: var(--text);
   box-shadow: 0 8px 32px var(--modal-shadow);
-  user-select: text;
-  -webkit-user-select: text;
 }
 .hover-preview-header {
   display: flex;
@@ -1907,8 +1913,6 @@ kbd {
   flex-direction: column;
   min-height: 0;
   background: var(--panel);
-  user-select: text;
-  -webkit-user-select: text;
 }
 .native-preview-header {
   display: flex;

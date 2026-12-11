@@ -1601,8 +1601,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
           break;
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
   });
 
   function createClip(event: FormEvent) {
@@ -1964,11 +1964,12 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                         0: index + 1,
                         1: t(typeNames[clip.type]),
                         2:
-                          clip.type === 'text'
+                          clip.matchPreview?.slice(0, 60) ??
+                          (clip.type === 'text'
                             ? clip.content.slice(0, 60)
                             : clip.type === 'image'
                               ? (clip.size ?? '')
-                              : clip.title,
+                              : clip.title),
                       }),
                       clip.originalPosition &&
                         t('original_item_number', { 0: clip.originalPosition }),
@@ -2035,8 +2036,14 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                         </span>
                       ))}
                     <span className="row-content">
-                      <span className="clip-excerpt">
-                        {clip.type === 'image' ? (
+                      <span
+                        className={
+                          clip.matchPreview ? 'clip-excerpt clip-excerpt--matched' : 'clip-excerpt'
+                        }
+                      >
+                        {clip.matchPreview ? (
+                          <Highlighted text={clip.matchPreview} ranges={clip.matchRanges} />
+                        ) : clip.type === 'image' ? (
                           clip.size
                         ) : appearance.native ? (
                           <Highlighted
@@ -2303,6 +2310,18 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                     <button role="menuitem" onClick={() => menuAction(() => openPreview(menuClip))}>
                       <Icon name="text" size={15} />
                       {t('view_full_content')}
+                    </button>
+                  )}
+                  {appearance.native && !menuClip.deleted && menuClip.type === 'image' && (
+                    <button
+                      role="menuitem"
+                      disabled={!ready}
+                      onClick={() =>
+                        menuAction(() => void windowAction(() => desktop.pinImage(menuClip.id)))
+                      }
+                    >
+                      <Icon name="pin" size={15} />
+                      {t('pin_image_to_desktop')}
                     </button>
                   )}
                   {appearance.native && !menuClip.deleted && menuClip.type !== 'image' && (

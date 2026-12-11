@@ -13,6 +13,33 @@ use crate::{AppError, ClipPayload, ErrorCode, Storage, SyncCapacity};
 pub(crate) const MAX_ENTITIES: u32 = 25_000;
 const MAX_PAYLOAD_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 const MAX_DEVICES: usize = 32;
+pub(crate) const MAX_REPLICA_PASTE_TIME: i64 = 9_007_199_254_740_991;
+const PASTE_CLOCK_SKEW_MS: i64 = 60_000;
+
+pub(crate) fn paste_time_ceiling(now: i64) -> i64 {
+    now.saturating_add(PASTE_CLOCK_SKEW_MS)
+        .min(MAX_REPLICA_PASTE_TIME)
+}
+
+pub fn replica_paste_time_ceiling() -> i64 {
+    paste_time_ceiling(crate::history::now())
+}
+
+/// Latest successful paste time in milliseconds per shared clip identity.
+pub type ReplicaPasteOrder = BTreeMap<Uuid, i64>;
+
+pub fn validate_replica_paste_order(order: &ReplicaPasteOrder) -> Result<(), AppError> {
+    if order.len() > MAX_ENTITIES as usize {
+        return Err(AppError::new(ErrorCode::LimitExceeded));
+    }
+    if order
+        .values()
+        .any(|time| !(1..=MAX_REPLICA_PASTE_TIME).contains(time))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ReplicaType {
@@ -1041,7 +1068,9 @@ fn project_entry(
     Ok(())
 }
 
-fn normalize_names(conn: &rusqlite::Connection) -> Result<bool, AppError> {
+fn pending_name_normalizations(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<(String, String, String)>, AppError> {
     let mut statement = conn.prepare(
         "SELECT c.id,c.name,c.name_key,n.name FROM collections c JOIN replica_names n USING(id)
          WHERE c.deleted=0 ORDER BY c.id",
@@ -1084,19 +1113,35 @@ fn normalize_names(conn: &rusqlite::Connection) -> Result<bool, AppError> {
             updates.push((id, next, next_key));
         }
     }
-    for (id, _, _) in &updates {
+    Ok(updates)
+}
+
+fn apply_name_normalizations(
+    conn: &rusqlite::Connection,
+    updates: &[(String, String, String)],
+) -> Result<(), AppError> {
+    for (id, _, _) in updates {
         conn.execute(
             "UPDATE collections SET name_key=char(1)||id WHERE id=?1",
             [id],
         )?;
     }
-    for (id, name, key) in &updates {
+    for (id, name, key) in updates {
         conn.execute(
             "UPDATE collections SET name=?1,name_key=?2,revision=revision+1 WHERE id=?3",
             params![name, key, id],
         )?;
     }
-    Ok(!updates.is_empty())
+    Ok(())
+}
+
+fn normalize_names(conn: &rusqlite::Connection) -> Result<bool, AppError> {
+    let updates = pending_name_normalizations(conn)?;
+    if updates.is_empty() {
+        return Ok(false);
+    }
+    apply_name_normalizations(conn, &updates)?;
+    Ok(true)
 }
 
 fn enroll(tx: &Transaction<'_>, from_now: bool) -> Result<(), AppError> {
@@ -1239,20 +1284,31 @@ impl Storage {
 
     pub fn replica_inventory(&mut self) -> Result<Vec<ReplicaStamp>, AppError> {
         let tx = self.connection.transaction()?;
-        tx.execute("UPDATE replica_state SET applying=1 WHERE singleton=1", [])?;
-        if normalize_names(&tx)? {
+        let updates = pending_name_normalizations(&tx)?;
+        if !updates.is_empty() {
+            tx.execute("UPDATE replica_state SET applying=1 WHERE singleton=1", [])?;
+            apply_name_normalizations(&tx, &updates)?;
             tx.execute(
                 "UPDATE history_meta SET revision=revision+1 WHERE singleton=1",
                 [],
             )?;
+            tx.execute("UPDATE replica_state SET applying=0 WHERE singleton=1", [])?;
         }
-        tx.execute("UPDATE replica_state SET applying=0 WHERE singleton=1", [])?;
-        tx.execute(
-            "DELETE FROM replica_grants WHERE NOT EXISTS(
+        let has_orphan_grants: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replica_grants WHERE NOT EXISTS(
                 SELECT 1 FROM replica_grant_refs r WHERE r.token=replica_grants.token
-            )",
+            ))",
             [],
+            |row| row.get(0),
         )?;
+        if has_orphan_grants {
+            tx.execute(
+                "DELETE FROM replica_grants WHERE NOT EXISTS(
+                    SELECT 1 FROM replica_grant_refs r WHERE r.token=replica_grants.token
+                )",
+                [],
+            )?;
+        }
         let entries = {
             let mut statement = tx.prepare(
                 "SELECT kind,id,writer,counter,clock,removed,changed_at FROM replica_entities
@@ -1266,8 +1322,69 @@ impl Storage {
         Ok(entries)
     }
 
+    pub fn replica_paste_order(&self) -> Result<ReplicaPasteOrder, AppError> {
+        Self::replica_paste_order_on(&self.connection)
+    }
+
+    pub(crate) fn replica_paste_order_on(
+        connection: &rusqlite::Connection,
+    ) -> Result<ReplicaPasteOrder, AppError> {
+        let mut statement = connection.prepare(
+            "SELECT c.id,c.pasted_at FROM clips c WHERE c.pasted_at>0 AND c.pasted_at<=?1
+             AND (SELECT enrolled FROM replica_state WHERE singleton=1)=1
+             AND NOT EXISTS(SELECT 1 FROM replica_local_clips l WHERE l.id=c.id)",
+        )?;
+        let mut rows = statement.query([replica_paste_time_ceiling()])?;
+        let mut order = ReplicaPasteOrder::new();
+        while let Some(row) = rows.next()? {
+            let id = Uuid::parse_str(row.get_ref(0)?.as_str().map_err(|_| storage_error())?)
+                .map_err(|_| storage_error())?;
+            order.insert(id, row.get(1)?);
+        }
+        validate_replica_paste_order(&order)?;
+        Ok(order)
+    }
+
+    pub fn apply_replica_paste_order(
+        &mut self,
+        order: ReplicaPasteOrder,
+    ) -> Result<bool, AppError> {
+        validate_replica_paste_order(&order)?;
+        if order.is_empty() {
+            return Ok(false);
+        }
+        let order = serde_json::to_string(&order).map_err(|_| storage_error())?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !enrolled(&tx)? {
+            return Err(AppError::new(ErrorCode::Unavailable));
+        }
+        // Update the projection only. The content replica and clip revision stay valid.
+        let changed = tx.execute(
+            "UPDATE clips AS c SET pasted_at=rank.value FROM json_each(?1) AS rank
+             WHERE c.id=rank.key AND rank.value<=?2 AND c.pasted_at<rank.value
+             AND NOT EXISTS(SELECT 1 FROM replica_local_clips l WHERE l.id=c.id)",
+            params![order, replica_paste_time_ceiling()],
+        )? != 0;
+        if changed {
+            tx.execute(
+                "UPDATE history_meta SET revision=revision+1 WHERE singleton=1",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     pub fn replica_local_only_count(&self) -> Result<u32, AppError> {
-        Ok(self.connection.query_row(
+        Self::replica_local_only_count_on(&self.connection)
+    }
+
+    pub(crate) fn replica_local_only_count_on(
+        connection: &rusqlite::Connection,
+    ) -> Result<u32, AppError> {
+        Ok(connection.query_row(
             "SELECT count(*) FROM replica_local_clips l JOIN clips c USING(id) WHERE c.deleted=0",
             [],
             |row| row.get(0),
@@ -1275,10 +1392,26 @@ impl Storage {
     }
 
     pub fn replica_capacity(&self) -> Result<SyncCapacity, AppError> {
+        Self::replica_capacity_on(&self.connection)
+    }
+
+    pub(crate) fn replica_capacity_on(
+        connection: &rusqlite::Connection,
+    ) -> Result<SyncCapacity, AppError> {
         Ok(SyncCapacity {
-            used_bytes: sync_payload_bytes(&self.connection)?,
+            used_bytes: sync_payload_bytes(connection)?,
             limit_bytes: MAX_PAYLOAD_BYTES,
         })
+    }
+
+    pub(crate) fn replica_usage_on(
+        connection: &rusqlite::Connection,
+    ) -> Result<(SyncCapacity, u32), AppError> {
+        let snapshot = connection.unchecked_transaction()?;
+        Ok((
+            Self::replica_capacity_on(&snapshot)?,
+            Self::replica_local_only_count_on(&snapshot)?,
+        ))
     }
 
     pub fn replica_entry(
@@ -1453,5 +1586,20 @@ mod tests {
         assert!(restored.failure.is_none());
         assert_eq!(restored.completed.len(), 3);
         assert_eq!(CAPACITY_CHECKS.with(Cell::get), 0, "restoring clips");
+    }
+
+    #[test]
+    fn idle_replica_inventory_performs_no_sqlite_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Storage::open(&directory.path().join("inventory.sqlite3")).unwrap();
+        store.enroll_replica().unwrap();
+        store.create_text("shared item".into()).unwrap();
+
+        let changes_before = store.connection.total_changes();
+        let revision_before = store.history_revision().unwrap();
+        let inventory = store.replica_inventory().unwrap();
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(store.connection.total_changes(), changes_before);
+        assert_eq!(store.history_revision().unwrap(), revision_before);
     }
 }

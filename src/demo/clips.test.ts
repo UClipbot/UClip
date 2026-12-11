@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest';
+import { assert, expect, test } from 'vitest';
 import { initialClips, queryClips } from './clips';
 
 test('regex searches complete multiline content and rejects invalid expressions visibly', () => {
@@ -10,6 +10,21 @@ test('regex searches complete multiline content and rejects invalid expressions 
   const invalid = queryClips(initialClips, 'all', 'all', '[', true, false);
   expect(invalid.error).not.toBe('');
   expect(invalid.items).toEqual([]);
+});
+
+test('regex highlights consuming matches after many empty matches', () => {
+  const [example] = initialClips;
+  assert(example);
+  const clip = {
+    ...example,
+    content: `${'earlier entries\n'.repeat(40)}🦀 near Needle42 ${'details '.repeat(40)}`,
+  };
+  const [item] = queryClips([clip], 'all', 'all', 'Needle42|\\b', true, false).items;
+  assert(item);
+  expect(item.matchPreview).toMatch(/^….+🦀 near Needle42 .*…$/s);
+  expect(item.matchRanges?.map(([start, end]) => item.matchPreview?.slice(start, end))).toEqual([
+    'Needle42',
+  ]);
 });
 
 test('deleted examples leave ordinary views while remaining recoverable in trash', () => {

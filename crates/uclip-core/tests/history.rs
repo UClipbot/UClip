@@ -26,6 +26,11 @@ fn history_preview_preserves_nuls_and_limits_unicode_characters() {
     let search = storage.history(query("tail")).unwrap();
     assert_eq!(list.items[0].preview, preview);
     assert_eq!(search.items[0].preview, preview);
+    assert_eq!(
+        search.items[0].match_preview.as_deref(),
+        Some(format!("…{}tail", "🦀".repeat(12)).as_str())
+    );
+    assert_eq!(search.items[0].match_ranges, vec![(25, 29)]);
 }
 
 #[test]
@@ -563,6 +568,184 @@ fn copy_usage_is_separate_and_does_not_change_capture_order() {
     assert_eq!(page.items[0].id, b);
     assert!(page.items[1].last_used_at.is_some());
 }
+
+#[test]
+fn paste_promotes_locally_in_history_and_quick_paste_without_changing_sync_versions() {
+    for synchronized in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paste-order.sqlite3");
+        let mut storage = Storage::open(&path).unwrap();
+        if synchronized {
+            storage.enroll_replica().unwrap();
+        }
+        let a = storage.create_text("matching older".into()).unwrap();
+        let b = storage.create_text("matching newer".into()).unwrap();
+        let pinned = storage.create_text("matching pinned".into()).unwrap();
+        storage
+            .change_clip_pin(ChangeClipPin {
+                id: pinned.clone(),
+                expected_revision: "0".into(),
+                pinned: true,
+            })
+            .unwrap();
+        let inventory = storage.replica_inventory().unwrap();
+        let captured_at = storage
+            .history(query("older"))
+            .unwrap()
+            .items
+            .remove(0)
+            .captured_at;
+
+        storage.mark_used(&a).unwrap();
+        storage.promote_pasted(std::slice::from_ref(&a)).unwrap();
+        assert_eq!(storage.history(query("")).unwrap().items[1].id, a);
+        assert_eq!(storage.quick_paste_slots(true, 5).unwrap()[0].id, a);
+
+        storage.promote_pasted(&[b.clone(), a.clone()]).unwrap();
+        let revision = storage.history_revision().unwrap();
+        let missing = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            storage
+                .promote_pasted(&[missing, a.clone()])
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(storage.history_revision().unwrap(), revision);
+        assert!(storage.replica_inventory().unwrap() == inventory);
+        drop(storage);
+
+        let storage = Storage::open(&path).unwrap();
+        let page = storage.history(query("matching")).unwrap();
+        assert_eq!(page.items[0].id, pinned);
+        assert_eq!(page.items[1].id, b);
+        assert_eq!(page.items[2].id, a);
+        assert_eq!(page.items[2].captured_at, captured_at);
+        assert_eq!(storage.quick_paste_slots(false, 5).unwrap()[0].id, b);
+        assert_eq!(storage.quick_paste_slots(true, 5).unwrap()[1].id, a);
+    }
+}
+
+#[test]
+fn synced_paste_order_leaves_local_only_and_permanently_deleted_clips_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut storage = Storage::open(&dir.path().join("order.sqlite3")).unwrap();
+    let local = storage.create_text("local only".into()).unwrap();
+    storage.save_replica_profile("{}".into(), true).unwrap();
+    let shared = storage.create_text("shared".into()).unwrap();
+    let local_uuid = local.parse().unwrap();
+    let shared_uuid = shared.parse().unwrap();
+    storage
+        .promote_pasted(&[shared.clone(), local.clone()])
+        .unwrap();
+    let mut order = storage.replica_paste_order().unwrap();
+    assert_eq!(order.len(), 1);
+    assert_eq!(order.insert(local_uuid, order[&shared_uuid] + 102), None);
+    *order.get_mut(&shared_uuid).unwrap() += 100;
+    let versions = storage.replica_inventory().unwrap();
+    assert!(storage.apply_replica_paste_order(order.clone()).unwrap());
+    assert_eq!(storage.history(query("")).unwrap().items[0].id, shared);
+    assert_eq!(
+        storage.replica_paste_order().unwrap(),
+        [(shared_uuid, order[&shared_uuid])].into()
+    );
+    assert!(storage.replica_inventory().unwrap() == versions);
+    let revision = storage.history_revision().unwrap();
+    assert!(!storage.apply_replica_paste_order(order.clone()).unwrap());
+    assert_eq!(storage.history_revision().unwrap(), revision);
+
+    storage
+        .change_clip_deletion(ChangeClipDeletion {
+            id: shared.clone(),
+            expected_revision: "0".into(),
+            deleted: true,
+        })
+        .unwrap();
+    *order.get_mut(&shared_uuid).unwrap() += 1;
+    assert!(storage.apply_replica_paste_order(order.clone()).unwrap());
+    assert_eq!(storage.history(query("")).unwrap().items[0].id, local);
+    storage
+        .purge_trash(PurgeTrash::All(EmptyTrash {
+            expected_revision: storage.history_revision().unwrap(),
+        }))
+        .unwrap();
+    assert!(!storage.apply_replica_paste_order(order).unwrap());
+    assert!(storage.replica_paste_order().unwrap().is_empty());
+    assert_eq!(
+        storage.read_clip(&shared).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+}
+
+#[test]
+fn future_capture_and_paste_times_do_not_advance_the_paste_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("local.sqlite3");
+    let mut a = Storage::open(&dir.path().join("remote.sqlite3")).unwrap();
+    let mut b = Storage::open(&db).unwrap();
+    a.enroll_replica().unwrap();
+    b.enroll_replica().unwrap();
+    let future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 86_400_000;
+    let skewed = a
+        .create_text("record from a device one day ahead".into())
+        .unwrap();
+    let stamp = a.replica_inventory().unwrap().remove(0);
+    let mut entry = a.replica_entry(&stamp).unwrap().unwrap();
+    let Some(ReplicaBody::Clip { captured_at, .. }) = &mut entry.body else {
+        panic!("expected a clip")
+    };
+    *captured_at = future;
+    b.apply_replica_entry(entry).unwrap();
+    let normal = b.create_text("ordinary clip".into()).unwrap();
+    let normal_uuid = normal.parse().unwrap();
+    b.promote_pasted(std::slice::from_ref(&normal)).unwrap();
+    let order = b.replica_paste_order().unwrap();
+    assert!(order[&normal_uuid] < future);
+    assert!(!b
+        .apply_replica_paste_order([(normal_uuid, future)].into())
+        .unwrap());
+    assert_eq!(b.replica_paste_order().unwrap(), order);
+
+    let skewed_clip = b
+        .history(query(""))
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|item| item.id == skewed)
+        .unwrap();
+    b.change_clip_deletion(ChangeClipDeletion {
+        id: skewed,
+        expected_revision: skewed_clip.revision,
+        deleted: true,
+    })
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let new = b.create_text("saved after paste".into()).unwrap();
+    assert_eq!(b.history(query("")).unwrap().items[0].id, new);
+
+    // The v26 paste-order schema can contain a rank copied from a future capture time.
+    drop(b);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE clips SET pasted_at=?1 WHERE id=?2",
+        rusqlite::params![future, normal],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "ALTER TABLE keyboard_bindings DROP COLUMN vi_mode; PRAGMA user_version=26;",
+    )
+    .unwrap();
+    drop(conn);
+    let b = Storage::open(&db).unwrap();
+    assert!(!b.keyboard_bindings().unwrap().vi_mode);
+    assert!(b.replica_paste_order().unwrap().is_empty());
+    assert_eq!(b.history(query("")).unwrap().items[0].id, new);
+}
+
 #[test]
 fn paused_policy_update_is_revision_guarded_and_transactional() {
     let dir = tempfile::tempdir().unwrap();
@@ -664,7 +847,16 @@ fn file_filters_and_search_use_real_paths_not_json_escapes_and_images_are_not_em
     assert_eq!(s.history(query(&private)).unwrap().total, 1);
     let mut q = query(&anchored);
     q.regex = true;
-    assert_eq!(s.history(q).unwrap().total, 1);
+    let page = s.history(q).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(
+        page.items[0].match_preview.as_deref(),
+        Some(private.as_str())
+    );
+    assert_eq!(
+        page.items[0].match_ranges,
+        vec![(0, private.encode_utf16().count() as u32)]
+    );
 }
 
 fn deletion(
@@ -987,19 +1179,77 @@ fn v2_migration_seeds_current_identities_and_rolls_back_on_failure() {
 }
 
 #[test]
-fn highlight_ranges_use_utf16_and_regex_matches_beyond_the_preview_still_count() {
+fn search_highlights_utf16_ranges_in_context_even_beyond_the_preview() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Storage::open(&dir.path().join("highlight.sqlite3")).unwrap();
     enabled(&mut s, 500);
     s.capture(ClipPayload::Text("🦀 中文\nSECOND line".into()))
         .unwrap();
     let page = s.history(query("中文")).unwrap();
+    assert_eq!(
+        page.items[0].match_preview.as_deref(),
+        Some("🦀 中文\nSECOND line")
+    );
     assert_eq!(page.items[0].match_ranges, vec![(3, 5)]);
-    s.capture(ClipPayload::Text(format!("{}tail", "x".repeat(400))))
+    s.capture(ClipPayload::Text(format!(
+        "{}🦀 before\nMATCH-42 after {}",
+        "prefix ".repeat(80),
+        "suffix ".repeat(80)
+    )))
+    .unwrap();
+    let page = s
+        .history(HistoryQuery {
+            regex: true,
+            ..query(r"(?m)^match-\d+")
+        })
         .unwrap();
-    let page = s.history(query("tail")).unwrap();
     assert_eq!(page.total, 1);
-    assert!(page.items[0].match_ranges.is_empty());
+    let item = &page.items[0];
+    let excerpt = item.match_preview.as_deref().unwrap();
+    assert!(excerpt.starts_with("…"));
+    assert!(excerpt.ends_with("…"));
+    assert!(excerpt.contains("🦀 before\nMATCH-42 after suffix"));
+    assert_eq!(item.match_ranges, vec![(14, 22)]);
+
+    let page = s
+        .history(HistoryQuery {
+            regex: true,
+            ..query("^$")
+        })
+        .unwrap();
+    assert!(page.items.is_empty());
+    let page = s
+        .history(HistoryQuery {
+            regex: true,
+            ..query("^|$")
+        })
+        .unwrap();
+    assert_eq!(page.total, 2);
+    assert!(page.items.iter().all(|item| item.match_preview.is_none()));
+
+    let id = s
+        .create_text(format!("{}nearby Needle42 context", "filler\n".repeat(40)))
+        .unwrap();
+    let page = s
+        .history(HistoryQuery {
+            regex: true,
+            ..query("(?m)^|Needle42")
+        })
+        .unwrap();
+    let item = page.items.iter().find(|item| item.id == id).unwrap();
+    let text: Vec<_> = item
+        .match_preview
+        .as_ref()
+        .unwrap()
+        .encode_utf16()
+        .collect();
+    let [(start, end)] = item.match_ranges.as_slice() else {
+        panic!("expected the visible match")
+    };
+    assert_eq!(
+        String::from_utf16(&text[*start as usize..*end as usize]).unwrap(),
+        "Needle42"
+    );
 }
 
 #[test]
@@ -1464,6 +1714,12 @@ fn clip_notes_work_for_all_types_are_searchable_copied_and_survive_v23_migration
         found.items[0].note.as_deref(),
         Some("Hero banner\nfinal export")
     );
+    assert_eq!(found.items[0].preview, "图片 4 × 4");
+    assert_eq!(
+        found.items[0].match_preview.as_deref(),
+        Some("Hero banner\nfinal export")
+    );
+    assert_eq!(found.items[0].match_ranges, vec![(0, 11)]);
 
     // Copying to a collection preserves the note.
     let collection = storage

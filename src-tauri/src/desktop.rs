@@ -261,6 +261,7 @@ pub fn show(app: &tauri::AppHandle, toggle: bool) -> Result<(), AppError> {
     if let Some(activation) = activation {
         activation.request(&window)?;
     }
+    let _ = app.emit_to("main", "history-changed", ());
     Ok(())
 }
 // Public platform APIs avoid Tauri show(), which activates windows on macOS/Windows.
@@ -532,6 +533,9 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
                     let _ = save_placement(&app).await;
                 }
             });
+        }
+        WindowEvent::Focused(true) => {
+            let _ = app.emit_to("main", "history-changed", ());
         }
         WindowEvent::Focused(false) => {
             let epoch = state.geometry_epoch.load(Ordering::SeqCst);

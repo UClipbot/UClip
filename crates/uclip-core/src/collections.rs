@@ -41,7 +41,11 @@ pub(crate) fn ensure_collection(connection: &Connection, id: &str) -> Result<(),
 
 impl Storage {
     pub fn collections(&self) -> Result<CollectionsSnapshot, AppError> {
-        let snapshot = self.connection.unchecked_transaction()?;
+        Self::collections_on(&self.connection)
+    }
+
+    pub(crate) fn collections_on(connection: &Connection) -> Result<CollectionsSnapshot, AppError> {
+        let snapshot = connection.unchecked_transaction()?;
         let mut statement = snapshot.prepare(
             "SELECT id,name,revision FROM collections WHERE deleted=0 ORDER BY sequence,id",
         )?;
@@ -56,12 +60,18 @@ impl Storage {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(CollectionsSnapshot {
             items,
-            revision: self.history_revision()?,
+            revision: crate::history::read_history_revision(&snapshot)?,
         })
     }
 
     pub fn collection_counts(&self) -> Result<CollectionCounts, AppError> {
-        let snapshot = self.connection.unchecked_transaction()?;
+        Self::collection_counts_on(&self.connection)
+    }
+
+    pub(crate) fn collection_counts_on(
+        connection: &Connection,
+    ) -> Result<CollectionCounts, AppError> {
+        let snapshot = connection.unchecked_transaction()?;
         let mut statement = snapshot.prepare(
             "SELECT c.id,(SELECT count(*) FROM clips WHERE collection=c.id AND deleted=0)
              FROM collections c WHERE c.deleted=0",
@@ -71,7 +81,7 @@ impl Storage {
             .collect::<Result<BTreeMap<_, _>, _>>()?;
         Ok(CollectionCounts {
             counts,
-            revision: self.history_revision()?,
+            revision: crate::history::read_history_revision(&snapshot)?,
         })
     }
 

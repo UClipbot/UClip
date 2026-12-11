@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
 use crate::{AppError, ErrorCode, Language, SettingsSnapshot, Theme, UpdateSettings};
 
-pub const SCHEMA_VERSION: u32 = 25;
+pub const SCHEMA_VERSION: u32 = 28;
 pub(crate) const APPLICATION_ID: i64 = 0x434c4e58; // Stable database format ID (CLNX), independent of the product name.
 
 /// Owned by one dedicated worker. No Tauri handles or frontend state enter storage.
@@ -244,11 +244,36 @@ impl Storage {
             crate::replica::migrate_clip_note(&tx)?;
             tx.pragma_update(None, "user_version", 24)?;
         }
-        if version < 25 {
-            tx.execute_batch(
-                "ALTER TABLE keyboard_bindings ADD COLUMN vi_mode INTEGER NOT NULL DEFAULT 0 CHECK(vi_mode IN (0,1));",
+        if version < 28 {
+            // The Vi and paste-order changes used overlapping schema versions during development.
+            let has_vi_mode: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('keyboard_bindings') WHERE name='vi_mode')",
+                [],
+                |row| row.get(0),
             )?;
-            tx.pragma_update(None, "user_version", 25)?;
+            if !has_vi_mode {
+                tx.execute_batch(
+                    "ALTER TABLE keyboard_bindings ADD COLUMN vi_mode INTEGER NOT NULL DEFAULT 0 CHECK(vi_mode IN (0,1));",
+                )?;
+            }
+            crate::history::migrate_paste_order(&tx)?;
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS clips_pasted_for_sync;
+                 CREATE INDEX clips_pasted_for_sync ON clips(pasted_at,id) WHERE pasted_at>0;
+                 CREATE INDEX IF NOT EXISTS clips_capture_eviction_order
+                    ON clips(collection,deleted,pinned,origin,sequence,id);",
+            )?;
+            if tx.execute(
+                "UPDATE clips SET pasted_at=0 WHERE pasted_at>?1",
+                [crate::replica::replica_paste_time_ceiling()],
+            )? != 0
+            {
+                tx.execute(
+                    "UPDATE history_meta SET revision=revision+1 WHERE singleton=1",
+                    [],
+                )?;
+            }
+            tx.pragma_update(None, "user_version", 28)?;
         }
         tx.commit()?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
@@ -261,7 +286,7 @@ impl Storage {
         storage.auxiliary_window_size(crate::AuxiliaryWindow::Settings)?;
         storage
             .connection
-            .prepare("SELECT source_app,note FROM clips LIMIT 0")?;
+            .prepare("SELECT source_app,note,paste_sequence,pasted_at FROM clips LIMIT 0")?;
         storage.history_revision()?;
         crate::history::validate_payload_usage(&storage.connection)?;
         storage.desktop_preferences()?;
@@ -285,6 +310,7 @@ impl Storage {
         )?;
         connection.busy_timeout(Duration::from_secs(2))?;
         connection.pragma_update(None, "query_only", true)?;
+        connection.pragma_update(None, "cache_size", -16384)?;
         Ok(connection)
     }
 

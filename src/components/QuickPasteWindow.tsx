@@ -23,9 +23,17 @@ import { useAppearance } from '../platform/useAppearance';
 import { globalShortcutKeyCode } from '../platform/globalShortcut';
 import { WindowResizeGrip } from './WindowResizeGrip';
 import { WindowResizeHandles } from './WindowResizeHandles';
+import { ActionMenu } from './ActionMenu';
 import { Icon } from './Icon';
 
 const noItems: QuickPasteItem[] = [];
+type ItemMenu = {
+  anchor: HTMLButtonElement;
+  token: string;
+  slot: number;
+  request?: number;
+  point?: { x: number; y: number };
+};
 
 function modifiers(event: KeyboardEvent) {
   return (
@@ -42,6 +50,7 @@ export function QuickPasteWindow() {
   const [error, setError] = useState('');
   const [refreshError, setRefreshError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [itemMenu, setItemMenu] = useState<ItemMenu | null>(null);
   const [search, setSearch] = useState<{ token: string; query: string; request: number } | null>(
     null,
   );
@@ -71,6 +80,18 @@ export function QuickPasteWindow() {
   const items = query ? (found?.items ?? noItems) : (view?.items ?? noItems);
   const searchPending = !!query && !found;
   const loading = query ? searchPending : view?.loading;
+  const menu =
+    view &&
+    itemMenu &&
+    itemMenu.token === view.token &&
+    itemMenu.request === found?.request &&
+    items[itemMenu.slot] &&
+    !loading &&
+    !busy &&
+    !view.result &&
+    !view.feedbackOnly
+      ? itemMenu
+      : null;
 
   function clearViPrefix() {
     viPrefixRef.current = null;
@@ -132,6 +153,7 @@ export function QuickPasteWindow() {
           pressedKeysRef.current.clear();
           composingRef.current = false;
           setError('');
+          setItemMenu(null);
           setSearch(null);
           setMatches(null);
           setComposing(false);
@@ -271,6 +293,7 @@ export function QuickPasteWindow() {
     clearViPrefix();
     composingRef.current = false;
     ++nextRequest.current;
+    setItemMenu(null);
     setSearch(null);
     setMatches(null);
     setComposing(false);
@@ -287,6 +310,7 @@ export function QuickPasteWindow() {
   function updateSearch(token: string, query: string) {
     const request = ++nextRequest.current;
     setError('');
+    setItemMenu(null);
     setMatches(null);
     setSearch({ token, query, request });
   }
@@ -294,6 +318,7 @@ export function QuickPasteWindow() {
   async function act(session: QuickPasteSnapshot, action: () => Promise<unknown>) {
     if (acting.current) return;
     acting.current = true;
+    setItemMenu(null);
     setBusy(true);
     setError('');
     try {
@@ -537,8 +562,8 @@ export function QuickPasteWindow() {
         if (!isRepeat) void act(session, () => expandQuickPaste(session.token));
       }
     };
-    window.addEventListener('keydown', handle);
-    return () => window.removeEventListener('keydown', handle);
+    document.addEventListener('keydown', handle);
+    return () => document.removeEventListener('keydown', handle);
   }, [
     os,
     view?.token,
@@ -640,6 +665,31 @@ export function QuickPasteWindow() {
                     void act(view, () => selectQuickPaste(view.token, index, found?.request));
                   }
                 }}
+                aria-haspopup="menu"
+                aria-expanded={menu?.slot === index}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  if (!canActivateSlot(view, index)) return;
+                  setItemMenu({
+                    anchor: event.currentTarget,
+                    token: view.token,
+                    slot: index,
+                    request: found?.request,
+                    point: { x: event.clientX, y: event.clientY },
+                  });
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10'))
+                    return;
+                  event.preventDefault();
+                  if (event.nativeEvent.isComposing || !canActivateSlot(view, index)) return;
+                  setItemMenu({
+                    anchor: event.currentTarget,
+                    token: view.token,
+                    slot: index,
+                    request: found?.request,
+                  });
+                }}
               >
                 <kbd>{index + 1}</kbd>
                 {item.thumbnail ? (
@@ -667,6 +717,36 @@ export function QuickPasteWindow() {
             </li>
           ))}
         </ol>
+      )}
+      {view && menu && (
+        <ActionMenu anchor={menu.anchor} point={menu.point} onClose={() => setItemMenu(null)}>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              if (canActivateSlot(view, menu.slot)) {
+                void act(view, () => selectQuickPaste(menu.token, menu.slot, menu.request));
+              }
+            }}
+          >
+            <Icon name="copy" size={15} />
+            {t(view.copyOnly ? 'copy' : 'paste')}
+          </button>
+          {items[menu.slot]?.kind === 'image' && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                if (canActivateSlot(view, menu.slot)) {
+                  void act(view, () => pinQuickPasteImage(menu.token, menu.slot, menu.request));
+                }
+              }}
+            >
+              <Icon name="pin" size={15} />
+              {t('pin_image_to_desktop')}
+            </button>
+          )}
+        </ActionMenu>
       )}
       <div role="status" className="quick-paste-status">
         {result &&

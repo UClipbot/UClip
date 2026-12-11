@@ -5,6 +5,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use chrono::{DateTime, SecondsFormat};
 use clap::Args;
 use serde::Serialize;
 use uclip_core::{
@@ -280,16 +281,16 @@ struct FullItem {
 pub async fn list(
     core: &CoreService,
     args: Listing,
-    query: String,
-    regex: bool,
-    kind: Option<ClipKind>,
+    search: Option<(String, bool)>,
 ) -> Result<(), AppError> {
-    let default_limit = if kind.is_some() { 20 } else { 10 };
+    let is_search = search.is_some();
+    let (query, regex) = search.unwrap_or_default();
+    let default_limit = if is_search { 20 } else { 10 };
     let limit = args.limit.unwrap_or(default_limit);
     let mut query = HistoryQuery {
         query,
         regex,
-        kind,
+        kind: is_search.then_some(ClipKind::Text),
         pinned_only: false,
         collection_id: collection_id(core, args.collection).await?,
         offset: 0,
@@ -309,14 +310,28 @@ pub async fn list(
     if args.json {
         return crate::print_json(&page);
     }
-    for item in page.items {
+    for (index, item) in page.items.into_iter().enumerate() {
         let preview = serde_json::to_string(&item.preview).map_err(|_| crate::unavailable())?;
         let kind = match item.kind {
             ClipKind::Text => "text",
             ClipKind::Image => "image",
             ClipKind::Files => "files",
         };
-        let line = format!("{}\t{kind}\t{preview}", item.id);
+        let id = item.id;
+        let line = if is_search {
+            format!("{id}\t{kind}\t{preview}")
+        } else {
+            let position = index + 1;
+            // The history store refreshes captured_at when the content is edited.
+            let modified_at = item
+                .captured_at
+                .parse()
+                .ok()
+                .and_then(DateTime::from_timestamp_millis)
+                .map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true))
+                .unwrap_or(item.captured_at);
+            format!("{position}\t{modified_at}\t{id}\t{kind}\t{preview}")
+        };
         output(line.as_bytes(), true)?;
     }
     Ok(())

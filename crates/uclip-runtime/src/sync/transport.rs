@@ -5,8 +5,8 @@ use std::{
 
 use serde::{de::DeserializeOwned, Serialize};
 use uclip_core::{
-    AppError, CoreService, ErrorCode, ReplicaBody, ReplicaEntry, ReplicaStamp, ReplicaType,
-    SyncRemoteProgress,
+    validate_replica_paste_order, AppError, CoreService, ErrorCode, ReplicaBody, ReplicaEntry,
+    ReplicaPasteOrder, ReplicaStamp, ReplicaType, SyncRemoteProgress,
 };
 
 pub(super) const MAX_RECORD: usize = 52 * 1024 * 1024;
@@ -97,8 +97,39 @@ pub(super) trait ReplicaTransport {
     fn repack(&mut self, _entries: Vec<ReplicaEntry>) -> Result<(), AppError> {
         Ok(())
     }
+    fn reconcile_paste_order(
+        &mut self,
+        _core: &CoreService,
+        _available: &[ReplicaStamp],
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
     /// Archive transports can publish available versions before the round is complete.
     fn commit(&mut self, available: Vec<ReplicaStamp>, complete: bool) -> Result<(), AppError>;
+}
+
+pub(super) fn paste_order_delta(
+    current: &ReplicaPasteOrder,
+    offered: &ReplicaPasteOrder,
+) -> ReplicaPasteOrder {
+    offered
+        .iter()
+        .filter(|(id, time)| current.get(id).is_none_or(|old| old < *time))
+        .map(|(&id, &time)| (id, time))
+        .collect()
+}
+
+pub(super) fn merge_paste_order(
+    core: &CoreService,
+    current: &ReplicaPasteOrder,
+    offered: &ReplicaPasteOrder,
+) -> Result<bool, AppError> {
+    validate_replica_paste_order(offered).map_err(|_| invalid())?;
+    let updates = paste_order_delta(current, offered);
+    if updates.is_empty() {
+        return Ok(false);
+    }
+    block(core.apply_replica_paste_order(updates))
 }
 
 fn payload_bytes(entry: &ReplicaEntry) -> usize {
@@ -321,6 +352,16 @@ pub(super) fn reconcile_with_progress(
     }
     finish_batch(transport, &mut batch, &mut available, &mut failed);
     available.sort_by(|a, b| (&a.id, &a.writer, a.counter).cmp(&(&b.id, &b.writer, b.counter)));
+    if failed.as_ref().is_none_or(|error| {
+        matches!(
+            error.code,
+            ErrorCode::SyncData | ErrorCode::InvalidInput | ErrorCode::LimitExceeded
+        )
+    }) {
+        if let Err(error) = transport.reconcile_paste_order(core, &available) {
+            failed.get_or_insert(error);
+        }
+    }
     let complete = !pending && failed.is_none();
     if complete {
         let candidates = transport.compaction_candidates(&available);

@@ -13,14 +13,17 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     XChaCha20Poly1305, XNonce,
 };
-use serde::{Deserialize, Serialize};
+use serde::{ser::SerializeMap, Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
-use uclip_core::{AppError, ErrorCode, ReplicaEntry, ReplicaStamp};
+use uclip_core::{
+    replica_paste_time_ceiling, validate_replica_paste_order, AppError, CoreService, ErrorCode,
+    ReplicaEntry, ReplicaPasteOrder, ReplicaStamp, ReplicaType,
+};
 use uuid::Uuid;
 
 use super::transport::{
-    decode, encode, invalid, limit, unavailable, FetchSource, ReplicaTransport, MAX_INVENTORY,
-    MAX_RECORD, MAX_STAMPS,
+    block, decode, encode, invalid, limit, merge_paste_order, unavailable, FetchSource,
+    ReplicaTransport, MAX_INVENTORY, MAX_RECORD, MAX_STAMPS,
 };
 
 const MAGIC: &[u8] = b"UClip encrypted sync v1\0";
@@ -200,11 +203,28 @@ enum RecordStorage {
     Pack(u32),
 }
 
-#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 struct ManifestV5 {
     version: u8,
     packs: Vec<ManifestPack>,
     records: Vec<(ReplicaStamp, RecordStorage)>,
+    #[serde(default)]
+    paste_order: ReplicaPasteOrder,
+}
+
+impl Serialize for ManifestV5 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.paste_order.is_empty() {
+            return (self.version, &self.packs, &self.records).serialize(serializer);
+        }
+        // The original V5 reader also accepts named fields and skips fields it does not know.
+        let mut map = serializer.serialize_map(Some(4))?;
+        map.serialize_entry("version", &self.version)?;
+        map.serialize_entry("packs", &self.packs)?;
+        map.serialize_entry("records", &self.records)?;
+        map.serialize_entry("paste_order", &self.paste_order)?;
+        map.end()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -288,6 +308,9 @@ pub(super) struct Archive<'a, S> {
     device: String,
     generation: Option<u64>,
     own: Vec<(ReplicaStamp, StoredLocation)>,
+    own_paste_order: ReplicaPasteOrder,
+    remote_paste_order: ReplicaPasteOrder,
+    next_paste_order: Option<ReplicaPasteOrder>,
     own_locations: HashMap<String, StoredLocation>,
     candidates: HashMap<String, Vec<StoredLocation>>,
     pack_members: HashMap<String, Result<Arc<HashSet<String>>, AppError>>,
@@ -310,6 +333,9 @@ impl<S: ArchiveStore> Archive<'static, S> {
             key,
             generation: None,
             own: Vec::new(),
+            own_paste_order: ReplicaPasteOrder::new(),
+            remote_paste_order: ReplicaPasteOrder::new(),
+            next_paste_order: None,
             own_locations: HashMap::new(),
             candidates: HashMap::new(),
             pack_members: HashMap::new(),
@@ -331,6 +357,9 @@ impl<S: ArchiveStore> Archive<'static, S> {
             key,
             generation: None,
             own: Vec::new(),
+            own_paste_order: ReplicaPasteOrder::new(),
+            remote_paste_order: ReplicaPasteOrder::new(),
+            next_paste_order: None,
             own_locations: HashMap::new(),
             candidates: HashMap::new(),
             pack_members: HashMap::new(),
@@ -377,6 +406,9 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
             key,
             generation: None,
             own: Vec::new(),
+            own_paste_order: ReplicaPasteOrder::new(),
+            remote_paste_order: ReplicaPasteOrder::new(),
+            next_paste_order: None,
             own_locations: HashMap::new(),
             candidates: HashMap::new(),
             pack_members: HashMap::new(),
@@ -1111,6 +1143,12 @@ fn object_name(stamp: &ReplicaStamp) -> String {
     format!("{}.clip", stamp.key())
 }
 
+fn ranked_clip_id(stamp: &ReplicaStamp) -> Option<Uuid> {
+    (stamp.id.kind == ReplicaType::Clip && !stamp.removed)
+        .then(|| Uuid::parse_str(&stamp.id.id).ok())
+        .flatten()
+}
+
 fn pack_name(plaintext: &[u8]) -> String {
     format!("p-{:x}.pack", Sha256::digest(plaintext))
 }
@@ -1157,6 +1195,7 @@ fn validate_manifest(manifest: &ManifestV5) -> Result<(), AppError> {
             _ => {}
         }
     }
+    validate_replica_paste_order(&manifest.paste_order).map_err(|_| invalid())?;
     Ok(())
 }
 
@@ -1178,7 +1217,10 @@ fn resolve_storage(
     }
 }
 
-fn build_manifest_v5(records: &[(ReplicaStamp, StoredLocation)]) -> ManifestV5 {
+fn build_manifest_v5(
+    records: &[(ReplicaStamp, StoredLocation)],
+    paste_order: ReplicaPasteOrder,
+) -> ManifestV5 {
     let mut pack_indices = HashMap::<String, u32>::new();
     let mut packs = Vec::new();
     let mut encoded = Vec::with_capacity(records.len());
@@ -1208,6 +1250,7 @@ fn build_manifest_v5(records: &[(ReplicaStamp, StoredLocation)]) -> ManifestV5 {
         version: MANIFEST_VERSION,
         packs,
         records: encoded,
+        paste_order,
     }
 }
 
@@ -1225,6 +1268,9 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
         self.pack_members.clear();
         self.audited_pack = false;
         self.own.clear();
+        self.own_paste_order.clear();
+        self.remote_paste_order.clear();
+        self.next_paste_order = None;
         self.generation = None;
 
         let latest = self.latest()?;
@@ -1243,6 +1289,7 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
                 .retain(|name, _| live_names.contains(name.as_str()));
         }
 
+        let paste_time_ceiling = replica_paste_time_ceiling();
         for (device, (generation, name, revision)) in latest {
             let cached = self
                 .cache
@@ -1272,6 +1319,15 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
                 Vec::new()
             };
             for (stamp, storage) in manifest.records {
+                if !manifest.paste_order.is_empty() {
+                    if let Some((id, time)) = ranked_clip_id(&stamp)
+                        .and_then(|id| manifest.paste_order.get(&id).map(|&time| (id, time)))
+                        .filter(|&(_, time)| time <= paste_time_ceiling)
+                    {
+                        let latest = self.remote_paste_order.entry(id).or_default();
+                        *latest = (*latest).max(time);
+                    }
+                }
                 let location = resolve_storage(&manifest.packs, storage)?;
                 let key = stamp.key();
                 if device == self.device {
@@ -1288,6 +1344,7 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
             }
             if device == self.device {
                 self.own = device_records;
+                self.own_paste_order = manifest.paste_order;
                 self.generation = Some(generation);
             }
         }
@@ -1574,6 +1631,31 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
         Ok(())
     }
 
+    fn reconcile_paste_order(
+        &mut self,
+        core: &CoreService,
+        available: &[ReplicaStamp],
+    ) -> Result<(), AppError> {
+        // A remote union may exceed one device's capacity. Apply only ranks for clips
+        // whose content was reconciled, even if another clip failed this round.
+        let offered = if self.remote_paste_order.is_empty() {
+            ReplicaPasteOrder::new()
+        } else {
+            available
+                .iter()
+                .filter_map(ranked_clip_id)
+                .filter_map(|id| self.remote_paste_order.get(&id).map(|&time| (id, time)))
+                .collect()
+        };
+        let current = block(core.replica_paste_order())?;
+        self.next_paste_order = Some(if merge_paste_order(core, &current, &offered)? {
+            block(core.replica_paste_order())?
+        } else {
+            current
+        });
+        Ok(())
+    }
+
     fn commit(&mut self, mut available: Vec<ReplicaStamp>, complete: bool) -> Result<(), AppError> {
         self.cleanup_warning = None;
         let mut next_records = Vec::with_capacity(available.len());
@@ -1615,7 +1697,29 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
             next_records.push((stamp, location));
         }
 
-        if self.own == next_records && (self.generation.is_some() || !complete) {
+        let next_paste_order = self.next_paste_order.take().unwrap_or_default();
+        let paste_time_ceiling = replica_paste_time_ceiling();
+        let next_paste_order =
+            if next_paste_order.is_empty() && (complete || self.own_paste_order.is_empty()) {
+                next_paste_order
+            } else {
+                next_records
+                    .iter()
+                    .filter_map(|(stamp, _)| ranked_clip_id(stamp))
+                    .filter_map(|id| {
+                        let current = next_paste_order.get(&id).copied();
+                        let retained = (!complete)
+                            .then(|| self.own_paste_order.get(&id).copied())
+                            .flatten()
+                            .filter(|&time| time <= paste_time_ceiling);
+                        current.max(retained).map(|time| (id, time))
+                    })
+                    .collect()
+            };
+        if self.own == next_records
+            && self.own_paste_order == next_paste_order
+            && (self.generation.is_some() || !complete)
+        {
             if complete && self.store.manifest_backlog_limit().is_some() {
                 if let Some(generation) = self.generation {
                     let current = format!("{}-{generation:016x}.idx", self.device);
@@ -1643,13 +1747,14 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
             .checked_add(1)
             .ok_or_else(limit)?;
         let name = format!("{}-{generation:016x}.idx", self.device);
-        let manifest = build_manifest_v5(&next_records);
+        let manifest = build_manifest_v5(&next_records, next_paste_order);
         let body = self.seal(&name, &encode(&manifest, MAX_INVENTORY)?)?;
         if !self.store.create(Area::Manifests, &name, body)? {
             return Err(AppError::new(ErrorCode::Conflict));
         }
         self.committed_manifest = true;
         self.cleanup_warning = self.remove_previous_manifests(&name).err();
+        self.own_paste_order = manifest.paste_order.clone();
         if let Some(cache) = self.cache.as_deref_mut() {
             cache.manifests.insert(name, (None, manifest));
         }
@@ -1812,6 +1917,7 @@ mod tests {
                     version,
                     packs: Vec::new(),
                     records: Vec::new(),
+                    paste_order: ReplicaPasteOrder::new(),
                 },
                 MAX_INVENTORY,
             )
@@ -1819,6 +1925,209 @@ mod tests {
             let body = archive.seal(&name, &plaintext).unwrap();
             assert!(archive.store.create(Area::Manifests, &name, body).unwrap());
             assert!(matches!(archive.inventory(), Err(error) if error.code == ErrorCode::SyncData));
+        }
+    }
+
+    #[test]
+    fn large_union_of_paste_orders_keeps_clip_inventory_and_tombstones_readable() {
+        let mut store = MemoryStore::default();
+        let mut archive = Archive::new(&mut store, [23; 32], Uuid::new_v4().to_string());
+        let clips_per_device = MAX_STAMPS / 2 + 1;
+        let mut tombstone = text_entry(0, clips_per_device, 2, 0).stamp;
+        tombstone.removed = true;
+        let shared = text_entry(0, 0, 2, 0).stamp;
+        let shared_id = shared.id.id.parse().unwrap();
+        let tombstone_id = tombstone.id.id.parse().unwrap();
+        for part in 0..2 {
+            let mut order = ReplicaPasteOrder::new();
+            let mut records = Vec::new();
+            for index in 0..clips_per_device {
+                let stamp = text_entry(part, index, 2, 0).stamp;
+                order.insert(stamp.id.id.parse().unwrap(), index as i64 + 1);
+                records.push((stamp, StoredLocation::LooseClip));
+            }
+            if part == 0 {
+                order.insert(tombstone_id, 1);
+                records.push((tombstone.clone(), StoredLocation::Inline));
+            } else {
+                // A skewed rank for a shared clip must not mask the healthy device's rank.
+                order.insert(shared_id, replica_paste_time_ceiling() + 86_400_000);
+                records.push((shared.clone(), StoredLocation::LooseClip));
+            }
+            let name = format!("{}-{:016x}.idx", records[0].0.writer, 1);
+            let bytes = encode(&build_manifest_v5(&records, order), MAX_INVENTORY).unwrap();
+            let data = archive.seal(&name, &bytes).unwrap();
+            assert!(archive.store.create(Area::Manifests, &name, data).unwrap());
+        }
+
+        assert_eq!(archive.inventory().unwrap().len(), clips_per_device * 2 + 1);
+        assert_eq!(archive.remote_paste_order.len(), clips_per_device * 2);
+        assert_eq!(archive.remote_paste_order[&shared_id], 1);
+        assert!(!archive.remote_paste_order.contains_key(&tombstone_id));
+        let removed = archive.fetch(&tombstone).unwrap().unwrap();
+        assert!(removed.stamp == tombstone && removed.body.is_none());
+    }
+
+    #[test]
+    fn an_unrelated_missing_body_does_not_block_shared_paste_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = block(CoreService::open(dir.path().join("a"))).unwrap();
+        let b = block(CoreService::open(dir.path().join("b"))).unwrap();
+        for core in [&a, &b] {
+            block(core.enroll_replica()).unwrap();
+        }
+        let pasted = block(a.create_text("already shared".into())).unwrap();
+        let missing = block(a.create_text("x".repeat(PACK_ENTRY_MAX_BYTES + 256))).unwrap();
+        let a_device = block(a.replica_device()).unwrap();
+        let b_device = block(b.replica_device()).unwrap();
+        let key = [17; 32];
+        let mut store = MemoryStore::default();
+        assert!(reconcile(&a, &mut Archive::new(&mut store, key, a_device.clone())).unwrap());
+        assert!(reconcile(&b, &mut Archive::new(&mut store, key, b_device.clone())).unwrap());
+        let stamp = block(a.replica_inventory())
+            .unwrap()
+            .into_iter()
+            .find(|stamp| stamp.id.id == missing)
+            .unwrap();
+        let object = object_name(&stamp);
+        assert!(store.entries.remove(&object).is_some());
+        store.rejected = Some(object);
+
+        block(a.promote_pasted(vec![pasted.clone()])).unwrap();
+        for (core, device) in [(&a, a_device), (&b, b_device)] {
+            assert!(
+                matches!(reconcile(core, &mut Archive::new(&mut store, key, device)),
+                Err(error) if error.code == ErrorCode::LimitExceeded)
+            );
+        }
+        assert_eq!(
+            block(a.replica_paste_order()).unwrap(),
+            block(b.replica_paste_order()).unwrap()
+        );
+        assert_eq!(block(b.quick_paste_slots(true, 3)).unwrap()[0].id, pasted);
+    }
+
+    #[test]
+    fn paste_order_survives_an_offline_edit_without_republishing_clip_bodies() {
+        #[derive(Deserialize)]
+        struct LegacyManifest {
+            version: u8,
+            packs: Vec<ManifestPack>,
+            records: Vec<(ReplicaStamp, RecordStorage)>,
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let a = block(CoreService::open(directory.path().join("a"))).unwrap();
+        let b = block(CoreService::open(directory.path().join("b"))).unwrap();
+        for core in [&a, &b] {
+            block(core.enroll_replica()).unwrap();
+        }
+        let text = block(a.create_text("original content".into())).unwrap();
+        let image = block(a.capture(ClipPayload::Image {
+            width: 160,
+            height: 160,
+            rgba: vec![255; 160 * 160 * 4],
+        }))
+        .unwrap()
+        .unwrap();
+        let a_device = block(a.replica_device()).unwrap();
+        let b_device = block(b.replica_device()).unwrap();
+        let key = [19; 32];
+        let mut store = MemoryStore::default();
+        let sync = |store: &mut MemoryStore, core: &CoreService, device: &str| {
+            assert!(reconcile(core, &mut Archive::new(store, key, device.into())).unwrap());
+        };
+        sync(&mut store, &a, &a_device);
+        sync(&mut store, &b, &b_device);
+
+        let query = uclip_core::HistoryQuery {
+            query: String::new(),
+            regex: false,
+            kind: None,
+            pinned_only: false,
+            collection_id: None,
+            offset: 0,
+            expected_revision: None,
+        };
+        let record = block(b.history(query.clone()))
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|item| item.id == text)
+            .unwrap();
+        block(b.edit_clip(uclip_core::EditClip {
+            clip: uclip_core::ClipVersion {
+                id: text.clone(),
+                expected_revision: record.revision,
+            },
+            content: uclip_core::EditableContent::Text("offline edit".into()),
+        }))
+        .unwrap();
+        let versions = block(a.replica_inventory()).unwrap();
+        block(a.promote_pasted(vec![image.clone(), text.clone()])).unwrap();
+        assert!(block(a.replica_inventory()).unwrap() == versions);
+        store.writes.clear();
+        sync(&mut store, &a, &a_device);
+        assert_eq!(store.writes.len(), 1);
+        let name = store.writes[0].clone();
+        assert!(name.ends_with(".idx"));
+        let encoded = store.entries.get(&name).unwrap().clone();
+        let archive = Archive::new(&mut store, key, a_device.clone());
+        let plain = archive.open(&name, &encoded).unwrap();
+        let legacy: LegacyManifest = decode(&plain).unwrap();
+        assert_eq!(legacy.version, MANIFEST_VERSION);
+        assert_eq!(legacy.records.len(), 2);
+        let manifest: ManifestV5 = decode(&plain).unwrap();
+        assert_eq!(legacy.packs, manifest.packs);
+        assert!(legacy.records == manifest.records);
+        assert_eq!(
+            manifest.paste_order,
+            block(a.replica_paste_order()).unwrap()
+        );
+
+        sync(&mut store, &b, &b_device);
+        sync(&mut store, &a, &a_device);
+        for core in [&a, &b] {
+            assert_eq!(
+                block(core.read_clip(text.clone())).unwrap(),
+                ClipPayload::Text("offline edit".into())
+            );
+            assert_eq!(
+                block(core.history(query.clone())).unwrap().items[0].id,
+                image
+            );
+            assert_eq!(
+                block(core.replica_paste_order()).unwrap(),
+                manifest.paste_order
+            );
+        }
+        store.writes.clear();
+        sync(&mut store, &a, &a_device);
+        sync(&mut store, &b, &b_device);
+        assert!(store.writes.is_empty());
+
+        block(a.promote_pasted(vec![text.clone(), image.clone()])).unwrap();
+        block(b.promote_pasted(vec![image.clone()])).unwrap();
+        let mut expected = block(a.replica_paste_order()).unwrap();
+        for (id, time) in block(b.replica_paste_order()).unwrap() {
+            let newest = expected.entry(id).or_default();
+            *newest = (*newest).max(time);
+        }
+        sync(&mut store, &b, &b_device);
+        sync(&mut store, &a, &a_device);
+        sync(&mut store, &b, &b_device);
+        let expected_first = expected
+            .iter()
+            .min_by_key(|(id, time)| (std::cmp::Reverse(**time), **id))
+            .unwrap()
+            .0
+            .to_string();
+        for core in [&a, &b] {
+            assert_eq!(block(core.replica_paste_order()).unwrap(), expected);
+            assert_eq!(
+                block(core.quick_paste_slots(true, 3)).unwrap()[0].id,
+                expected_first
+            );
         }
     }
 

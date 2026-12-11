@@ -317,6 +317,63 @@ fn commands_round_trip_text_images_and_references_in_a_private_library() {
 }
 
 #[test]
+fn list_shows_get_positions_and_content_modification_times() {
+    use uclip_core::{ClipVersion, EditClip, EditableContent, Storage};
+
+    let temp = tempfile::tempdir().unwrap();
+    let library = temp.path().join("profile");
+    successful(run(&library, &["save", "unclassified"], b""));
+    let archive = concat!(
+        "{\"type\":\"header\",\"version\":1}\n",
+        "{\"type\":\"collection\",\"id\":\"10000000-0000-4000-8000-000000000000\",\"name\":\"Notes\"}\n",
+        "{\"type\":\"clip\",\"id\":\"20000000-0000-4000-8000-000000000000\",",
+        "\"collection\":\"10000000-0000-4000-8000-000000000000\",\"captured_at\":1767225600123,",
+        "\"last_used_at\":1767225609999,\"pinned\":true,\"kind\":\"text\",\"content\":\"Pinned\"}\n",
+        "{\"type\":\"clip\",\"id\":\"30000000-0000-4000-8000-000000000000\",",
+        "\"collection\":\"10000000-0000-4000-8000-000000000000\",\"captured_at\":1767225600456,",
+        "\"kind\":\"text\",\"content\":\"Regular\"}\n",
+        "{\"type\":\"end\"}\n",
+    );
+    successful(run(&library, &["import", "--apply"], archive.as_bytes()));
+
+    let listing = ["list", "--collection", "Notes"];
+    assert_eq!(
+        successful(run(&library, &listing, b"")),
+        concat!(
+            "1\t2026-01-01T00:00:00.123Z\t20000000-0000-4000-8000-000000000000\ttext\t\"Pinned\"\n",
+            "2\t2026-01-01T00:00:00.456Z\t30000000-0000-4000-8000-000000000000\ttext\t\"Regular\"\n",
+        )
+        .as_bytes()
+    );
+    assert_eq!(
+        successful(run(
+            &library,
+            &["get", "--collection", "Notes", "--position", "2", "--raw"],
+            b""
+        )),
+        b"Regular"
+    );
+
+    let id = "20000000-0000-4000-8000-000000000000";
+    Storage::open(&library.join("foundation.sqlite3"))
+        .unwrap()
+        .edit_clip(EditClip {
+            clip: ClipVersion {
+                id: id.into(),
+                expected_revision: "0".into(),
+            },
+            content: EditableContent::Text("Edited".into()),
+        })
+        .unwrap();
+    let updated = String::from_utf8(successful(run(&library, &listing, b""))).unwrap();
+    let first: Vec<_> = updated.lines().next().unwrap().split('\t').collect();
+    assert_eq!(first[0], "1");
+    assert_eq!(first[2..], [id, "text", "\"Edited\""]);
+    let modified = chrono::DateTime::parse_from_rfc3339(first[1]).unwrap();
+    assert_ne!(modified.timestamp_millis(), 1767225600123);
+}
+
+#[test]
 fn delete_moves_the_selected_record_to_trash_without_removing_its_file() {
     use uclip_core::{ChangeClipDeletion, ChangeClipPin, HistoryQuery, Storage};
 

@@ -274,9 +274,10 @@ pub async fn clipboard_status(
         }
         Err(error) => {
             let core = state.core.as_ref().map_err(Clone::clone)?;
+            let (policy, history_revision) = core.clipboard_status_snapshot().await?;
             Ok(uclip_core::ClipboardStatus {
-                policy: core.capture_policy().await?,
-                history_revision: core.history_revision().await?,
+                policy,
+                history_revision,
                 available: false,
                 error: Some(error.clone()),
                 paste_available: false,

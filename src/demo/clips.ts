@@ -7,6 +7,7 @@ export interface Clip {
   native?: boolean;
   revision?: string;
   savedAt?: string;
+  matchPreview?: string;
   matchRanges?: [number, number][];
   originalPosition?: number;
   id: string;
@@ -188,14 +189,9 @@ export function queryClips(
   regex: boolean,
   oldest: boolean,
 ) {
-  let matcher: (clip: Clip) => boolean;
+  let expression: RegExp;
   try {
-    const expression = regex ? new RegExp(query, 'iu') : null;
-    const needle = query.toLocaleLowerCase();
-    matcher = (clip) => {
-      const haystack = `${clip.title}\n${clip.content}\n${clip.source}\n${clip.note ?? ''}`;
-      return expression ? expression.test(haystack) : haystack.toLocaleLowerCase().includes(needle);
-    };
+    expression = new RegExp(regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
   } catch {
     return { items: [], error: 'invalid_regular_expression_check_it_and_try_again' };
   }
@@ -207,9 +203,51 @@ export function queryClips(
   });
   if (oldest) scoped.reverse();
   const items = query
-    ? scoped.flatMap((clip, index) =>
-        matcher(clip) ? [{ ...clip, originalPosition: index + 1 }] : [],
-      )
+    ? scoped.flatMap((clip, index) => {
+        const text = `${clip.title}\n${clip.content}\n${clip.source}\n${clip.note ?? ''}`;
+        const matches = text.matchAll(expression);
+        const first = matches.next().value;
+        if (!first) return [];
+        const item = { ...clip, originalPosition: index + 1 };
+        return [{ ...item, ...searchPreview(text, first, matches) }];
+      })
     : scoped;
   return { items, error: '' };
+}
+
+function searchPreview(text: string, first: RegExpMatchArray, matches: Iterator<RegExpMatchArray>) {
+  const beforeChars = 12;
+  const afterChars = 64;
+  const maxChars = 298;
+  const matchRanges: [number, number][] = [];
+  let start = 0;
+  let end = 0;
+  let match: RegExpMatchArray | undefined = first;
+  while (match && matchRanges.length < 30) {
+    const offset = match.index ?? 0;
+    if (matchRanges.length && offset >= end) break;
+    if (match[0]) {
+      const matchEnd = offset + match[0].length;
+      if (!matchRanges.length) {
+        const before = Array.from(text.slice(Math.max(0, offset - beforeChars * 2), offset))
+          .slice(-beforeChars)
+          .join('');
+        start = offset - before.length;
+        const boundedText = Array.from(text.slice(start, start + maxChars * 2))
+          .slice(0, maxChars)
+          .join('');
+        const visibleMatchEnd = Math.min(matchEnd - start, boundedText.length);
+        const after = Array.from(boundedText.slice(visibleMatchEnd)).slice(0, afterChars).join('');
+        end = start + visibleMatchEnd + after.length;
+      }
+      const prefix = start ? 1 : 0;
+      matchRanges.push([prefix + offset - start, prefix + Math.min(matchEnd, end) - start]);
+    }
+    match = matches.next().value;
+  }
+  if (!matchRanges.length) return {};
+  return {
+    matchPreview: `${start ? '…' : ''}${text.slice(start, end)}${end < text.length ? '…' : ''}`,
+    matchRanges,
+  };
 }

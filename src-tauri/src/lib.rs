@@ -63,6 +63,28 @@ pub(crate) fn local_window<'a>(
         .visible(false)
         .on_navigation(local_navigation);
     #[cfg(target_os = "windows")]
+    let builder = builder.on_page_load(|window, page| {
+        if matches!(page.event(), tauri::webview::PageLoadEvent::Started) {
+            let _ = window.with_webview(|webview| {
+                use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+                use windows_core::Interface;
+
+                // SAFETY: with_webview runs on the owning UI thread with a live controller.
+                let result = unsafe {
+                    webview
+                        .controller()
+                        .CoreWebView2()
+                        .and_then(|view| view.Settings())
+                        .and_then(|settings| settings.cast::<ICoreWebView2Settings3>())
+                        .and_then(|settings| settings.SetAreBrowserAcceleratorKeysEnabled(false))
+                };
+                if result.is_err() {
+                    eprintln!("webview_browser_shortcuts_disable_failed");
+                }
+            });
+        }
+    });
+    #[cfg(target_os = "windows")]
     if let Some(arguments) = app.state::<graphics::Preferences>().webview2_browser_args() {
         return builder.additional_browser_args(arguments);
     }
@@ -218,6 +240,15 @@ pub fn run() {
                     Err(error) => Err(error.clone()),
                 };
                 if let Ok(core) = &startup {
+                    let mut history_changes = core.subscribe_history_changes();
+                    let app_events = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        while history_changes.changed().await.is_ok() {
+                            let _ = *history_changes.borrow_and_update();
+                            let _ =
+                                tauri::Emitter::emit_to(&app_events, "main", "history-changed", ());
+                        }
+                    });
                     handle
                         .state::<auxiliary_window::SizeState>()
                         .restore(core)

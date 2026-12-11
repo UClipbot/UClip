@@ -92,7 +92,11 @@ export type HistoryQuery = { query: string, regex: boolean, kind: ClipKind | nul
 
 export type HistoryItem = { manual: boolean, sourceApp: string | null, note: string | null, pinned: boolean, collectionId: string | null, id: string, kind: ClipKind, preview: string, capturedAt: string, lastUsedAt: string | null, width: number | null, height: number | null, fileCount: number, revision: string,
 /**
- * UTF-16 offsets into preview. Matching stays in the bounded Rust regex engine.
+ * Context around a search match in the content or note.
+ */
+matchPreview?: string | null,
+/**
+ * UTF-16 offsets into match_preview when present, otherwise into preview.
  */
 matchRanges: Array<[number, number]>,
 /**

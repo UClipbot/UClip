@@ -93,6 +93,7 @@ export function useDesktop(native: boolean, interaction: boolean, manageInteract
     hide: () => invoke('hide_main_window'),
     minimize: () => invoke('minimize_window'),
     toggleMaximized: () => invoke('toggle_window_maximized'),
+    pinImage: (id: string) => invoke('pin_preview_image', { id }),
     startDrag: () =>
       invoke('start_window_drag').finally(() => {
         // The OS can consume pointerup while dragging; do not leave the blur guard stuck.

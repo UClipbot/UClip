@@ -140,21 +140,12 @@ fn run(cli: Cli) -> Result<(), AppError> {
         let core = location.open(create).await?;
         let result = match cli.command {
             Command::Get(args) => history::get(&core, args).await,
-            Command::List(args) => history::list(&core, args, String::new(), false, None).await,
+            Command::List(args) => history::list(&core, args, None).await,
             Command::Search {
                 query,
                 regex,
                 listing,
-            } => {
-                history::list(
-                    &core,
-                    listing,
-                    query,
-                    regex,
-                    Some(uclip_core::ClipKind::Text),
-                )
-                .await
-            }
+            } => history::list(&core, listing, Some((query, regex))).await,
             Command::Copy(args) => history::copy(&core, args).await,
             Command::Save(args) => history::save(&core, args).await,
             Command::Delete { id } => core.delete_clip(id.to_string()).await.map(|_| ()),

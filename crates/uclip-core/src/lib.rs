@@ -18,7 +18,8 @@ pub use history::{
 };
 pub use keyboard::*;
 pub use replica::{
-    FileReplacement, FileTicket, ReplicaBody, ReplicaEntry, ReplicaId, ReplicaStamp, ReplicaType,
+    replica_paste_time_ceiling, validate_replica_paste_order, FileReplacement, FileTicket,
+    ReplicaBody, ReplicaEntry, ReplicaId, ReplicaPasteOrder, ReplicaStamp, ReplicaType,
 };
 pub use service::CoreService;
 pub use storage::{Storage, SCHEMA_VERSION};

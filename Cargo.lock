@@ -5216,6 +5216,7 @@ name = "uclip-cli"
 version = "0.7.1"
 dependencies = [
  "base64 0.23.1",
+ "chrono",
  "clap",
  "clap_complete",
  "objc2-foundation",
@@ -5237,6 +5238,7 @@ name = "uclip-core"
 version = "0.7.1"
 dependencies = [
  "regex",
+ "regex-syntax",
  "rmp-serde",
  "rusqlite",
  "serde",
@@ -5274,7 +5276,9 @@ dependencies = [
  "uclip-runtime",
  "url",
  "uuid",
+ "webview2-com",
  "windows 0.59.0",
+ "windows-core 0.62.2",
  "x11rb",
 ]
 

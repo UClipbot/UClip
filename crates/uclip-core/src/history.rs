@@ -30,6 +30,11 @@ pub const MAX_HISTORY_ITEMS: u32 =
 pub const PAGE_SIZE: usize = 25;
 const HISTORY_PREVIEW_CHARS: usize = 300;
 const HISTORY_PREVIEW_BYTES: usize = HISTORY_PREVIEW_CHARS * 4;
+const SEARCH_CONTEXT_BEFORE: usize = 12;
+const SEARCH_CONTEXT_AFTER: usize = 64;
+const SEARCH_PREVIEW_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+const LOCAL_HISTORY_ORDER: &str = "max(sequence,paste_sequence)";
+const REPLICA_HISTORY_ORDER: &str = "max(captured_at,pasted_at)";
 pub(crate) const MAX_TRASH_ITEMS: u32 = MAX_HISTORY_ITEMS_PER_TAB;
 const MAX_FULL_HISTORY_RESPONSE_BYTES: i64 = 128 * 1024 * 1024;
 pub(crate) const MAX_LOCAL_HISTORY_BYTES: i64 = 128 * 1024 * 1024;
@@ -155,19 +160,34 @@ pub(crate) fn read_capture_policy(
     )?)
 }
 
+pub(crate) fn history_revision_number(connection: &rusqlite::Connection) -> Result<i64, AppError> {
+    Ok(connection.query_row(
+        "SELECT revision FROM history_meta WHERE singleton=1",
+        [],
+        |r| r.get::<_, i64>(0),
+    )?)
+}
+
+pub(crate) fn read_history_revision(connection: &rusqlite::Connection) -> Result<String, AppError> {
+    Ok(history_revision_number(connection)?.to_string())
+}
+
+pub(crate) fn read_clipboard_status_snapshot(
+    connection: &rusqlite::Connection,
+) -> Result<(CapturePolicy, String), AppError> {
+    let snapshot = connection.unchecked_transaction()?;
+    Ok((
+        read_capture_policy(&snapshot)?,
+        read_history_revision(&snapshot)?,
+    ))
+}
+
 impl Storage {
     pub fn capture_policy(&self) -> Result<CapturePolicy, AppError> {
         read_capture_policy(&self.connection)
     }
     pub fn history_revision(&self) -> Result<String, AppError> {
-        Ok(self
-            .connection
-            .query_row(
-                "SELECT revision FROM history_meta WHERE singleton=1",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?
-            .to_string())
+        read_history_revision(&self.connection)
     }
     pub fn update_capture_policy(
         &mut self,
@@ -347,11 +367,20 @@ impl Storage {
         trash: bool,
         count: Option<u32>,
     ) -> Result<HistoryPage, AppError> {
+        Self::history_window_on(&self.connection, query, trash, count)
+    }
+
+    pub(crate) fn history_window_on(
+        connection: &rusqlite::Connection,
+        query: HistoryQuery,
+        trash: bool,
+        count: Option<u32>,
+    ) -> Result<HistoryPage, AppError> {
         if count.is_some() && query.expected_revision.is_none() {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
-        let _snapshot = self.connection.unchecked_transaction()?;
-        self.history_in_snapshot(query, trash, count, None, || true)
+        let snapshot = connection.unchecked_transaction()?;
+        Self::history_in_snapshot_on(&snapshot, query, trash, count, None, || true)
     }
 
     /// Read a cancellable window and optionally publish an ordered prefix for the first page.
@@ -363,13 +392,32 @@ impl Storage {
         on_first_page: Option<impl FnOnce(HistoryPage)>,
         is_current: impl Fn() -> bool,
     ) -> Result<HistoryPage, AppError> {
+        Self::search_history_on(
+            &self.connection,
+            query,
+            trash,
+            count,
+            on_first_page,
+            is_current,
+        )
+    }
+
+    pub(crate) fn search_history_on(
+        connection: &rusqlite::Connection,
+        query: HistoryQuery,
+        trash: bool,
+        count: Option<u32>,
+        on_first_page: Option<impl FnOnce(HistoryPage)>,
+        is_current: impl Fn() -> bool,
+    ) -> Result<HistoryPage, AppError> {
         if (count.is_some() && query.expected_revision.is_none())
             || (on_first_page.is_some() && (query.offset != 0 || count.is_some()))
         {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
-        let _snapshot = self.connection.unchecked_transaction()?;
-        self.history_in_snapshot(
+        let snapshot = connection.unchecked_transaction()?;
+        Self::history_in_snapshot_on(
+            &snapshot,
             query,
             trash,
             count,
@@ -384,7 +432,8 @@ impl Storage {
         count: u32,
     ) -> Result<Vec<(HistoryItem, ClipPayload)>, AppError> {
         let snapshot = self.connection.unchecked_transaction()?;
-        let page = self.history_in_snapshot(query, false, Some(count), None, || true)?;
+        let page =
+            Self::history_in_snapshot_on(&snapshot, query, false, Some(count), None, || true)?;
         let mut remaining = MAX_FULL_HISTORY_RESPONSE_BYTES;
         page.items
             .into_iter()
@@ -405,8 +454,8 @@ impl Storage {
             .collect()
     }
 
-    fn history_in_snapshot(
-        &self,
+    fn history_in_snapshot_on(
+        connection: &rusqlite::Connection,
         query: HistoryQuery,
         trash: bool,
         count: Option<u32>,
@@ -423,7 +472,7 @@ impl Storage {
         }
         let limit = count.map_or(PAGE_SIZE, |count| count as usize);
         let started = std::time::Instant::now();
-        let revision = self.history_revision()?;
+        let revision = read_history_revision(connection)?;
         if query
             .expected_revision
             .as_ref()
@@ -431,7 +480,7 @@ impl Storage {
         {
             return Err(AppError::new(ErrorCode::Conflict));
         }
-        let synchronized = crate::replica::enrolled(&self.connection)?;
+        let synchronized = crate::replica::enrolled(connection)?;
         let max_offset = if synchronized {
             MAX_HISTORY_ITEMS + MAX_TRASH_ITEMS + crate::replica::MAX_ENTITIES
         } else {
@@ -441,13 +490,22 @@ impl Storage {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let order = if synchronized {
-            "captured_at"
+            REPLICA_HISTORY_ORDER
         } else {
-            "sequence"
+            LOCAL_HISTORY_ORDER
         };
         let matcher = (!query.query.is_empty())
             .then(|| pattern(&query.query, !query.regex))
             .transpose()?;
+        let preview_matcher = matcher.as_ref().and_then(|regex| {
+            if !query.regex {
+                return Some((regex, false));
+            }
+            let hir = regex_syntax::Parser::new().parse(regex.as_str()).ok()?;
+            let props = hir.properties();
+            (props.maximum_len() != Some(0)).then_some((regex, props.minimum_len() == Some(0)))
+        });
+        let mut preview_budget = SEARCH_PREVIEW_BUDGET;
         if matcher.is_none() {
             on_first_page = None;
         }
@@ -457,7 +515,7 @@ impl Storage {
             filter.push_str(" AND pinned=1");
         }
         if let Some(id) = &query.collection_id {
-            crate::collections::ensure_collection(&self.connection, id)?;
+            crate::collections::ensure_collection(connection, id)?;
             filter.push_str(" AND collection=?");
             values.push(Value::Text(id.clone()));
         }
@@ -467,7 +525,7 @@ impl Storage {
         }
         let mut total = 0;
         let paging = if matcher.is_none() {
-            total = self.connection.query_row(
+            total = connection.query_row(
                 &format!("SELECT count(*) FROM clips WHERE {filter}"),
                 params_from_iter(&values),
                 |row| row.get(0),
@@ -488,7 +546,7 @@ impl Storage {
         } else {
             Cow::Borrowed("text")
         };
-        let mut statement = self.connection.prepare(&format!(
+        let mut statement = connection.prepare(&format!(
             "SELECT id,kind,{text_column},captured_at,last_used_at,width,height,file_count,revision,origin,pinned,collection,source_app,note
              FROM clips WHERE {filter} ORDER BY pinned DESC,{order} DESC,id {paging}"
         ))?;
@@ -536,8 +594,11 @@ impl Storage {
                 _ => Cow::Borrowed(text),
             };
             let note: Option<String> = row.get(13)?;
+            let matches_content = matcher
+                .as_ref()
+                .is_some_and(|regex| regex.is_match(&searchable));
             if matcher.as_ref().is_some_and(|regex| {
-                !regex.is_match(&searchable) && !note.as_deref().is_some_and(|n| regex.is_match(n))
+                !matches_content && !note.as_deref().is_some_and(|note| regex.is_match(note))
             }) {
                 continue;
             }
@@ -561,6 +622,26 @@ impl Storage {
                 } else {
                     searchable.chars().take(HISTORY_PREVIEW_CHARS).collect()
                 };
+                let (match_preview, match_ranges) = preview_matcher
+                    .filter(|(_, can_match_empty)| !can_match_empty || !preview_budget.is_zero())
+                    .and_then(|(regex, can_match_empty)| {
+                        let started = std::time::Instant::now();
+                        let keep_scanning = || {
+                            is_current() && (!can_match_empty || started.elapsed() < preview_budget)
+                        };
+                        let preview = matches_content
+                            .then(|| search_preview(regex, &searchable, keep_scanning))
+                            .flatten()
+                            .or_else(|| {
+                                note.as_deref()
+                                    .and_then(|note| search_preview(regex, note, keep_scanning))
+                            });
+                        if can_match_empty {
+                            preview_budget = preview_budget.saturating_sub(started.elapsed());
+                        }
+                        preview
+                    })
+                    .map_or_else(|| (None, Vec::new()), |(text, ranges)| (Some(text), ranges));
                 items.push(HistoryItem {
                     id: row.get(0)?,
                     kind,
@@ -570,19 +651,8 @@ impl Storage {
                     original_position: matcher.as_ref().map(|_| original_position),
                     pinned: row.get(10)?,
                     collection_id: row.get(11)?,
-                    match_ranges: matcher.as_ref().map_or_else(Vec::new, |regex| {
-                        regex
-                            .find_iter(&preview)
-                            .filter(|m| !m.is_empty())
-                            .take(30)
-                            .map(|m| {
-                                (
-                                    preview[..m.start()].encode_utf16().count() as u32,
-                                    preview[..m.end()].encode_utf16().count() as u32,
-                                )
-                            })
-                            .collect()
-                    }),
+                    match_preview,
+                    match_ranges,
                     preview,
                     captured_at: row.get::<_, i64>(3)?.to_string(),
                     last_used_at: row.get::<_, Option<i64>>(4)?.map(|v| v.to_string()),
@@ -634,12 +704,10 @@ impl Storage {
         let started = std::time::Instant::now();
         let snapshot = connection.unchecked_transaction()?;
         let order = if crate::replica::enrolled(&snapshot)? {
-            "captured_at"
+            REPLICA_HISTORY_ORDER
         } else {
-            "sequence"
+            LOCAL_HISTORY_ORDER
         };
-        // Separate branches let SQLite seek directly into the (deleted, pinned, order, id) index
-        // when pinned items are excluded instead of scanning past pinned rows.
         let filter = if include_pinned {
             "deleted=0"
         } else {
@@ -745,21 +813,36 @@ impl Storage {
         id: &str,
         expected_revision: Option<&str>,
     ) -> Result<ClipPayload, AppError> {
-        let _snapshot = self.connection.unchecked_transaction()?;
+        Self::read_clip_in_history_on(&self.connection, id, expected_revision)
+    }
+
+    pub(crate) fn read_clip_in_history_on(
+        connection: &rusqlite::Connection,
+        id: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<ClipPayload, AppError> {
+        let snapshot = connection.unchecked_transaction()?;
         if let Some(revision) = expected_revision {
-            if self.history_revision()? != revision {
+            if read_history_revision(&snapshot)? != revision {
                 return Err(AppError::new(ErrorCode::Conflict));
             }
         }
-        Self::read_active_clip(&self.connection, id, None)
+        Self::read_active_clip(&snapshot, id, None)
     }
 
     pub fn editable_content(
         &self,
         clip: crate::ClipVersion,
     ) -> Result<crate::EditableContent, AppError> {
-        let snapshot = self.connection.unchecked_transaction()?;
-        Self::read_editable_content(&snapshot, &clip)
+        Self::editable_content_on(&self.connection, &clip)
+    }
+
+    pub(crate) fn editable_content_on(
+        connection: &rusqlite::Connection,
+        clip: &crate::ClipVersion,
+    ) -> Result<crate::EditableContent, AppError> {
+        let snapshot = connection.unchecked_transaction()?;
+        Self::read_editable_content(&snapshot, clip)
     }
 
     fn read_editable_content(
@@ -934,10 +1017,26 @@ impl Storage {
         slot_revision: Option<&str>,
         staged: Vec<crate::FileReplacement>,
     ) -> Result<ClipPayload, AppError> {
+        Self::clipboard_payload_on(
+            &self.connection,
+            ids,
+            history_revision,
+            slot_revision,
+            staged,
+        )
+    }
+
+    pub(crate) fn clipboard_payload_on(
+        connection: &rusqlite::Connection,
+        ids: &[String],
+        history_revision: Option<&str>,
+        slot_revision: Option<&str>,
+        staged: Vec<crate::FileReplacement>,
+    ) -> Result<ClipPayload, AppError> {
         validate_clip_ids(ids)?;
-        let _snapshot = self.connection.unchecked_transaction()?;
+        let snapshot = connection.unchecked_transaction()?;
         if let Some(revision) = history_revision {
-            if self.history_revision()? != revision {
+            if read_history_revision(&snapshot)? != revision {
                 return Err(AppError::new(ErrorCode::Conflict));
             }
         }
@@ -950,9 +1049,9 @@ impl Storage {
             .map(|file| (file.id.clone(), file))
             .collect::<std::collections::HashMap<_, _>>();
         let mut read = |id: &str| -> Result<ClipPayload, AppError> {
-            let original = Self::read_active_clip(&self.connection, id, slot_revision)?;
+            let original = Self::read_active_clip(&snapshot, id, slot_revision)?;
             if matches!(original, ClipPayload::Files(_)) {
-                if let Some(ticket) = crate::replica::remote_file(&self.connection, id)? {
+                if let Some(ticket) = crate::replica::remote_file(&snapshot, id)? {
                     let file = staged
                         .remove(id)
                         .ok_or_else(|| AppError::new(ErrorCode::FilePeerOffline))?;
@@ -963,7 +1062,7 @@ impl Storage {
                     payload.validate()?;
                     return Ok(payload);
                 }
-                crate::replica::verify_local_file(&self.connection, id)?;
+                crate::replica::verify_local_file(&snapshot, id)?;
             }
             if staged.contains_key(id) {
                 return Err(AppError::new(ErrorCode::Conflict));
@@ -1392,6 +1491,110 @@ impl Storage {
         tx.commit()?;
         Ok(())
     }
+
+    pub fn promote_pasted(&mut self, ids: &[String]) -> Result<(), AppError> {
+        validate_clip_ids(ids)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let revision = history_revision_number(&tx)?;
+        let last_revision = revision
+            .checked_add(ids.len() as i64)
+            .ok_or_else(|| AppError::new(ErrorCode::LimitExceeded))?;
+        let wall_time = now();
+        // A capture or edit with a skewed clock must not advance the paste clock of other items.
+        let latest: Option<i64> = tx.query_row(
+            "SELECT max(pasted_at) FROM clips WHERE pasted_at>0 AND pasted_at<=?1",
+            [crate::replica::paste_time_ceiling(wall_time)],
+            |row| row.get(0),
+        )?;
+        let pasted_at = latest
+            .unwrap_or(0)
+            .max(wall_time)
+            .checked_add(1)
+            .ok_or_else(|| AppError::new(ErrorCode::LimitExceeded))?;
+        if pasted_at
+            .checked_add(ids.len() as i64 - 1)
+            .is_none_or(|last| last > crate::replica::MAX_REPLICA_PASTE_TIME)
+        {
+            return Err(AppError::new(ErrorCode::LimitExceeded));
+        }
+        {
+            let mut promote = tx.prepare_cached(
+                "UPDATE clips SET paste_sequence=?1,pasted_at=?2 WHERE id=?3 AND deleted=0",
+            )?;
+            // Promote the first pasted row last so a batch keeps its order in the list.
+            for (index, id) in ids.iter().rev().enumerate() {
+                let index = index as i64;
+                if promote.execute(params![revision + 1 + index, pasted_at + index, id])? != 1 {
+                    return Err(AppError::new(ErrorCode::NotFound));
+                }
+            }
+        }
+        tx.execute(
+            "UPDATE history_meta SET revision=?1 WHERE singleton=1",
+            [last_revision],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+pub(crate) fn migrate_paste_order(tx: &Transaction<'_>) -> Result<(), AppError> {
+    let has_paste_order: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('clips') WHERE name='pasted_at')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_paste_order {
+        tx.execute_batch(
+            "ALTER TABLE clips ADD COLUMN paste_sequence INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE clips ADD COLUMN pasted_at INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    for (name, columns, order) in [
+        (
+            "clips_local_history_order",
+            "deleted,pinned DESC",
+            LOCAL_HISTORY_ORDER,
+        ),
+        (
+            "clips_local_kind_order",
+            "deleted,kind,pinned DESC",
+            LOCAL_HISTORY_ORDER,
+        ),
+        (
+            "clips_collection_order",
+            "collection,deleted,pinned DESC",
+            LOCAL_HISTORY_ORDER,
+        ),
+        ("clips_local_quick_order", "deleted", LOCAL_HISTORY_ORDER),
+        (
+            "clips_replica_order",
+            "deleted,pinned DESC",
+            REPLICA_HISTORY_ORDER,
+        ),
+        (
+            "clips_replica_kind_order",
+            "deleted,kind,pinned DESC",
+            REPLICA_HISTORY_ORDER,
+        ),
+        (
+            "clips_replica_collection_order",
+            "collection,deleted,pinned DESC",
+            REPLICA_HISTORY_ORDER,
+        ),
+        (
+            "clips_replica_quick_order",
+            "deleted",
+            REPLICA_HISTORY_ORDER,
+        ),
+    ] {
+        tx.execute_batch(&format!(
+            "DROP INDEX IF EXISTS {name}; CREATE INDEX {name} ON clips({columns},{order} DESC,id);"
+        ))?;
+    }
+    Ok(())
 }
 #[derive(Default)]
 struct LocalDeletionTracker {
@@ -1440,6 +1643,48 @@ impl LocalDeletionTracker {
             }
         }
     }
+}
+
+fn search_preview(
+    regex: &Regex,
+    text: &str,
+    keep_scanning: impl Fn() -> bool,
+) -> Option<(String, Vec<(u32, u32)>)> {
+    let mut scanner = regex.find_iter(text);
+    let mut matches = std::iter::from_fn(|| keep_scanning().then(|| scanner.next()).flatten());
+    let first = matches.by_ref().find(|m| !m.is_empty())?;
+    let start = text[..first.start()]
+        .char_indices()
+        .rev()
+        .nth(SEARCH_CONTEXT_BEFORE - 1)
+        .map_or(0, |(offset, _)| offset);
+    let limit = text[start..]
+        .char_indices()
+        .nth(HISTORY_PREVIEW_CHARS - 2)
+        .map_or(text.len(), |(offset, _)| start + offset);
+    let match_end = first.end().min(limit);
+    let end = text[match_end..limit]
+        .char_indices()
+        .nth(SEARCH_CONTEXT_AFTER)
+        .map_or(limit, |(offset, _)| match_end + offset);
+    let mut excerpt = String::with_capacity(end - start + 6);
+    if start != 0 {
+        excerpt.push('…');
+    }
+    excerpt.push_str(&text[start..end]);
+    if end != text.len() {
+        excerpt.push('…');
+    }
+    let prefix = u32::from(start != 0);
+    let offset = |byte| prefix + text[start..byte].encode_utf16().count() as u32;
+    let ranges = std::iter::once(first)
+        .chain(matches)
+        .take_while(|m| m.start() < end)
+        .filter(|m| !m.is_empty())
+        .take(30)
+        .map(|m| (offset(m.start()), offset(m.end().min(end))))
+        .collect();
+    Some((excerpt, ranges))
 }
 
 fn decode_preview_text(bytes: &[u8], byte_prefixed: bool) -> Result<&str, AppError> {

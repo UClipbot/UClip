@@ -125,7 +125,7 @@ Keep history synchronized across devices without a central UClip account. LAN sy
 <summary><strong>Sync protocol, conflict rules & safety backups</strong></summary>
 
 - **Pre-replace safety backup**: Replacing local history first writes a verified backup into `clip-history-backup-*` inside your data directory. Use **Open data directory** (or **Open config and database folder**) in **Settings → Sync** to locate it, and inspect or export it with `uclip --data-dir <backup-folder>`.
-- **Ordering & conflicts**: Synced items are ordered by capture or save time within pinned and unpinned groups. Conflicts across edits, moves to Trash, and restores keep the latest operation; **permanent deletion always takes precedence** for the same record, including over offline restores.
+- **Ordering & conflicts**: Within pinned and unpinned groups, ordering uses the latest capture, save, or successful automatic paste. Updated clients merge paste timestamps independently of edits. Conflicts across edits, moves to Trash, and restores keep the latest operation. **Permanent deletion always takes precedence** for the same record, including over offline restores.
 - **Protocols & limits**: LAN sync uses **protocol v4**; remote storage uses **encrypted archive manifests v5**. Shared history has a **2 GiB** payload limit (view current usage in **Settings → Sync**) and is retained across devices independently of local per-tab capture limits.
 - **WebDAV upload behavior**: Nextcloud servers advertising bulk upload receive encrypted history objects in batches; other WebDAV servers use bounded concurrent uploads. All clients share the same archive format and reuse objects already verified on the server.
 
@@ -146,12 +146,14 @@ History and headless sync commands work without a display server.
 ```bash
 # Save, list, search, inspect, copy, and move to Trash
 printf 'A note\n' | uclip save
-uclip list --json
+uclip list
 uclip search note --full
 uclip get latest --raw
 uclip copy --file ./notes.txt
 uclip delete <UUID>
 ```
+
+`uclip list` prints the position, content modification time (UTC), UUID, type, and preview, separated by tabs. The time shows when the record was captured or saved until its content is edited. Use the one-based position with `uclip get --position`, and pass the same `--collection` to both commands when listing a collection. Use `uclip list --json` for structured output.
 
 ### Headless Encrypted Sync Peer
 

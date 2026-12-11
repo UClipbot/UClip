@@ -15,15 +15,16 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use socket2::{Domain, Protocol, Socket, Type};
 use uclip_core::{
-    AppError, CoreService, ErrorCode, FileTicket, ReplicaEntry, ReplicaStamp, SyncRole,
+    AppError, CoreService, ErrorCode, FileTicket, ReplicaEntry, ReplicaPasteOrder, ReplicaStamp,
+    SyncRole,
 };
 use uuid::Uuid;
 
 use super::{
     files::{self, FileEntry, Received, Source},
     transport::{
-        block, invalid, reconcile, unavailable, ReplicaTransport, MAX_INVENTORY, MAX_RECORD,
-        MAX_STAMPS,
+        block, invalid, merge_paste_order, paste_order_delta, reconcile, unavailable,
+        ReplicaTransport, MAX_INVENTORY, MAX_RECORD, MAX_STAMPS,
     },
     wire::Wire,
 };
@@ -39,6 +40,8 @@ const LEASE: Duration = Duration::from_secs(4);
 const APPEARANCE: &[u8] = b"UClip LAN v4";
 const SIGNED: usize = APPEARANCE.len() + 16 + 16 + 2 + 1 + 8;
 const PACKET_BYTES: usize = SIGNED + 32;
+const PASTE_ORDER_CAPABILITY: u8 = 1;
+const MAX_PASTE_ORDER_BYTES: usize = 1024 * 1024;
 const MAX_PEERS: usize = 32;
 const MAX_CONNECTIONS: usize = 4;
 
@@ -47,6 +50,7 @@ struct Peer {
     device: Uuid,
     session: Uuid,
     host: bool,
+    paste_order: bool,
     address: SocketAddr,
     seen: Instant,
     uptime: Duration,
@@ -79,6 +83,7 @@ enum Request {
     Apply(Box<ReplicaEntry>),
     Finish,
     File(String),
+    ExchangePasteOrder(ReplicaPasteOrder),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,6 +94,7 @@ enum Response {
     Done,
     Error(ErrorCode),
     Files(Vec<FileEntry>),
+    PasteOrder(ReplicaPasteOrder),
 }
 
 pub(super) fn derive(key: &[u8; 32], label: &[u8]) -> Result<[u8; 32], AppError> {
@@ -125,8 +131,9 @@ fn announce(
     host: bool,
     uptime: Duration,
     key: &[u8; 32],
-) -> Result<[u8; PACKET_BYTES], AppError> {
-    let mut packet = [0; PACKET_BYTES];
+    paste_order: bool,
+) -> Result<Vec<u8>, AppError> {
+    let mut packet = vec![0; SIGNED];
     packet[..APPEARANCE.len()].copy_from_slice(APPEARANCE);
     let offset = APPEARANCE.len();
     packet[offset..offset + 16].copy_from_slice(device.as_bytes());
@@ -135,16 +142,22 @@ fn announce(
     packet[offset + 34] = u8::from(host);
     let millis = uptime.as_millis().min(u64::MAX.into()) as u64;
     packet[offset + 35..SIGNED].copy_from_slice(&millis.to_be_bytes());
-    let tag = derive(key, &packet[..SIGNED])?;
-    packet[SIGNED..].copy_from_slice(&tag);
+    if paste_order {
+        packet.push(PASTE_ORDER_CAPABILITY);
+    }
+    let tag = derive(key, &packet)?;
+    packet.extend_from_slice(&tag);
     Ok(packet)
 }
 
 fn discover(data: &[u8], source: SocketAddr, key: &[u8; 32]) -> Option<Peer> {
-    if data.len() != PACKET_BYTES || !data.starts_with(APPEARANCE) || !source.is_ipv4() {
+    if !(PACKET_BYTES..=PACKET_BYTES + 1).contains(&data.len())
+        || !data.starts_with(APPEARANCE)
+        || !source.is_ipv4()
+    {
         return None;
     }
-    let (body, tag) = data.split_at(SIGNED);
+    let (body, tag) = data.split_at(data.len() - 32);
     let mut mac = Hmac::<Sha256>::new_from_slice(key).ok()?;
     mac.update(body);
     mac.verify_slice(tag).ok()?;
@@ -159,9 +172,14 @@ fn discover(data: &[u8], source: SocketAddr, key: &[u8; 32]) -> Option<Peer> {
         device,
         session,
         host: body[offset + 34] == 1,
+        paste_order: body
+            .get(SIGNED)
+            .is_some_and(|flags| flags & PASTE_ORDER_CAPABILITY != 0),
         address: SocketAddr::new(source.ip(), port),
         seen: Instant::now(),
-        uptime: Duration::from_millis(u64::from_be_bytes(body[offset + 35..].try_into().ok()?)),
+        uptime: Duration::from_millis(u64::from_be_bytes(
+            body[offset + 35..SIGNED].try_into().ok()?,
+        )),
     })
 }
 
@@ -257,20 +275,26 @@ impl Lan {
                             let Ok((length, address)) = udp.recv_from(&mut buf) else {
                                 break;
                             };
-                            let Some(peer) = discover(&buf[..length], address, &signing) else {
+                            let Some(mut peer) = discover(&buf[..length], address, &signing) else {
                                 continue;
                             };
                             if peer.device == device {
                                 continue;
                             }
                             if let Ok(mut state) = state.lock() {
-                                let accept = state
-                                    .peers
-                                    .get(&peer.device)
-                                    .map_or(state.peers.len() < MAX_PEERS, |old| {
-                                        old.session != peer.session || old.uptime < peer.uptime
-                                    });
-                                if accept {
+                                if let Some(old) = state.peers.get_mut(&peer.device) {
+                                    if old.session == peer.session {
+                                        if peer.uptime == old.uptime {
+                                            old.paste_order |= peer.paste_order;
+                                            continue;
+                                        }
+                                        if peer.uptime < old.uptime {
+                                            continue;
+                                        }
+                                        peer.paste_order |= old.paste_order;
+                                    }
+                                    *old = peer;
+                                } else if state.peers.len() < MAX_PEERS {
                                     state.peers.insert(peer.device, peer);
                                 }
                             }
@@ -298,16 +322,20 @@ impl Lan {
                         }
                     }
                     if now >= next_announce {
-                        if let Ok(frame) = announce(
-                            device,
-                            session,
-                            port,
-                            host,
-                            now.saturating_duration_since(started),
-                            &signing,
-                        ) {
-                            for (udp, group) in &discovery {
-                                let _ = udp.send_to(&frame, group);
+                        // Legacy peers accept only the original packet size.
+                        for paste_order in [false, true] {
+                            if let Ok(frame) = announce(
+                                device,
+                                session,
+                                port,
+                                host,
+                                now.saturating_duration_since(started),
+                                &signing,
+                                paste_order,
+                            ) {
+                                for (udp, group) in &discovery {
+                                    let _ = udp.send_to(&frame, group);
+                                }
                             }
                         }
                         next_announce = now + ANNOUNCE;
@@ -347,7 +375,11 @@ impl Lan {
                                     let _permit = permit;
                                     let result = (|| {
                                         let wire = connect(&peer, &key)?;
-                                        let mut remote = LanTransport { wire, stop };
+                                        let mut remote = LanTransport {
+                                            wire,
+                                            stop,
+                                            paste_order: peer.paste_order,
+                                        };
                                         reconcile(&core, &mut remote)
                                     })();
                                     match result {
@@ -487,6 +519,12 @@ fn serve(
             Request::Apply(entry) => {
                 block(core.apply_replica_entry(*entry)).map(|_| Response::Done)
             }
+            Request::ExchangePasteOrder(offered) => {
+                block(core.replica_paste_order()).and_then(|current| {
+                    merge_paste_order(core, &current, &offered)?;
+                    Ok(Response::PasteOrder(paste_order_delta(&offered, &current)))
+                })
+            }
             Request::Finish => {
                 wire.send(&Response::Done, MAX_INVENTORY)?;
                 return Ok(true);
@@ -516,6 +554,7 @@ fn serve(
 struct LanTransport {
     wire: Wire,
     stop: Arc<AtomicBool>,
+    paste_order: bool,
 }
 
 impl LanTransport {
@@ -554,6 +593,25 @@ impl ReplicaTransport for LanTransport {
         }
     }
 
+    fn reconcile_paste_order(
+        &mut self,
+        core: &CoreService,
+        _available: &[ReplicaStamp],
+    ) -> Result<(), AppError> {
+        if self.paste_order {
+            let current = block(core.replica_paste_order())?;
+            if let Response::PasteOrder(remote) = self.request(
+                &Request::ExchangePasteOrder(current.clone()),
+                MAX_PASTE_ORDER_BYTES,
+            )? {
+                merge_paste_order(core, &current, &remote)?;
+            } else {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
     fn commit(&mut self, _available: Vec<ReplicaStamp>, complete: bool) -> Result<(), AppError> {
         if !complete {
             return Ok(());
@@ -570,6 +628,7 @@ mod tests {
     use super::*;
     use uclip_core::ClipPayload;
 
+    #[track_caller]
     fn wait_for(test: impl Fn() -> bool) {
         let expiry = Instant::now() + Duration::from_secs(20);
         while !test() {
@@ -579,6 +638,75 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    #[test]
+    fn paste_order_is_exchanged_only_with_a_capable_lan_peer() {
+        let directory = tempfile::tempdir().unwrap();
+        let a = block(CoreService::open(directory.path().join("a.sqlite3"))).unwrap();
+        let b = block(CoreService::open(directory.path().join("b.sqlite3"))).unwrap();
+        for core in [&a, &b] {
+            block(core.enroll_replica()).unwrap();
+        }
+        let first = block(a.create_text("already pasted on A".into())).unwrap();
+        let second = block(a.create_text("another shared clip".into())).unwrap();
+        block(a.promote_pasted(vec![first.clone()])).unwrap();
+        let device = block(a.replica_device()).unwrap().parse().unwrap();
+        let session = Uuid::new_v4();
+        let key = [46; 32];
+        let round = |advertise_order: bool| {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let uptime = Duration::from_millis(500);
+            let legacy =
+                announce(device, session, address.port(), true, uptime, &key, false).unwrap();
+            let extended =
+                announce(device, session, address.port(), true, uptime, &key, true).unwrap();
+            assert_eq!(legacy.len(), PACKET_BYTES);
+            assert_eq!(extended.len(), PACKET_BYTES + 1);
+            let mut modified = extended.clone();
+            modified[SIGNED] ^= PASTE_ORDER_CAPABILITY;
+            assert!(discover(&modified, address, &key).is_none());
+            let peer = discover(
+                if advertise_order { &extended } else { &legacy },
+                address,
+                &key,
+            )
+            .unwrap();
+            assert_eq!(peer.paste_order, advertise_order);
+            thread::scope(|scope| {
+                let host = scope.spawn(|| {
+                    let (stream, _) = listener.accept().unwrap();
+                    serve(
+                        stream,
+                        &key,
+                        &device.to_string(),
+                        &a,
+                        &AtomicBool::new(false),
+                    )
+                });
+                let wire = connect(&peer, &key).unwrap();
+                let mut remote = LanTransport {
+                    wire,
+                    stop: Arc::new(AtomicBool::new(false)),
+                    paste_order: peer.paste_order,
+                };
+                assert!(reconcile(&b, &mut remote).unwrap());
+                assert!(host.join().unwrap().unwrap());
+            });
+        };
+        round(false);
+        assert!(block(b.read_clip(first.clone())).is_ok());
+        assert!(block(b.replica_paste_order()).unwrap().is_empty());
+        round(true);
+        assert_eq!(block(b.quick_paste_slots(true, 3)).unwrap()[0].id, first);
+        block(b.promote_pasted(vec![second.clone()])).unwrap();
+        round(true);
+        assert_eq!(block(a.quick_paste_slots(true, 3)).unwrap()[0].id, second);
+        assert_eq!(
+            block(a.replica_paste_order()).unwrap(),
+            block(b.replica_paste_order()).unwrap()
+        );
     }
 
     #[test]
@@ -629,6 +757,13 @@ mod tests {
         wait_for(|| {
             block(a.read_clip(b_id.clone())).is_ok() && block(b.read_clip(a_id.clone())).is_ok()
         });
+        block(b.promote_pasted(vec![a_id.clone()])).unwrap();
+        wait_for(|| {
+            block(a.quick_paste_slots(true, 3)).is_ok_and(|slots| slots[0].id == a_id)
+                && block(a.replica_paste_order()).is_ok_and(|order| !order.is_empty())
+        });
+        block(a.promote_pasted(vec![b_id.clone()])).unwrap();
+        wait_for(|| block(b.quick_paste_slots(true, 3)).is_ok_and(|slots| slots[0].id == b_id));
         let ticket = block(b.remote_file_tickets(vec![file]))
             .unwrap()
             .pop()

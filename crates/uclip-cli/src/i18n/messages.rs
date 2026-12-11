@@ -72,8 +72,8 @@ pub const GET: Message = (
     "按 UUID 读取记录，或读取历史中的最新记录。",
 );
 pub const LIST: Message = (
-    "List active history in desktop order.",
-    "按桌面版顺序列出活动历史。",
+    "List active history in desktop order with positions and content modification times.",
+    "按桌面版顺序列出活动历史，显示序号和内容修改时间。",
 );
 pub const SEARCH: Message = ("Search text in active history.", "在活动历史中搜索文本。");
 pub const COPY: Message = ("Write to the system clipboard.", "写入系统剪贴板。");

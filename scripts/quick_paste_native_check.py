@@ -95,6 +95,15 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         switch_window('main')
         wait(lambda: execute('return document.hasFocus()'), 'full main window focused')
 
+    def open_item_menu(selector):
+        point = execute('''const r=document.querySelector(arguments[0]).getBoundingClientRect();
+            return [r.x + r.width / 2, r.y + r.height / 2].map(n => Math.round(n * devicePixelRatio));''',
+                        [selector])
+        xdo('mousemove', '--window', xdo('getactivewindow'), *map(str, point), 'click', '3')
+        wait(lambda: execute('return !!document.querySelector(".action-menu [role=menuitem]")'),
+             'quick paste row context menu')
+        return execute('return [...document.querySelectorAll(".action-menu button")].map(b=>b.textContent.trim())')
+
     try:
         main_xid = wait(lambda: find_window('^UClip$'), 'main X11 window')[0]
         target = wait(lambda: find_window('^UClip native fixture receiver$'), 'external paste fixture')[0]
@@ -218,12 +227,12 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         switch_window('main')
         older_text = 'quick older 1'
         action('create_text', text=older_text)
+        for number in range(2):
+            action('create_text', text=f'older quick fixture {number}')
         ids = [action('create_text', text=f'quick sample {number}') for number in range(6)]
         pinned = action('create_text', text='quick pinned')
         action('change_clip_pin', request={'id': pinned, 'expectedRevision': '0', 'pinned': True})
 
-        panel = popup('ctrl+alt+v', at_edge=False)
-        assert viewport(execute)[0] >= 520, viewport(execute)
         layout = """const list = document.querySelector('.quick-paste-items');
           const row = list?.querySelector('button')?.getBoundingClientRect();
           const footer = document.querySelector('.quick-paste-footer')?.getBoundingClientRect();
@@ -232,12 +241,36 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
           return {left: box.left, right: innerWidth - box.right, top: box.top,
                   firstTop: row.top, firstBottom: row.bottom, bottom: box.bottom,
                   gap: footer.top - box.bottom, overflow: list.scrollHeight - list.clientHeight};"""
+        heights = []
+        for count in [3, 9]:
+            assert set_quick('Control+Alt+V', item_count=count)['ok']
+            popup('ctrl+alt+v', count=count)
+            wait(lambda: (box := execute(layout)) and box['overflow'] == 0 and box['gap'] <= 9,
+                 f'automatic layout fits {count} rows')
+            heights.append(viewport(execute)[1])
+            xdo('key', 'Escape')
+            wait(lambda: xdo('getactivewindow') == target, 'closed compact quick panel')
+            switch_window('main')
+        assert heights[1] > heights[0] + 6 * 40, heights
+
+        assert set_quick('Control+Alt+V', item_count=5)['ok']
+        panel = popup('ctrl+alt+v', at_edge=False)
+        assert viewport(execute)[0] >= 520, viewport(execute)
         compact = wait(lambda: (box := execute(layout)) and box['overflow'] == 0
                        and box['gap'] <= 9 and viewport(execute)[1] < 350 and box,
                        'compact five-row automatic layout')
         assert 6 <= compact['right'] <= 9 and compact['left'] < 12, compact
         assert compact['firstTop'] >= compact['top'], compact
         full_height = viewport(execute)[1]
+        assert execute('''
+            const text = document.querySelector(".quick-paste-items button span");
+            const menu = new MouseEvent("contextmenu", {bubbles: true, cancelable: true});
+            return getComputedStyle(text).webkitUserSelect === "none" && !text.dispatchEvent(menu);
+        ''')
+        wait(lambda: execute('return !!document.querySelector(".action-menu")'), 'custom context menu opened')
+        xdo('key', 'Escape')
+        wait(lambda: execute('return !document.querySelector(".action-menu") && document.hasFocus()'),
+             'Escape only closed the context menu')
         xdo('key', 'ctrl+f')
         wait(lambda: execute('return document.activeElement?.matches("#quick-paste-search input")'),
              'automatic layout search focused')
@@ -275,7 +308,8 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         token = invoke_current('quick_paste_snapshot')['value']['token']
         assert not invoke_current('select_quick_paste', {'token': 'stale', 'slot': 0})['ok']
         assert not invoke_current('select_quick_paste', {'token': token, 'slot': 99})['ok']
-        xdo('key', '2')
+        assert open_item_menu('.quick-paste-items li:nth-child(2) button') == ['粘贴']
+        click('.action-menu button')
         def received():
             try:
                 return json.loads(receiver_path.read_text())
@@ -283,11 +317,15 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
                 return None
         assert wait(received, 'native receiver received selected text') == {'kind': 'text', 'text': 'quick sample 4'}
         wait(lambda: xdo('getactivewindow') == target, 'receiver focus restored')
+        wait(lambda: action('history_query', request={
+            'query': 'quick sample', 'regex': False, 'kind': 'text', 'pinnedOnly': False, 'offset': 0,
+        })['items'][0]['id'] == ids[4], 'row promoted in main history')
 
         try:
             # Holding the opening letter did not expand the panel. Select with Ctrl+Alt still held.
             popup(('ctrl', 'alt', 'v'))
             assert execute('return document.hasFocus()'), 'held opening key expanded'
+            assert execute('return document.querySelector(".quick-paste-items button span").textContent') == 'quick sample 4'
             xdo('key', '3')
         finally:
             xdo('keyup', 'v', 'alt', 'ctrl')
@@ -302,7 +340,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
 
         assert set_quick('Control+1', True)['ok']
         popup('ctrl+1')
-        assert execute('return document.querySelector(".quick-paste-items button span").textContent') == 'quick pinned'
+        assert execute('return document.querySelector(".quick-paste-items button span").textContent') == 'quick sample 3'
         xdo('key', 'ctrl+1')
         time.sleep(0.15)
         assert execute('return document.hasFocus()'), 'numeric Quick Paste chord expanded'
@@ -316,8 +354,11 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         assert received() == {'kind': 'text', 'text': 'quick sample 4quick sample 3'}
 
         popup('ctrl+1')
-        xdo('key', '1')
-        wait(lambda: (received() or {}).get('text', '').endswith('quick pinned'), 'bare numeric final key pasted slot 1')
+        pinned_slot = execute('''return [...document.querySelectorAll('.quick-paste-items button')]
+            .findIndex(row=>row.querySelector('span')?.textContent==='quick pinned') + 1;''')
+        assert pinned_slot == 3
+        xdo('key', str(pinned_slot))
+        wait(lambda: (received() or {}).get('text', '').endswith('quick pinned'), 'bare number pasted pinned slot')
         assert action('quick_paste_settings')['preferences']['includePinned']
         assert action('desktop_status')['preferences']['shortcut'] == restored_main_binding
         assert len(ids) == 6
@@ -468,6 +509,15 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         popup('ctrl+1')
         wait(lambda: execute('return !!document.querySelector(".quick-paste-items button img")'), 'image thumbnail')
         previous_paste = received()
+        assert open_item_menu('.quick-paste-items button:has(img)') == ['粘贴', '贴图到桌面']
+        xdo('key', 'End', 'Return')
+        floating = wait(lambda: find_window('^UClip Pin$'), 'right click pinned the image')[0]
+        wait(lambda: invoke_current('quick_paste_snapshot')['value'] is None, 'image pin closed the panel')
+        assert received() == previous_paste
+        xdo('windowactivate', '--sync', floating, 'key', 'Escape')
+        wait(lambda: not find_window('^UClip Pin$'), 'floating image closed')
+
+        popup('ctrl+1')
         execute('document.querySelector(".quick-paste-items button:has(img)").focus()')
         xdo('key', 'shift+Return')
         image_pin = wait(lambda: find_window('^UClip Pin$'), 'Shift+Enter pinned the focused image')[0]
