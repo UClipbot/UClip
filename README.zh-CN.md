@@ -256,7 +256,7 @@ npm run package
 
 - **Windows**：NSIS 安装程序（`bundle/nsis`）会复用系统已有的 WebView2 Evergreen 运行时（缺少时自动联网下载安装），MSVC C 运行库采用静态链接。
 - **Linux**：`.deb` 声明 GTK、WebKitGTK 与托盘依赖由包管理器安装；`AppImage` 内置这些库但仍依赖宿主系统 `glibc`，请在计划支持的最旧发行版基线上构建（CI 基线为 Ubuntu 22.04）。
-- **macOS**：应用包直接使用系统自带的 `WKWebView`。
+- **macOS**：应用包使用系统自带的 `WKWebView`。Tauri 默认在生成 DMG 前为应用包做临时签名，CI 挂载镜像后会验证应用签名。下载的安装包仍可能触发系统安全提示。使用 Developer ID 分发时，请设置 `APPLE_SIGNING_IDENTITY` 并配置 [Apple 公证](https://v2.tauri.app/distribute/sign/macos/)。
 - **GitHub Actions 打包与预览发布**：
   - 在干净且已同步的 `main` 运行 `npm run release -- <版本号> --package-only`，即可更新版本并在一次 **UClip CI** 中产出 Linux、Windows、macOS Apple Silicon 与 Intel 共五个安装包。
   - 使用 `npm run release:watch -- <版本号>` 跟踪打包进度（加 `--once` 单次查询）。

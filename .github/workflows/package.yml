@@ -82,14 +82,16 @@ jobs:
           $env:UCLIP_LANG = 'zh-CN'
           $heading = [string][char]0x7528 + [char]0x6cd5
           if ((& $binary --help | Out-String) -notmatch $heading) { throw 'Missing localized CLI help' }
-      - name: Verify CLI in macOS disk image
+      - name: Verify app signature and CLI in macOS disk image
         if: env.BUILD_INSTALLERS == 'true' && runner.os == 'macOS'
         shell: bash
         run: |
           mount="$(mktemp -d)"
           hdiutil attach target/release/bundle/dmg/*.dmg -readonly -nobrowse -mountpoint "$mount"
           trap 'hdiutil detach "$mount"' EXIT
-          cli="$mount/UClip.app/Contents/MacOS/uclip"
+          app="$mount/UClip.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          cli="$app/Contents/MacOS/uclip"
           [[ "$("$cli" --version)" == "uclip $(node -p 'require("./package.json").version')" ]]
           UCLIP_LANG=zh-CN "$cli" --help | grep -F "$(printf '\347\224\250\346\263\225')"
       - name: Upload installers

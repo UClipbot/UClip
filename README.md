@@ -256,7 +256,7 @@ Build on the target OS: Linux produces `.deb` and `AppImage`, Windows produces a
 
 - **Windows**: The NSIS setup (`bundle/nsis`) reuses the system WebView2 Evergreen Runtime (downloading it during setup if missing) and links the MSVC C runtime statically.
 - **Linux**: `.deb` packages declare GTK, WebKitGTK, and tray dependencies for the package manager. `AppImage` bundles those libraries while relying on host `glibc`—build distribution packages on the oldest target distro you support (CI baseline: Ubuntu 22.04).
-- **macOS**: App bundles use the system `WKWebView`.
+- **macOS**: App bundles use the system `WKWebView`. Tauri signs the app with an ad hoc signature by default before creating the DMG. CI verifies the app signature inside the mounted image. Downloaded builds may still trigger a Gatekeeper warning. For distribution with a Developer ID, set `APPLE_SIGNING_IDENTITY` and configure [Apple notarization](https://v2.tauri.app/distribute/sign/macos/).
 - **GitHub Actions packaging & preview releases**:
   - From a clean, up-to-date `main`, run `npm run release -- <version> --package-only` to bump versions and build all five installers (Linux, Windows, Apple Silicon & Intel macOS) in **UClip CI**.
   - Track progress with `npm run release:watch -- <version>` (add `--once` for a single check).
