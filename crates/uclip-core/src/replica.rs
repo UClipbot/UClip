@@ -883,6 +883,40 @@ fn read_current(
     ).optional()?)
 }
 
+enum IncomingAction {
+    Skip,
+    Apply { replacing: bool },
+}
+
+fn incoming_action(
+    conn: &rusqlite::Connection,
+    stamp: &ReplicaStamp,
+) -> Result<IncomingAction, AppError> {
+    let id = &stamp.id;
+    if id.kind == ReplicaType::Clip
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replica_local_clips WHERE id=?1)",
+            [&id.id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(IncomingAction::Skip);
+    }
+    let current = match read_stamp(conn, id)? {
+        Some(pending) => Some(pending),
+        None => read_current(conn, id)?,
+    };
+    if current
+        .as_ref()
+        .is_some_and(|local| local.supersedes(stamp))
+    {
+        return Ok(IncomingAction::Skip);
+    }
+    Ok(IncomingAction::Apply {
+        replacing: current.is_some(),
+    })
+}
+
 fn read_head(
     conn: &rusqlite::Connection,
     stamp: ReplicaStamp,
@@ -1431,6 +1465,20 @@ impl Storage {
         Ok(entry)
     }
 
+    pub(crate) fn needed_replica_entries(
+        &mut self,
+        stamps: Vec<ReplicaStamp>,
+    ) -> Result<Vec<ReplicaStamp>, AppError> {
+        let tx = self.connection.transaction()?;
+        let mut needed = Vec::new();
+        for stamp in stamps {
+            if matches!(incoming_action(&tx, &stamp)?, IncomingAction::Apply { .. }) {
+                needed.push(stamp);
+            }
+        }
+        Ok(needed)
+    }
+
     pub fn apply_replica_entry(&mut self, incoming: ReplicaEntry) -> Result<bool, AppError> {
         incoming.validate()?;
         let tx = self.connection.transaction()?;
@@ -1438,21 +1486,9 @@ impl Storage {
             return Err(AppError::new(ErrorCode::Unavailable));
         }
         let id = &incoming.stamp.id;
-        if id.kind == ReplicaType::Clip
-            && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM replica_local_clips WHERE id=?1)",
-                [&id.id],
-                |row| row.get::<_, bool>(0),
-            )?
-        {
+        let IncomingAction::Apply { replacing } = incoming_action(&tx, &incoming.stamp)? else {
             return Ok(false);
-        }
-        let pending = read_stamp(&tx, id)?;
-        let head = read_current(&tx, id)?;
-        let current = pending.as_ref().or(head.as_ref());
-        if current.is_some_and(|stamp| stamp.supersedes(&incoming.stamp)) {
-            return Ok(false);
-        }
+        };
         tx.execute(
             "DELETE FROM replica_entities WHERE kind=?1 AND id=?2",
             params![id.kind as i64, id.id],
@@ -1463,12 +1499,7 @@ impl Storage {
         )?;
         save_head(&tx, &incoming)?;
         tx.execute("UPDATE replica_state SET applying=1 WHERE singleton=1", [])?;
-        project_entry(
-            &tx,
-            &incoming,
-            current.is_some(),
-            ClipProjectionSchema::Current,
-        )?;
+        project_entry(&tx, &incoming, replacing, ClipProjectionSchema::Current)?;
         if id.kind == ReplicaType::Collection {
             if incoming
                 .body

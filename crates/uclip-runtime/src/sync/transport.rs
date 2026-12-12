@@ -264,7 +264,16 @@ pub(super) fn reconcile_with_progress(
                 })
                 .count();
             let (batch, rest) = remaining.split_at(count);
-            let entries = transport.fetch_batch(batch);
+            // Another transport may have delivered records since the inventory snapshot.
+            remaining = rest;
+            processed += batch.len();
+            let needed =
+                block(core.needed_replica_entries(batch.iter().copied().cloned().collect()))?;
+            if needed.is_empty() {
+                continue;
+            }
+            let batch: Vec<_> = needed.iter().collect();
+            let entries = transport.fetch_batch(&batch);
             if entries.len() != batch.len() {
                 return Err(invalid());
             }
@@ -293,8 +302,6 @@ pub(super) fn reconcile_with_progress(
                     }
                 }
             }
-            processed += batch.len();
-            remaining = rest;
         }
     }
     let mut available = Vec::new();
@@ -501,6 +508,55 @@ mod tests {
         fn commit(&mut self, _: Vec<ReplicaStamp>, _: bool) -> Result<(), AppError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn lan_receipts_after_the_inventory_snapshot_are_not_downloaded_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = block(CoreService::open(directory.path().join("source"))).unwrap();
+        let local = block(CoreService::open(directory.path().join("local"))).unwrap();
+        block(source.enroll_replica()).unwrap();
+        block(local.enroll_replica()).unwrap();
+        let same = block(source.create_text("received over LAN".into())).unwrap();
+        let edited = block(source.create_text("received and edited locally".into())).unwrap();
+        let missing = block(source.create_text("only on the server".into())).unwrap();
+        let mut received = false;
+        let offered = block(source.replica_inventory()).unwrap();
+        let stamp = offered.iter().find(|s| s.id.id == missing).unwrap().clone();
+        let entry = block(source.replica_entry(stamp.clone())).unwrap().unwrap();
+        let mut transport = BatchedTransport {
+            offered,
+            entries: BTreeMap::from([(stamp.key(), encode(&entry, MAX_RECORD).unwrap())]),
+            batch_size: 4,
+            fetched: Vec::new(),
+        };
+        let records = reconcile_with_progress(&local, &mut transport, |stage| {
+            if !matches!(stage, SyncRemoteProgress::Downloading { .. }) || received {
+                return;
+            }
+            received = true;
+            // The LAN channel finishes after WebDAV has already built its download queue.
+            for stamp in block(source.replica_inventory()).unwrap() {
+                if stamp.id.id == same || stamp.id.id == edited {
+                    let entry = block(source.replica_entry(stamp)).unwrap().unwrap();
+                    block(local.apply_replica_entry(entry)).unwrap();
+                }
+            }
+            block(local.change_clip_pin(uclip_core::ChangeClipPin {
+                id: edited.clone(),
+                expected_revision: "0".into(),
+                pinned: true,
+            }))
+            .unwrap();
+        })
+        .unwrap();
+        assert_eq!(records, Some(3));
+        assert_eq!(transport.fetched, vec![vec![stamp.key()]]);
+        assert!(block(local.read_clip(same)).is_ok());
+        assert!(block(local.read_clip(missing)).is_ok());
+        assert!(block(local.read_clip(edited)).is_ok());
+        block(source.shutdown()).unwrap();
+        block(local.shutdown()).unwrap();
     }
 
     #[test]

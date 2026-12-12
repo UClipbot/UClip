@@ -276,6 +276,14 @@ impl CoreService {
         self.operation(move |s| s.replica_entry(&stamp)).await
     }
 
+    pub async fn needed_replica_entries(
+        &self,
+        stamps: Vec<crate::ReplicaStamp>,
+    ) -> Result<Vec<crate::ReplicaStamp>, AppError> {
+        self.operation(move |s| s.needed_replica_entries(stamps))
+            .await
+    }
+
     pub async fn apply_replica_entry(&self, entry: crate::ReplicaEntry) -> Result<bool, AppError> {
         self.operation(move |s| s.apply_replica_entry(entry)).await
     }
