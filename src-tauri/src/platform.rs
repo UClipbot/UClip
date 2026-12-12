@@ -114,13 +114,19 @@ pub fn report() -> PlatformReport {
                 "paste_to_app",
                 if wayland_hint {
                     State::Restricted
-                } else if cfg!(any(target_os = "linux", target_os = "windows")) {
+                } else if cfg!(any(
+                    target_os = "linux",
+                    target_os = "windows",
+                    target_os = "macos"
+                )) {
                     State::Unverified
                 } else {
                     State::NotImplemented
                 },
                 if wayland_hint {
                     "恢复外部焦点与模拟按键受 compositor 限制，尚未实现。"
+                } else if cfg!(target_os = "macos") {
+                    "在系统设置的「隐私与安全性 → 辅助功能」中允许 UClip，才能自动回粘到原应用。"
                 } else {
                     "Windows 和 Linux X11 在验证原应用焦点后请求回粘。"
                 },

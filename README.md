@@ -78,7 +78,7 @@ Download prebuilt preview installers from [**GitHub Releases**](https://github.c
 1. **Launch UClip** — Clipboard capture starts automatically. Pause or resume anytime in **Settings → Capture** (persists across restarts).
 2. **Copy as usual** — Text, images, and file/folder references copied in other apps appear in your history.
 3. **Summon UClip** — Press your main-window global shortcut from the target app (default on Linux X11: <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>).
-4. **Paste back** — Select a record and press <kbd>Enter</kbd> to paste into the original app. Where automatic paste is unavailable, UClip copies the item to the clipboard for manual paste.
+4. **Paste back** — Double-click a record or select it and press <kbd>Enter</kbd> to paste into the original app. On macOS, allow UClip in **System Settings → Privacy & Security → Accessibility**. Where automatic paste is unavailable, UClip copies the item to the clipboard for manual paste.
 
 ### Common Shortcuts
 

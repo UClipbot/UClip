@@ -445,6 +445,8 @@ impl ClipboardService {
                                         }
                                         paste.paste(
                                             prepared,
+                                            #[cfg(target_os = "macos")]
+                                            &marker,
                                             #[cfg(target_os = "windows")]
                                             publication,
                                             #[cfg(target_os = "linux")]

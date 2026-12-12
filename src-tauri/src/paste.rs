@@ -1,6 +1,12 @@
 //! Automatic paste is deliberately independent from clipboard write success.
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "macos")]
+use macos as native;
+#[cfg(target_os = "windows")]
+use windows as native;
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -12,23 +18,23 @@ use uclip_core::{AppError, ErrorCode};
 pub struct InvocationTarget {
     #[cfg(target_os = "linux")]
     window: (u32, u32),
-    #[cfg(target_os = "windows")]
-    focus: windows::Focus,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    focus: native::Focus,
 }
 
 #[derive(PartialEq, Eq)]
 pub struct PreparedPaste {
     #[cfg(target_os = "linux")]
     target: (u32, u32, std::time::Instant),
-    #[cfg(target_os = "windows")]
-    target: windows::Prepared,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    target: native::Prepared,
 }
 
 pub struct PasteService {
     #[cfg(target_os = "linux")]
     inner: Option<Arc<Mutex<x11::Desktop>>>,
-    #[cfg(target_os = "windows")]
-    inner: Option<Arc<Mutex<windows::Desktop>>>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    inner: Option<Arc<Mutex<native::Desktop>>>,
     #[cfg(target_os = "windows")]
     app: Option<tauri::AppHandle>,
     stop: Arc<AtomicBool>,
@@ -36,6 +42,8 @@ pub struct PasteService {
 }
 impl PasteService {
     pub fn start(app: Option<tauri::AppHandle>) -> Self {
+        #[cfg(target_os = "macos")]
+        let _ = app;
         let stop = Arc::new(AtomicBool::new(false));
         #[cfg(target_os = "linux")]
         {
@@ -88,9 +96,9 @@ impl PasteService {
                 };
             }
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            let desktop = Arc::new(Mutex::new(windows::Desktop::default()));
+            let desktop = Arc::new(Mutex::new(native::Desktop::default()));
             let worker = desktop.clone();
             let stopped = stop.clone();
             let thread = std::thread::Builder::new()
@@ -108,14 +116,15 @@ impl PasteService {
                 .ok();
             Self {
                 inner: thread.as_ref().map(|_| desktop),
+                #[cfg(target_os = "windows")]
                 app,
                 stop,
                 thread: Mutex::new(thread),
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         let _ = app;
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         Self {
             #[cfg(target_os = "linux")]
             inner: None,
@@ -135,13 +144,17 @@ impl PasteService {
                 .and_then(|d| d.lock().ok())
                 .is_some_and(|d| d.healthy)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.is_some() && macos::available()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
             false
         }
     }
     pub fn has_target(&self) -> bool {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             self.prepare().is_ok()
         }
@@ -152,24 +165,24 @@ impl PasteService {
                 .and_then(|d| d.lock().ok())
                 .is_some_and(|d| d.target.is_some())
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
             false
         }
     }
     pub fn capture_target(&self) {
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         if let Some(inner) = &self.inner {
             if let Ok(mut desktop) = inner.lock() {
                 #[cfg(target_os = "linux")]
                 let _ = desktop.capture_target();
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 desktop.observe();
             }
         }
     }
     pub fn invocation_target(&self) -> Option<InvocationTarget> {
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         {
             let mut desktop = self.inner.as_ref()?.lock().ok()?;
             #[cfg(target_os = "linux")]
@@ -180,14 +193,14 @@ impl PasteService {
                     window: (window, pid),
                 })
             }
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             {
                 Some(InvocationTarget {
                     focus: desktop.invocation_focus()?,
                 })
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         None
     }
 
@@ -247,11 +260,11 @@ impl PasteService {
                 .map_err(|_| AppError::new(ErrorCode::Unavailable))?
                 .modifiers_released()
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            Ok(windows::modifiers_released())
+            Ok(native::modifiers_released())
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         Err(AppError::new(ErrorCode::Restricted))
     }
 
@@ -269,7 +282,7 @@ impl PasteService {
         }
     }
     pub fn prepare(&self) -> Result<PreparedPaste, AppError> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             let target = self
                 .inner
@@ -295,7 +308,7 @@ impl PasteService {
                     .ok_or_else(|| AppError::new(ErrorCode::TargetLost))?,
             })
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
             Err(AppError::new(ErrorCode::Restricted))
         }
@@ -303,12 +316,17 @@ impl PasteService {
     pub fn paste(
         &self,
         prepared: PreparedPaste,
+        #[cfg(target_os = "macos")] marker: &[u8],
         #[cfg(target_os = "windows")] publication: uclip_runtime::clipboard::ClipboardWrite,
         #[cfg(target_os = "linux")] selection_owner: Option<u32>,
         #[cfg(any(target_os = "windows", target_os = "linux"))] is_text: bool,
     ) -> Result<(), AppError> {
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         let _ = prepared;
+        #[cfg(target_os = "macos")]
+        {
+            prepared.target.paste(marker)
+        }
         #[cfg(target_os = "windows")]
         {
             self.inner
@@ -327,7 +345,7 @@ impl PasteService {
                 .map_err(|_| AppError::new(ErrorCode::Unavailable))?
                 .paste(prepared.target, selection_owner, is_text)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
             Err(AppError::new(ErrorCode::Restricted))
         }
@@ -354,11 +372,11 @@ impl PreparedPaste {
         {
             (self.target.0, self.target.1) == invocation.window
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             self.target.matches(invocation.focus)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
             let _ = invocation;
             false
