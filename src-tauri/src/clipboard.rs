@@ -668,6 +668,13 @@ impl ClipboardService {
         self.paste.invocation_target()
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn restore_focus(&self, target: crate::paste::InvocationTarget) -> bool {
+        self.paste
+            .prepare()
+            .is_ok_and(|prepared| prepared.restore_focus(target))
+    }
+
     pub async fn quick_paste(
         &self,
         id: String,

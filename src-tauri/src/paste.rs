@@ -367,6 +367,11 @@ impl Drop for PasteService {
 }
 
 impl PreparedPaste {
+    #[cfg(target_os = "macos")]
+    pub fn restore_focus(&self, invocation: InvocationTarget) -> bool {
+        self.matches(invocation) && self.target.activate().is_ok()
+    }
+
     fn matches(&self, invocation: InvocationTarget) -> bool {
         #[cfg(target_os = "linux")]
         {

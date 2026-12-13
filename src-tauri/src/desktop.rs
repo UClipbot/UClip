@@ -264,6 +264,24 @@ pub fn show(app: &tauri::AppHandle, toggle: bool) -> Result<(), AppError> {
     let _ = app.emit_to("main", "history-changed", ());
     Ok(())
 }
+// Ordering out the last window on macOS leaves UClip frontmost with no key
+// window. Let AppKit return focus before the next global shortcut captures it.
+#[cfg(target_os = "macos")]
+pub fn yield_if_windowless() {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    if app.isActive()
+        && !app
+            .windows()
+            .iter()
+            .any(|w| w.isVisible() && w.canBecomeKeyWindow())
+    {
+        app.hide(None);
+    }
+}
+
 // Public platform APIs avoid Tauri show(), which activates windows on macOS/Windows.
 pub fn show_without_focus(window: &tauri::WebviewWindow) -> Result<(), AppError> {
     #[cfg(target_os = "macos")]

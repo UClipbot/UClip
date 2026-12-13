@@ -65,7 +65,9 @@ impl Desktop {
 
     pub(super) fn invocation_focus(&mut self) -> Option<Focus> {
         self.observe();
-        if self.entered.is_some() || !available() {
+        // Capture the app before the panel takes focus. Only an explicit paste may
+        // request Accessibility access, and denial still leaves a manual copy.
+        if self.entered.is_some() {
             return None;
         }
         Some(Focus(self.external.as_ref()?.processIdentifier()))
@@ -106,6 +108,18 @@ impl Prepared {
         self.app.processIdentifier() == focus.0
     }
 
+    pub(super) fn activate(&self) -> Result<(), AppError> {
+        if self.app.isTerminated()
+            || foreground().as_ref() != Some(&NSRunningApplication::currentApplication())
+            || !self
+                .app
+                .activateWithOptions(NSApplicationActivationOptions::empty())
+        {
+            return Err(lost());
+        }
+        Ok(())
+    }
+
     pub(super) fn paste(self, marker: &[u8]) -> Result<(), AppError> {
         autoreleasepool(|_| {
             // Only ask for Accessibility on an explicit paste, never during status polling.
@@ -121,11 +135,7 @@ impl Prepared {
                         .is_some_and(|data| data.len() == marker.len() && data.to_vec() == marker)
             };
             let original = NSRunningApplication::currentApplication();
-            if !unchanged()
-                || !modifiers_released()
-                || self.app.isTerminated()
-                || foreground().as_ref() != Some(&original)
-            {
+            if !unchanged() || !modifiers_released() {
                 return Err(lost());
             }
             // kVK_ANSI_V. Prepare both events before changing focus.
@@ -133,12 +143,7 @@ impl Prepared {
             let up = CGEvent::new_keyboard_event(None, 0x09, false).ok_or_else(lost)?;
             CGEvent::set_flags(Some(&down), CGEventFlags::MaskCommand);
             CGEvent::set_flags(Some(&up), CGEventFlags::MaskCommand);
-            if !self
-                .app
-                .activateWithOptions(NSApplicationActivationOptions::empty())
-            {
-                return Err(lost());
-            }
+            self.activate()?;
             let deadline = Instant::now() + Duration::from_millis(750);
             loop {
                 let front = foreground().ok_or_else(lost)?;

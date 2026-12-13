@@ -39,6 +39,20 @@ struct PinnedWindowIvars {
 }
 
 define_class!(
+    #[unsafe(super(NSImageView))]
+    #[thread_kind = MainThreadOnly]
+    struct PinnedImageView;
+
+    impl PinnedImageView {
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            // NSImageView otherwise blocks background dragging over the image.
+            true
+        }
+    }
+);
+
+define_class!(
     #[unsafe(super(NSWindow))]
     #[thread_kind = MainThreadOnly]
     #[ivars = PinnedWindowIvars]
@@ -203,12 +217,16 @@ define_class!(
 
         #[unsafe(method(close))]
         fn close_override(&self) {
+            let was_key = self.isKeyWindow();
             let ivars = self.ivars();
             // The registry may hold the last reference to this AppKit window.
             let _window = WINDOWS.with(|map| map.borrow_mut().remove(&ivars.id));
             ivars.app.state::<PinnedImageState>().release(ivars.id);
             unsafe {
                 let _: () = msg_send![super(self), close];
+            }
+            if was_key {
+                crate::desktop::yield_if_windowless();
             }
         }
     }
@@ -367,7 +385,17 @@ pub fn open(
         ]
     };
 
-    window.setLevel(NSFloatingWindowLevel);
+    // The pin opens under the pointer, which can be inside UClip's floating main window.
+    let level = app
+        .get_webview_window("main")
+        .and_then(|main| {
+            let pointer = main.ns_window().ok()?;
+            // SAFETY: This runs on the main thread while Tauri owns the live main window.
+            let native = unsafe { pointer.cast::<NSWindow>().as_ref() }?;
+            Some(native.level())
+        })
+        .unwrap_or(NSFloatingWindowLevel);
+    window.setLevel(level.max(NSFloatingWindowLevel));
     window.setOpaque(false);
     window.setBackgroundColor(Some(&NSColor::clearColor()));
     window.setHasShadow(true);
@@ -397,7 +425,9 @@ pub fn open(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
 
-    let image_view = NSImageView::initWithFrame(mtm.alloc(), bounds);
+    let image_view: Retained<PinnedImageView> = unsafe {
+        msg_send![super(mtm.alloc::<PinnedImageView>().set_ivars(())), initWithFrame: bounds]
+    };
     image_view.setImage(Some(&ns_image));
     image_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
     image_view.setAutoresizingMask(

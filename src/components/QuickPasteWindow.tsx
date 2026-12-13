@@ -12,6 +12,7 @@ import {
   onQuickPasteChanged,
   pinQuickPasteImage,
   quickPasteFinalKeyCollidesWithVi,
+  quickPastePinSlot,
   quickPasteWindowHeight,
   readQuickPaste,
   resolveQuickPasteSlot,
@@ -73,6 +74,7 @@ export function QuickPasteWindow() {
   const current = useRef(view);
   const os = appearance.snapshot?.platform.os;
   const viMode = !!view?.viMode;
+  const pinByNumber = viMode || os === 'macos';
   const activeSearch = search && view?.token === search.token && !view.feedbackOnly ? search : null;
   const searchOpen = activeSearch !== null;
   const query = activeSearch?.query.trim();
@@ -415,15 +417,17 @@ export function QuickPasteWindow() {
         }
         return;
       }
-      const slot = resolveQuickPasteSlot(event.code, mask, session.quickModifiers, typingInSearch);
-      if (slot !== null && session.viMode && mask === SHIFT_MODIFIER_MASK) {
+      const pinSlot = quickPastePinSlot(event.code, mask, session, os, typingInSearch);
+      if (pinSlot !== null) {
         clearViPrefix();
         event.preventDefault();
-        if (!event.repeat && items[slot]?.kind === 'image' && canActivateSlot(session, slot)) {
-          void act(session, () => pinQuickPasteImage(session.token, slot, found?.request));
+        const repeatedPin = os === 'macos' ? isRepeat : event.repeat;
+        if (!repeatedPin && items[pinSlot]?.kind === 'image' && canActivateSlot(session, pinSlot)) {
+          void act(session, () => pinQuickPasteImage(session.token, pinSlot, found?.request));
         }
         return;
       }
+      const slot = resolveQuickPasteSlot(event.code, mask, session.quickModifiers, typingInSearch);
       if (slot !== null) {
         clearViPrefix();
         event.preventDefault();
@@ -658,7 +662,13 @@ export function QuickPasteWindow() {
             <li key={index}>
               <button
                 type="button"
-                aria-keyshortcuts={item.kind === 'image' ? 'Shift+Enter' : undefined}
+                aria-keyshortcuts={
+                  item.kind === 'image'
+                    ? pinByNumber
+                      ? `Shift+${index + 1} Shift+Enter`
+                      : 'Shift+Enter'
+                    : undefined
+                }
                 disabled={busy || !!result}
                 onClick={() => {
                   if (canActivateSlot(view, index)) {
@@ -755,7 +765,15 @@ export function QuickPasteWindow() {
               ? 'copied_and_requested_paste_to_original_app'
               : 'quick_paste_copied_manually',
           )}
-        {warning && <div>{t(safeError(warning).message)}</div>}
+        {warning && (
+          <div>
+            {t(
+              os === 'macos' && warning.code === 'restricted'
+                ? 'quick_paste_allow_accessibility'
+                : safeError(warning).message,
+            )}
+          </div>
+        )}
         {failure && <div>{t(failure)}</div>}
         {!failure && !result && loading && t('searching')}
         {view &&
@@ -787,7 +805,7 @@ export function QuickPasteWindow() {
           </span>
           {searchOpen && items.length > 0 && <span>{t('quick_paste_ctrl_paste')}</span>}
           {items.some((item) => item.kind === 'image') && (
-            <span>{t(viMode ? 'quick_paste_vi_shift_pin' : 'quick_paste_shift_pin')}</span>
+            <span>{t(pinByNumber ? 'quick_paste_number_pin' : 'quick_paste_shift_pin')}</span>
           )}
           <span>{t(searchOpen && viMode ? 'quick_paste_vi_esc' : 'quick_paste_esc_close')}</span>
         </footer>

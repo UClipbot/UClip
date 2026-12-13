@@ -45,6 +45,22 @@ export function quickPasteDigitSlot(code: string): number | null {
   return match ? Number(match[1]) - 1 : null;
 }
 
+export function quickPastePinSlot(
+  code: string,
+  modifierMask: number,
+  session: Pick<QuickPasteSnapshot, 'quickModifiers' | 'viMode'>,
+  os: string,
+  inSearch: boolean,
+): number | null {
+  if (inSearch || (!session.viMode && os !== 'macos')) return null;
+  // On Mac the opening shortcut's modifiers may still be held when Shift is pressed.
+  const shiftAdded =
+    os === 'macos' &&
+    modifierMask !== session.quickModifiers &&
+    modifierMask === (session.quickModifiers | SHIFT_MODIFIER_MASK);
+  return modifierMask === SHIFT_MODIFIER_MASK || shiftAdded ? quickPasteDigitSlot(code) : null;
+}
+
 export function resolveQuickPasteSlot(
   code: string,
   modifierMask: number,

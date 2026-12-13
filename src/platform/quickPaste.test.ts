@@ -10,6 +10,7 @@ import {
   quickPasteContentHeight,
   quickPasteDigitSlot,
   quickPasteFinalKeyCollidesWithVi,
+  quickPastePinSlot,
   resolveQuickPasteSlot,
 } from './quickPaste';
 
@@ -54,6 +55,37 @@ test('resolves only exact Ctrl+digits inside search and leaves plain, Shift, Met
   expect(resolveQuickPasteSlot('Digit2', ctrlShiftMask, ctrlShiftMask, true)).toBeNull();
   expect(resolveQuickPasteSlot('Digit2', metaMask, metaMask, true)).toBeNull();
   expect(resolveQuickPasteSlot('KeyV', CTRL_MODIFIER_MASK, CTRL_MODIFIER_MASK, true)).toBeNull();
+});
+
+test('macOS pins Shift+digits with or without Vi, including a still-held opening modifier', () => {
+  const command = 1 << 3;
+  for (const viMode of [true, false]) {
+    const session = { viMode, quickModifiers: command };
+    for (const code of ['Digit2', 'Numpad2']) {
+      for (const mask of [SHIFT_MODIFIER_MASK, command | SHIFT_MODIFIER_MASK]) {
+        expect(quickPastePinSlot(code, mask, session, 'macos', false)).toBe(1);
+        expect(quickPastePinSlot(code, mask, session, 'macos', true)).toBeNull();
+      }
+      for (const mask of [0, command, CTRL_MODIFIER_MASK | SHIFT_MODIFIER_MASK]) {
+        expect(quickPastePinSlot(code, mask, session, 'macos', false)).toBeNull();
+      }
+    }
+  }
+});
+
+test('preserves exact panel chords and non-Mac Shift+digit behavior', () => {
+  const quickModifiers = CTRL_MODIFIER_MASK | SHIFT_MODIFIER_MASK;
+  const session = { viMode: false, quickModifiers };
+  for (const os of ['macos', 'linux', 'windows']) {
+    expect(quickPastePinSlot('Digit3', quickModifiers, session, os, false)).toBeNull();
+    expect(resolveQuickPasteSlot('Digit3', quickModifiers, quickModifiers)).toBe(2);
+  }
+  for (const os of ['linux', 'windows']) {
+    expect(quickPastePinSlot('Digit3', SHIFT_MODIFIER_MASK, session, os, false)).toBeNull();
+    expect(
+      quickPastePinSlot('Digit3', SHIFT_MODIFIER_MASK, { ...session, viMode: true }, os, false),
+    ).toBe(2);
+  }
 });
 
 test('flags bare vi-colliding final keys only when vi mode is enabled', () => {

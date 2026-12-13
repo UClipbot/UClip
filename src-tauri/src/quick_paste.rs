@@ -650,20 +650,32 @@ fn snapshot(app: &tauri::AppHandle) -> Result<Option<QuickPasteSnapshot>, AppErr
 }
 
 fn close_locked(app: &tauri::AppHandle, token: &str) -> Result<(), AppError> {
-    {
-        let state = app.state::<QuickPasteState>();
-        let mut sessions = state.session.lock().map_err(|_| unavailable())?;
-        let Some(session) = sessions
-            .as_ref()
-            .filter(|session| session.view.token == token)
-        else {
-            return Ok(());
-        };
-        session.active.store(false, Ordering::Release);
-        *sessions = None;
-    }
+    let state = app.state::<QuickPasteState>();
+    let mut sessions = state.session.lock().map_err(|_| unavailable())?;
+    let Some(session) = sessions.take_if(|session| session.view.token == token) else {
+        return Ok(());
+    };
+    session.active.store(false, Ordering::Release);
+    drop(sessions);
     if let Some(window) = app.get_webview_window(LABEL) {
+        #[cfg(target_os = "macos")]
+        let cancelled = !session.executing && window.is_focused().unwrap_or(false);
         window.hide().map_err(|_| unavailable())?;
+        #[cfg(target_os = "macos")]
+        if cancelled {
+            // An existing floating image can become key when the panel is hidden.
+            // On cancellation, return to this invocation's app without hiding any pins.
+            let restored = session.target.is_some_and(|target| {
+                app.state::<AppState>()
+                    .clipboard
+                    .as_ref()
+                    .is_ok_and(|clipboard| clipboard.restore_focus(target))
+            });
+            if !restored {
+                app.run_on_main_thread(desktop::yield_if_windowless)
+                    .map_err(|_| unavailable())?;
+            }
+        }
     }
     notify(app);
     Ok(())
@@ -836,7 +848,6 @@ pub async fn expand_quick_paste(window: WebviewWindow, token: String) -> Result<
 #[tauri::command]
 pub async fn cancel_quick_paste(app: tauri::AppHandle, token: String) -> Result<(), AppError> {
     let _transition = TRANSITION.lock().await;
-    // Hiding a focused popup leaves focus restoration to the window manager.
     close_locked(&app, &token)
 }
 
