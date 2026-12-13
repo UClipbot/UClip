@@ -21,6 +21,9 @@ url = "2"
 clipboard-rs = "=0.3.5"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
 base64 = "=0.23.1"
+qrcode = { version = "=0.14.1", default-features = false, features = ["image"] }
+rqrr = "=0.10.1"
+rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal"] }
 uuid = { version = "=1.29.2", features = ["v4"] }
 tokio = { workspace = true, features = ["time"] }
 
@@ -49,3 +52,4 @@ tauri-build = { version = "=2.7.4", features = [] }
 
 [dev-dependencies]
 serde_json.workspace = true
+tempfile = "3"

@@ -114,6 +114,7 @@ Keep history synchronized across devices without a central UClip account. LAN sy
 
 ### Setup Steps
 1. **Create & pair a group**: In **Settings → Sync**, create a sync group on one device and generate an 8-digit pairing code. Enter it on another device on the same network within two minutes. The one-time code securely transfers the sync key and any saved WebDAV or SFTP credentials. Choose whether to **merge** existing local history or **replace** it with the group's history.
+   - **Offline setup** — On a paired device, choose **Export configuration as QR code**, set a passphrase of at least 10 characters, and save the PNG. On an unpaired device, choose **Import configuration from QR image**, decrypt it, check the server and LAN settings, and confirm the merge. The reusable image contains the group key, LAN setting and saved WebDAV or SFTP credentials. Keep it separate from the passphrase. Configure cloud accounts on each device. Only LAN pairing can replace local history.
 2. **Automatic LAN coordination**: Devices discover each other on the same IPv4 network. The elected host coordinates changes roughly every second while online, and another online device takes over automatically if the host leaves. Allow UClip through your local-network firewall.
 3. **Configure Server Storage (optional)**:
    - For **WebDAV** or **SFTP**, configure **Server storage** before generating the pairing code so credentials transfer automatically.

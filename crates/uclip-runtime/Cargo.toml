@@ -17,6 +17,8 @@ futures-executor = "0.3"
 base64 = "=0.23.1"
 uuid = { version = "=1.29.2", features = ["v4"] }
 chacha20poly1305 = "=0.10.1"
+ring = "=0.17.14"
+zeroize = "=1.9.2"
 getrandom = "=0.4.3"
 hmac = "=0.12.1"
 sha2 = "=0.10.9"

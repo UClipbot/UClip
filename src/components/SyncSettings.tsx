@@ -13,6 +13,7 @@ import type {
 } from '../generated/contracts';
 import { formatTimestamp, getLocale, t } from '../i18n';
 import { safeError } from '../platform/client';
+import { SyncConfigQr } from './SyncConfigQr';
 
 type RemoteKind = 'off' | SyncRemoteInput['kind'];
 const USAGE_REFRESH_INTERVAL = 6000;
@@ -263,7 +264,10 @@ function SyncSettingsForm({
 }) {
   const [code, setCode] = useState('');
   const [visibleCode, setVisibleCode] = useState('');
-  const [pendingJoin, setPendingJoin] = useState<SyncJoinPreview | null>(null);
+  const [pendingJoin, setPendingJoin] = useState<
+    (SyncJoinPreview & { qrLanEnabled?: boolean }) | null
+  >(null);
+  const [qrRevision, setQrRevision] = useState(0);
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [error, setError] = useState('');
   const [historyOverLimit, setHistoryOverLimit] = useState<'create' | 'join' | null>(null);
@@ -348,7 +352,9 @@ function SyncSettingsForm({
         } else if (request?.action === 'finish_join' && reason.code === 'sync_authentication') {
           setPendingJoin(null);
           setConfirmReplace(false);
-          setError('sync_pairing_failed');
+          setError(
+            pendingJoin?.qrLanEnabled !== undefined ? 'sync_qr_expired' : 'sync_pairing_failed',
+          );
         } else {
           setError(reason.message);
         }
@@ -372,6 +378,8 @@ function SyncSettingsForm({
         setCode('');
         setKind(null);
       }
+      if (request.action === 'remote' || request.action === 'lan')
+        setQrRevision((value) => value + 1);
       if (request.action === 'remote') {
         setKind(null);
         setCloudToken('');
@@ -620,7 +628,7 @@ function SyncSettingsForm({
       )}
       {status && !status.paired && (
         <>
-          <p>{t('sync_share_history')}</p>
+          {pendingJoin?.qrLanEnabled === undefined && <p>{t('sync_share_history')}</p>}
           {!pendingJoin && (
             <button
               className="secondary-button"
@@ -667,13 +675,46 @@ function SyncSettingsForm({
             </form>
           ) : (
             <div className="new-form sync-form" role="group" aria-label={t('sync_join_group')}>
-              <p role="status">
-                {pendingJoin.remote
-                  ? t('sync_pairing_verified_storage_0', {
-                      0: providerName(pendingJoin.remote.kind),
-                    })
-                  : t(pendingJoin.verifiedOnLan ? 'sync_pairing_verified' : 'sync_group_key_ready')}
-              </p>
+              {pendingJoin.qrLanEnabled !== undefined ? (
+                <div role="status">
+                  <p>{t('sync_qr_review')}</p>
+                  <p className="settings-feedback">
+                    {t(pendingJoin.qrLanEnabled ? 'sync_qr_lan_on' : 'sync_lan_off')}
+                    <br />
+                    {pendingJoin.remote
+                      ? t('sync_qr_storage_0', { 0: describeRemoteTarget(pendingJoin.remote) })
+                      : t('sync_active_storage_none')}
+                    {pendingJoin.remote?.kind === 'sftp' && (
+                      <>
+                        <br />
+                        {t('sync_sftp_directory')} · <bdi>{pendingJoin.remote.directory}</bdi>
+                        <br />
+                        {t('sync_sftp_fingerprint')} · <bdi>{pendingJoin.remote.hostKey}</bdi>
+                      </>
+                    )}
+                    {(pendingJoin.remote?.kind === 'webdav' ||
+                      pendingJoin.remote?.kind === 'sftp') &&
+                      pendingJoin.remote.username && (
+                        <>
+                          <br />
+                          {t('sync_storage_user')} · <bdi>{pendingJoin.remote.username}</bdi>
+                        </>
+                      )}
+                  </p>
+                </div>
+              ) : (
+                <p role="status">
+                  {pendingJoin.remote
+                    ? t('sync_pairing_verified_storage_0', {
+                        0: providerName(pendingJoin.remote.kind),
+                      })
+                    : t(
+                        pendingJoin.verifiedOnLan
+                          ? 'sync_pairing_verified'
+                          : 'sync_group_key_ready',
+                      )}
+                </p>
+              )}
               {confirmReplace ? (
                 <>
                   <p>{t('sync_replace_local_description')}</p>
@@ -735,6 +776,19 @@ function SyncSettingsForm({
           )}
         </>
       )}
+      {status && native && !status.paired && !pendingJoin && (
+        <SyncConfigQr
+          busy={busy}
+          run={run}
+          onPreview={(preview, qrLanEnabled) => {
+            setPendingJoin({ ...preview, qrLanEnabled });
+            setConfirmReplace(false);
+            setHistoryOverLimit(null);
+            setCode('');
+            setError('');
+          }}
+        />
+      )}
       {status?.paired && (
         <>
           <label className="setting-row">
@@ -788,6 +842,7 @@ function SyncSettingsForm({
             </div>
           )}
 
+          {native && <SyncConfigQr key={qrRevision} busy={busy} run={run} />}
           <h3>{t('sync_remote_settings')}</h3>
           <p className="settings-feedback" role="status">
             {remote

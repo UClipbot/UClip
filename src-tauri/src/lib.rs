@@ -16,6 +16,7 @@ mod platform;
 mod quick_paste;
 #[cfg(target_os = "linux")]
 mod status_notifier;
+mod sync_qr;
 mod tray_menu;
 mod window_frame;
 use uclip_runtime::sync;
@@ -127,6 +128,10 @@ pub fn run() {
             commands::test_sync_remote,
             commands::sync_pairing_code,
             commands::prepare_sync_join,
+            sync_qr::export_sync_qr,
+            sync_qr::save_sync_qr,
+            sync_qr::read_sync_qr,
+            sync_qr::prepare_sync_qr_join,
             commands::open_data_directory,
             commands::open_project_page,
             commands::update_settings,

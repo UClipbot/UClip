@@ -12,9 +12,12 @@ mod gws_tests;
 mod lan;
 mod one_drive;
 mod pairing;
+mod qr;
 mod sftp;
 mod transport;
 mod wire;
+
+pub use qr::is_sync_qr;
 
 use std::{
     fs,
@@ -2148,6 +2151,30 @@ impl SyncService {
     }
 
     pub fn prepare_join(&self, code: &str) -> Result<SyncJoinPreview, AppError> {
+        self.prepare_profile(|| {
+            if let Ok(key) = decode_code(code) {
+                // Existing groups remain joinable with their long key, including offline setups.
+                Ok((
+                    PairingProfile {
+                        code: Some(format_code(&key)),
+                        lan: true,
+                        remote: None,
+                    },
+                    false,
+                ))
+            } else {
+                let mut received = pairing::receive(code.trim())?;
+                received.lan = true;
+                Ok((received, true))
+            }
+        })
+        .map(|(preview, _)| preview)
+    }
+
+    fn prepare_profile(
+        &self,
+        read: impl FnOnce() -> Result<(PairingProfile, bool), AppError>,
+    ) -> Result<(SyncJoinPreview, bool), AppError> {
         let _preparing = self
             .preparing_join
             .try_lock()
@@ -2162,32 +2189,17 @@ impl SyncService {
             }
             state.pending_join = None;
         }
-        let (mut profile, verified_on_lan) = if let Ok(key) = decode_code(code) {
-            // Existing groups remain joinable with their long key, including offline setups.
-            (
-                Profile {
-                    code: Some(format_code(&key)),
-                    lan: true,
-                    remote: None,
-                },
-                false,
-            )
-        } else {
-            let received = pairing::receive(code.trim())?;
-            (
-                Profile {
-                    code: received.code,
-                    lan: received.lan,
-                    remote: received.remote.map(StoredRemote::from),
-                },
-                true,
-            )
+        let (received, verified_on_lan) = read()?;
+        let mut profile = Profile {
+            code: received.code,
+            lan: received.lan,
+            remote: received.remote.map(StoredRemote::from),
         };
         profile.code = Some(format_code(&profile.key()?.ok_or_else(invalid)?));
         if let Some(remote) = &profile.remote {
             validate_stored_remote(remote)?;
         }
-        profile.lan = true;
+        let lan = profile.lan;
         let id = Uuid::new_v4().to_string();
         let remote = profile.view();
         let mut state = self.runtime.lock().map_err(|_| storage())?;
@@ -2200,11 +2212,14 @@ impl SyncService {
             expires: Instant::now() + Duration::from_secs(300),
             verified_on_lan,
         });
-        Ok(SyncJoinPreview {
-            id,
-            remote,
-            verified_on_lan,
-        })
+        Ok((
+            SyncJoinPreview {
+                id,
+                remote,
+                verified_on_lan,
+            },
+            lan,
+        ))
     }
 
     pub fn pairing_code(&self) -> Result<String, AppError> {

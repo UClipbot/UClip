@@ -1543,6 +1543,17 @@ body.settings-window .modal > .settings-feedback {
   flex-wrap: wrap;
   gap: 8px;
 }
+.sync-qr {
+  margin-top: 12px;
+}
+.sync-qr img {
+  width: min(100%, 320px);
+  align-self: center;
+  image-rendering: pixelated;
+}
+.settings-content .sync-qr .settings-feedback {
+  margin: 2px 0;
+}
 .sync-settings h3:not(:first-child) {
   margin-top: 20px;
 }

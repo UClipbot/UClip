@@ -5,7 +5,7 @@ export const english = {
   sync_open_data_directory_failed: 'Could not open the config and database folder.',
   sync_loading: 'Reading sync settings…',
   sync_share_history:
-    'Pair devices on the same local network to sync clipboard changes. Paired devices can request files from your history while you are online.',
+    'Pair devices on the same local network or import a saved QR image offline. Paired devices can request files from your history while you are online.',
   sync_create_group: 'Create sync group',
   sync_existing_history_over_limit:
     'Your history exceeds the sync group limit of 25,000 entities or 2 GiB.',
@@ -15,6 +15,31 @@ export const english = {
   sync_join_from_now: 'Join group and sync new records only',
   sync_join_group: 'Join sync group',
   sync_pairing_code: 'Pairing code',
+  sync_qr_import: 'Import configuration from QR image',
+  sync_qr_export: 'Export configuration as QR code',
+  sync_qr_import_hint:
+    'Enter the passphrase used to export this image. You can review the settings before joining.',
+  sync_qr_privacy:
+    'This reusable QR code includes your group key, LAN setting and saved WebDAV or SFTP credentials. Cloud accounts and clipboard history are excluded. Keep the image and passphrase separate.',
+  sync_qr_password: 'QR passphrase',
+  sync_qr_password_hint: 'Use at least 10 characters. A lost passphrase cannot be recovered.',
+  sync_qr_confirm: 'Confirm passphrase',
+  sync_qr_generate: 'Generate QR code',
+  sync_qr_image: 'Encrypted sync configuration QR code',
+  sync_qr_save: 'Save PNG…',
+  sync_qr_saved: 'QR image saved.',
+  sync_qr_preview: 'Decrypt and review',
+  sync_qr_review:
+    'Check these settings before merging. Only join a group you trust. Other devices in the group can access your synced history.',
+  sync_qr_lan_on: 'Local network sync will be on.',
+  sync_qr_storage_0: 'Server storage and credentials to import · {0}',
+  sync_qr_mismatch: 'The passphrases do not match.',
+  sync_qr_invalid:
+    'Choose a PNG or JPEG with one UClip configuration QR code (up to 8 MiB and 4096 × 4096 pixels).',
+  sync_qr_decrypt_failed: 'Check the passphrase and try again. The QR code may be damaged.',
+  sync_qr_too_large:
+    'The saved configuration is too large for one QR code. Use a LAN pairing code instead.',
+  sync_qr_expired: 'The preview expired. Import the QR image again.',
   sync_show_code: 'Generate pairing code',
   sync_hide_code: 'End pairing',
   sync_code_privacy:
@@ -539,7 +564,7 @@ export const chinese: Record<keyof typeof english, string> = {
   sync_open_data_directory_failed: '无法打开配置和数据库目录。',
   sync_loading: '正在读取同步设置…',
   sync_share_history:
-    '同一局域网内的设备配对后即可同步剪贴板变更。你在线时，配对设备可以请求历史中的文件。',
+    '可以在同一局域网内配对，也可以离线导入已保存的配置二维码。你在线时，配对设备可以请求历史中的文件。',
   sync_create_group: '创建同步组',
   sync_existing_history_over_limit: '现有历史超出了同步组容量。每组最多 25,000 个对象、2 GiB。',
   sync_create_from_now_description:
@@ -548,6 +573,28 @@ export const chinese: Record<keyof typeof english, string> = {
   sync_join_from_now: '加入同步组，仅同步新记录',
   sync_join_group: '加入同步组',
   sync_pairing_code: '配对码',
+  sync_qr_import: '从二维码图片导入配置',
+  sync_qr_export: '导出配置二维码',
+  sync_qr_import_hint: '请输入导出图片时设置的口令，确认加入前可以预览配置。',
+  sync_qr_privacy:
+    '二维码可重复使用，包含同步组密钥、局域网开关和已保存的 WebDAV 或 SFTP 凭据。云盘账号和剪贴板历史不会导出。请分开保管图片和口令。',
+  sync_qr_password: '二维码口令',
+  sync_qr_password_hint: '口令至少需要 10 个字符，遗失后无法找回。',
+  sync_qr_confirm: '确认口令',
+  sync_qr_generate: '生成二维码',
+  sync_qr_image: '加密的同步配置二维码',
+  sync_qr_save: '保存 PNG 图片…',
+  sync_qr_saved: '二维码图片已保存。',
+  sync_qr_preview: '解密并预览',
+  sync_qr_review: '合并前请核对配置，仅加入你信任的同步组。组内其他设备可以访问你同步的历史记录。',
+  sync_qr_lan_on: '将开启局域网同步。',
+  sync_qr_storage_0: '将导入服务器存储配置及凭据 · {0}',
+  sync_qr_mismatch: '两次输入的口令不一致。',
+  sync_qr_invalid:
+    '请选择仅含一个 UClip 配置二维码的 PNG 或 JPEG 图片，大小不超过 8 MiB，宽高均不超过 4096 像素。',
+  sync_qr_decrypt_failed: '解密失败，请检查口令或确认二维码图片是否完整。',
+  sync_qr_too_large: '已保存的配置超出单个二维码的容量，请改用局域网配对码。',
+  sync_qr_expired: '配置预览已过期，请重新导入二维码图片。',
   sync_show_code: '生成配对码',
   sync_hide_code: '结束配对',
   sync_code_privacy:
