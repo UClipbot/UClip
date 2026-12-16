@@ -6,13 +6,25 @@ fn error() -> AppError {
 }
 
 #[cfg(target_os = "linux")]
-pub struct Watch {
-    conn: x11rb::rust_connection::RustConnection,
-    epoch: u64,
+use uclip_runtime::clipboard::Context;
+
+#[cfg(target_os = "linux")]
+pub enum Watch<'a> {
+    X11 {
+        conn: Box<x11rb::rust_connection::RustConnection>,
+        epoch: u64,
+    },
+    Wayland(&'a uclip_runtime::clipboard_wayland::Wayland),
+    Foreground,
 }
 #[cfg(target_os = "linux")]
-impl Watch {
-    pub fn start() -> Result<Self, AppError> {
+impl<'a> Watch<'a> {
+    pub fn start(context: &'a Context) -> Result<Self, AppError> {
+        match context {
+            Context::Wayland(w) => return Ok(Self::Wayland(w)),
+            Context::Foreground(_) => return Ok(Self::Foreground),
+            Context::X11 { .. } => {}
+        }
         use x11rb::{
             connection::Connection,
             protocol::{xfixes, xproto::ConnectionExt},
@@ -40,25 +52,32 @@ impl Watch {
         .map_err(|_| error())?
         .check()
         .map_err(|_| error())?;
-        Ok(Self { conn, epoch: 0 })
+        Ok(Self::X11 {
+            conn: Box::new(conn),
+            epoch: 0,
+        })
     }
     pub fn generation(&mut self) -> Result<u64, AppError> {
         use x11rb::{
             connection::Connection,
             protocol::{xproto::ConnectionExt, Event},
         };
+        let (conn, epoch) = match self {
+            Self::Wayland(w) => return w.generation(),
+            Self::Foreground => return Err(AppError::new(ErrorCode::Restricted)),
+            Self::X11 { conn, epoch } => (conn, epoch),
+        };
         // Round-trip before draining: resume excludes every notification preceding acknowledgement.
-        self.conn
-            .get_input_focus()
+        conn.get_input_focus()
             .map_err(|_| error())?
             .reply()
             .map_err(|_| error())?;
-        while let Some(event) = self.conn.poll_for_event().map_err(|_| error())? {
+        while let Some(event) = conn.poll_for_event().map_err(|_| error())? {
             if matches!(event, Event::XfixesSelectionNotify(_)) {
-                self.epoch = self.epoch.wrapping_add(1);
+                *epoch = epoch.wrapping_add(1);
             }
         }
-        Ok(self.epoch)
+        Ok(*epoch)
     }
     pub fn stop(&mut self) -> Result<(), AppError> {
         Ok(())

@@ -16,6 +16,8 @@ pub struct DesktopState {
     pub updating: AtomicBool,
     pub tray_available: AtomicBool,
     pub shortcut_available: AtomicBool,
+    #[cfg(target_os = "linux")]
+    portals: Mutex<std::collections::HashMap<Shortcut, crate::wayland_portal::Session>>,
     shortcut_recording: Mutex<Option<ShortcutRecording>>,
     pub protected: AtomicBool,
     pub geometry_epoch: AtomicU64,
@@ -130,10 +132,11 @@ pub async fn set_titlebar(window: &tauri::WebviewWindow, native: bool) -> Result
     }
 }
 
+#[cfg(target_os = "linux")]
+pub use uclip_runtime::clipboard::wayland_session as wayland;
+#[cfg(not(target_os = "linux"))]
 pub fn wayland() -> bool {
-    cfg!(target_os = "linux")
-        && (std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s == "wayland")
-            || std::env::var_os("WAYLAND_DISPLAY").is_some())
+    false
 }
 pub fn parse_shortcut(value: &str) -> Result<Shortcut, AppError> {
     let shortcut: Shortcut = value
@@ -205,32 +208,104 @@ pub fn forward_shortcut_to_recorder(app: &tauri::AppHandle, shortcut: &Shortcut)
     true
 }
 
-pub fn register_shortcut(app: &tauri::AppHandle, value: &str) -> Result<(), AppError> {
+pub fn bind_shortcut(
+    app: &tauri::AppHandle,
+    shortcut: Shortcut,
+    quick: bool,
+    handler: fn(&tauri::AppHandle, &Shortcut, ShortcutState),
+) -> Result<(), AppError> {
+    #[cfg(target_os = "linux")]
     if wayland() {
-        return Err(AppError::new(ErrorCode::Restricted));
-    }
-    let shortcut = parse_shortcut(value)?;
-    app.global_shortcut()
-        .on_shortcut(shortcut, |app, pressed, event| {
-            let current = app
-                .state::<DesktopState>()
+        let handle = app.clone();
+        let owner = app.clone();
+        let closed = move || {
+            let state = owner.state::<DesktopState>();
+            if quick {
+                crate::quick_paste::binding_lost(&owner, shortcut);
+            } else if state
                 .preferences()
-                .and_then(|p| parse_shortcut(&p.shortcut).ok());
-            if current != Some(*pressed) {
-                return;
-            }
-            if event.state == ShortcutState::Pressed && !forward_shortcut_to_recorder(app, pressed)
+                .and_then(|prefs| parse_shortcut(&prefs.shortcut).ok())
+                == Some(shortcut)
+                && state.shortcut_available.swap(false, Ordering::SeqCst)
+                && owner
+                    .get_webview_window("main")
+                    .is_some_and(|w| !w.is_visible().unwrap_or(true))
             {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    if crate::quick_paste::show_main(app).await.is_err() {
-                        eprintln!("desktop_focus_failed");
-                    }
-                });
+                show_from_tray(&owner);
             }
+            let _ = owner.emit("settings-changed", ());
+        };
+        let session = crate::wayland_portal::bind(
+            &app.config().identifier,
+            closed,
+            shortcut,
+            quick,
+            move |pressed| {
+                handler(
+                    &handle,
+                    &shortcut,
+                    if pressed {
+                        ShortcutState::Pressed
+                    } else {
+                        ShortcutState::Released
+                    },
+                );
+            },
+        )?;
+        let state = app.state::<DesktopState>();
+        state
+            .portals
+            .lock()
+            .map_err(|_| unavailable())?
+            .insert(shortcut, session);
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = quick;
+    app.global_shortcut()
+        .on_shortcut(shortcut, move |app, shortcut, event| {
+            handler(app, shortcut, event.state)
         })
         .map_err(|_| AppError::new(ErrorCode::ShortcutConflict))
 }
+
+pub fn unbind_shortcut(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppError> {
+    #[cfg(target_os = "linux")]
+    if wayland() {
+        let state = app.state::<DesktopState>();
+        let old = state
+            .portals
+            .lock()
+            .map_err(|_| unavailable())?
+            .remove(&shortcut);
+        drop(old);
+        return Ok(());
+    }
+    app.global_shortcut()
+        .unregister(shortcut)
+        .map_err(|_| unavailable())
+}
+
+pub fn register_shortcut(app: &tauri::AppHandle, value: &str) -> Result<(), AppError> {
+    bind_shortcut(app, parse_shortcut(value)?, false, |app, pressed, event| {
+        let current = app
+            .state::<DesktopState>()
+            .preferences()
+            .and_then(|p| parse_shortcut(&p.shortcut).ok());
+        if current != Some(*pressed) {
+            return;
+        }
+        if event == ShortcutState::Pressed && !forward_shortcut_to_recorder(app, pressed) {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if crate::quick_paste::show_main(app).await.is_err() {
+                    eprintln!("desktop_focus_failed");
+                }
+            });
+        }
+    })
+}
+
 pub fn show(app: &tauri::AppHandle, toggle: bool) -> Result<(), AppError> {
     let window = app.get_webview_window("main").ok_or_else(unavailable)?;
     if !crate::window_frame::theme_is_ready(&window) {
@@ -311,6 +386,9 @@ pub fn show_without_focus(window: &tauri::WebviewWindow) -> Result<(), AppError>
 }
 
 pub fn ensure_visible(window: &tauri::WebviewWindow) -> Result<(), AppError> {
+    if wayland() {
+        return Ok(()); // The compositor owns top-level placement.
+    }
     let position = window.outer_position().map_err(|_| unavailable())?;
     let monitors = window.available_monitors().map_err(|_| unavailable())?;
     let visible = monitors.iter().any(|m| {
@@ -415,6 +493,13 @@ pub async fn install_tray(app: &tauri::AppHandle) -> Result<(), AppError> {
 pub(crate) fn show_from_tray(app: &tauri::AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if wayland() {
+            if let Some(state) = app.try_state::<crate::AppState>() {
+                if let Ok(clipboard) = &state.clipboard {
+                    clipboard.capture_target();
+                }
+            }
+        }
         let _ = show(&app, false);
     });
 }

@@ -66,7 +66,7 @@ Download prebuilt preview installers from [**GitHub Releases**](https://github.c
 | Platform | Installer / Format | Current Status |
 | --- | --- | --- |
 | **Linux X11** | `.deb`, `AppImage` | Natively verified on Linux Mint 22; capture and automatic paste supported |
-| **Linux Wayland** | `.deb`, `AppImage` | Local UI and history queries verified; capture and automatic paste not supported yet |
+| **Linux Wayland** | `.deb`, `AppImage` | Automatic capture, clipboard writes and GTK text paste tested on KWin and Sway. Manual import and copying tested on Weston. [Desktop requirements](#wayland) |
 | **Windows** | NSIS Setup (`.exe`) | Platform adapters implemented; native acceptance testing pending |
 | **macOS** | Apple Silicon & Intel (`.dmg`) | Platform adapters implemented; native acceptance testing pending |
 
@@ -79,6 +79,12 @@ Download prebuilt preview installers from [**GitHub Releases**](https://github.c
 2. **Copy as usual** — Text, images, and file/folder references copied in other apps appear in your history.
 3. **Summon UClip** — Press your main-window global shortcut from the target app (default on Linux X11: <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>).
 4. **Paste back** — Double-click a record or select it and press <kbd>Enter</kbd> to paste into the original app. On macOS, allow UClip in **System Settings → Privacy & Security → Accessibility**. Where automatic paste is unavailable, UClip copies the item to the clipboard for manual paste.
+
+### Wayland
+
+- **Capture and copy** work in the background with `ext-data-control` or `wlr-data-control`. These protocols support text, images, local file references and `uclip copy`. Without either protocol, focus the main window and choose **Import clipboard**, or select a record and press **Ctrl+C** to copy. Pausing capture disables import.
+- **Shortcuts** are assigned by the desktop through the GlobalShortcuts portal. Confirm the binding when prompted. If your desktop has no shortcut portal, start UClip and bind `uclip-desktop` to bring up the main window or `uclip-desktop --quick-paste` to open Quick Paste. Use the full executable path if needed.
+- **Automatic text paste** requires data control and a compatible AT-SPI editor. Invoke UClip from a text field. UClip requests a paste only when the original field regains focus and has no selection. Paste manually for images, files, password fields and unverified targets.
 
 ### Common Shortcuts
 
@@ -93,8 +99,8 @@ Download prebuilt preview installers from [**GitHub Releases**](https://github.c
 | Go back, clear search, or hide window | <kbd>Esc</kbd> |
 
 ### Workflow Notes
-- **Quick Paste panel**: In **Settings → Shortcuts**, configure the main window and Quick Paste panel under **Global shortcuts**. Edit search, paste and navigation in the **Window shortcuts** group on the same page. In Quick Paste, press **1–9** to select a recent item (3–9 items, configured in **Settings → Desktop → Items shown in Quick Paste**, default 5). Use the main-window shortcut to expand the panel. You can also press the panel shortcut's final key again if it is a letter or another non-digit key. Search starts hidden. Click the search button or press **Ctrl+F** to show or hide it. On macOS, **⌘F** also works. Press **Enter** in the search box to paste the first match, **Ctrl+1–9** to paste a numbered result, or **Down** then **1–9** when a global shortcut uses that key. Focus an image row and press **Shift+Enter** to pin it to the desktop. On macOS or in Vi mode, press **Shift+1–9** outside the search field to pin an image by its number. To include pinned items, use **Settings → Desktop → Show pinned items in Quick Paste**.
-- **Vi mode**: Enable **History Vi mode** under **Settings → Shortcuts → Window shortcuts** for the main history list and Quick Paste. Use **j**/**k** to move, **gg**/**G** to jump to the first or last record, and **/** to focus search. **Esc** returns focus to the list and keeps the query. **yy** copies, **p** pastes, and **i** opens the record editor in the main window. In main history, use **dd** to move one selected record to Trash. If a vi key is also the Quick Paste shortcut’s final key, use the full shortcut to expand the panel.
+- **Quick Paste panel**: In **Settings → Shortcuts**, configure the main window and Quick Paste panel under **Global shortcuts**. Edit search, paste and navigation in the **Window shortcuts** group on the same page. In Quick Paste, press **1–9** to select a recent item (3–9 items, configured in **Settings → Desktop → Items shown in Quick Paste**, default 5). Use the main-window shortcut to expand the panel. Pressing the full panel shortcut again keeps the panel open. You can also release the keys and press its final key alone if it is a letter or another non-digit key. Drag either side of the panel to adjust and save its width. Its height follows the content. Search starts hidden. Click the search button or press **Ctrl+F** to show or hide it. On macOS, **⌘F** also works. Press **Enter** in the search box to paste the first match, **Ctrl+1–9** to paste a numbered result, or **Down** then **1–9** when a global shortcut uses that key. Focus an image row and press **Shift+Enter** to pin it to the desktop. On macOS or in Vi mode, press **Shift+1–9** outside the search field to pin an image by its number. To include pinned items, use **Settings → Desktop → Show pinned items in Quick Paste**.
+- **Vi mode**: Enable **History Vi mode** under **Settings → Shortcuts → Window shortcuts** for the main history list and Quick Paste. Use **j**/**k** to move, **gg**/**G** to jump to the first or last record, and **/** to focus search. **Esc** returns focus to the list and keeps the query. **yy** copies, **p** pastes, and **i** opens the record editor in the main window. In main history, use **dd** to move one selected record to Trash. If a vi key is also the Quick Paste shortcut’s final key, use the main-window shortcut to expand the panel.
 - **Context menu**: Right-click any record to view full content, pin, organize into collections, or delete.
 - **File references**: File records store paths rather than copies; the original files must still exist when reused.
 - **Search bar visibility**: Search and filters are visible by default and can be toggled in **Settings → Appearance**.

@@ -22,6 +22,7 @@ fn main() {
             "clip_detail",
             "pin_preview_image",
             "clipboard_status",
+            "import_current_clipboard",
             "update_capture_policy",
             "copy_clip",
             "change_clip_deletion",

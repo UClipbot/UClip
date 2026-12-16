@@ -223,6 +223,15 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     preview?.id,
     settingsWindow,
   );
+  const wayland = os === 'linux' && appearance.snapshot?.platform.sessionHint === 'wayland';
+  const waylandClipboardRestricted = wayland && live.status?.error?.code === 'restricted';
+  const waylandWindowFixed = wayland && desktop.status?.shortcutAvailable === false;
+  const keepWindowVisible =
+    waylandWindowFixed || (!!desktop.status && !desktop.status.preferences.autoHide);
+  const statusError =
+    appearance.error ||
+    live.statusError ||
+    (live.status?.error && !waylandClipboardRestricted ? safeError(live.status.error).message : '');
   const currentCollection = live.collections.find((item) => item.id === nativeCollectionId);
   const demoResult = useClipQuery(
     clips,
@@ -749,9 +758,12 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         expectedRevision: policy.revision,
       });
       setToast({
-        message: enabled
-          ? t('capture_rules_applied_only_future_copies_will_be_recorded')
-          : t('capture_paused'),
+        message:
+          waylandClipboardRestricted && (draft || enabled)
+            ? t('capture_rules_saved')
+            : enabled
+              ? t('capture_rules_applied_only_future_copies_will_be_recorded')
+              : t('capture_paused'),
       });
     } catch (error) {
       setToast({ message: safeError(error).message });
@@ -1704,13 +1716,15 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       ? t('connecting_to_capture_service')
       : live.mutating
         ? t('saving')
-        : !live.status.available
-          ? live.status.policy.enabled
-            ? t('capture_unavailable_click_to_pause')
-            : t('capture_service_unavailable')
-          : live.status.policy.enabled
-            ? t('capturing_click_to_pause')
-            : t('paused_click_to_capture_future_copies');
+        : waylandClipboardRestricted
+          ? t('wayland_allow_import')
+          : !live.status.available
+            ? live.status.policy.enabled
+              ? t('capture_unavailable_click_to_pause')
+              : t('capture_service_unavailable')
+            : live.status.policy.enabled
+              ? t('capturing_click_to_pause')
+              : t('paused_click_to_capture_future_copies');
 
   const searchBox = (
     <div className={`search-box ${result.error ? 'has-error' : ''}`}>
@@ -1796,17 +1810,28 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
             </div>
           )}
         </header>
-        {(appearance.error || live.statusError || live.status?.error) && (
+        {(statusError || waylandClipboardRestricted) && (
           <div className="service-error" role="alert" data-testid="service-error">
             <Icon name="info" size={16} />
             <span>
-              {t('local_service_status')}{' '}
-              {t(
-                appearance.error ||
-                  live.statusError ||
-                  (live.status?.error ? safeError(live.status.error).message : ''),
-              )}
+              {t('local_service_status')} {t(statusError || 'wayland_clipboard_unavailable')}
             </span>
+            {waylandClipboardRestricted && !settingsWindow && (
+              <button
+                className="text-button"
+                disabled={live.mutating || !live.status?.policy.enabled}
+                onClick={() =>
+                  void live
+                    .importCurrentClipboard()
+                    .then((saved) =>
+                      setToast({ message: t(saved ? 'wayland_imported' : 'wayland_skipped') }),
+                    )
+                    .catch((error) => setToast({ message: safeError(error).message }))
+                }
+              >
+                {t('wayland_read_current')}
+              </button>
+            )}
             <button
               className="text-button"
               onClick={() => {
@@ -2209,7 +2234,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               !appearance.native ||
               !live.status ||
               live.mutating ||
-              (!live.status.available && !live.status.policy.enabled)
+              (!waylandClipboardRestricted && !live.status.available && !live.status.policy.enabled)
             }
             aria-pressed={appearance.native ? !!live.status?.policy.enabled : undefined}
             aria-label={`${live.savingDeletions ? t('saving_history_changes') : searching ? t('searching_2') : t('0_records', { 0: recordCount })} · ${captureLabel}`}
@@ -2274,14 +2299,16 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               className="icon-button"
               aria-label={t('keep_window_visible')}
               title={
-                appearance.native
-                  ? desktop.status?.preferences.autoHide
-                    ? t('hide_on_blur_click_to_keep_visible')
-                    : t('window_fixed_click_to_hide_on_blur')
-                  : t('window_pinning_requires_the_desktop_app')
+                waylandWindowFixed
+                  ? t('wayland_window_behavior_fixed')
+                  : appearance.native
+                    ? desktop.status?.preferences.autoHide
+                      ? t('hide_on_blur_click_to_keep_visible')
+                      : t('window_fixed_click_to_hide_on_blur')
+                    : t('window_pinning_requires_the_desktop_app')
               }
-              aria-pressed={!!desktop.status && !desktop.status.preferences.autoHide}
-              disabled={!appearance.native || !desktop.status || desktop.busy}
+              aria-pressed={keepWindowVisible}
+              disabled={!appearance.native || !desktop.status || desktop.busy || waylandWindowFixed}
               onClick={() => void saveDesktop({ autoHide: !desktop.status?.preferences.autoHide })}
             >
               <Icon name="pin" size={17} />
@@ -2909,26 +2936,20 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               <WindowResizeHandles os={os} onError={(message) => setToast({ message })} />
             </>
           )}
-          {settingsWindow &&
-            settingsPage !== 'about' &&
-            (appearance.error || live.statusError || live.status?.error) && (
-              <p className="settings-feedback" role="alert">
-                {t(
-                  appearance.error ||
-                    live.statusError ||
-                    (live.status?.error ? safeError(live.status.error).message : ''),
-                )}
-                <button
-                  className="text-button"
-                  onClick={() => {
-                    void appearance.refresh();
-                    void live.refresh();
-                  }}
-                >
-                  {t('refresh_status')}
-                </button>
-              </p>
-            )}
+          {settingsWindow && settingsPage !== 'about' && statusError && (
+            <p className="settings-feedback" role="alert">
+              {t(statusError)}
+              <button
+                className="text-button"
+                onClick={() => {
+                  void appearance.refresh();
+                  void live.refresh();
+                }}
+              >
+                {t('refresh_status')}
+              </button>
+            </p>
+          )}
           <div className={settingsWindow ? 'settings-layout' : undefined}>
             {settingsWindow && (
               <nav className="settings-nav" aria-label={t('settings_categories')}>
@@ -2964,14 +2985,20 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   <h3>{t('capture')}</h3>
                   <div className="settings-card">
                     <label className="setting-row">
-                      {t('record_future_copies')}
+                      {t(
+                        waylandClipboardRestricted
+                          ? 'wayland_allow_import'
+                          : 'record_future_copies',
+                      )}
                       <input
                         type="checkbox"
                         checked={!!live.status?.policy.enabled}
                         disabled={
                           !live.status ||
                           live.mutating ||
-                          (!live.status.available && !live.status.policy.enabled)
+                          (!waylandClipboardRestricted &&
+                            !live.status.available &&
+                            !live.status.policy.enabled)
                         }
                         onChange={(event) => void saveCapture(event.target.checked)}
                       />
@@ -2979,7 +3006,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   </div>
                   <p className="settings-feedback">
                     {t(
-                      'only_copies_made_after_enabling_capture_are_recorded_existing_clipboard_content_is_not_imported_unreliable_sources_are_marked_unknown',
+                      waylandClipboardRestricted
+                        ? 'wayland_capture_preference_hint'
+                        : 'only_copies_made_after_enabling_capture_are_recorded_existing_clipboard_content_is_not_imported_unreliable_sources_are_marked_unknown',
                     )}
                   </p>
                   <div className="settings-card settings-card--padded">
@@ -3058,8 +3087,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                       {t('keep_running_after_closing')}
                       <input
                         type="checkbox"
-                        checked={!!desktop.status?.preferences.closeToTray}
-                        disabled={!desktop.status || desktop.busy}
+                        checked={!waylandWindowFixed && !!desktop.status?.preferences.closeToTray}
+                        disabled={!desktop.status || desktop.busy || waylandWindowFixed}
                         onChange={(event) =>
                           void saveDesktop({ closeToTray: event.target.checked })
                         }
@@ -3069,8 +3098,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                       {t('keep_window_visible')}
                       <input
                         type="checkbox"
-                        checked={!!desktop.status && !desktop.status.preferences.autoHide}
-                        disabled={!desktop.status || desktop.busy}
+                        checked={keepWindowVisible}
+                        disabled={!desktop.status || desktop.busy || waylandWindowFixed}
                         onChange={(event) => void saveDesktop({ autoHide: !event.target.checked })}
                       />
                     </label>
@@ -3093,7 +3122,11 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                       />
                     </label>
                   </div>
-                  <p className="settings-feedback">{t('window_pin_behavior')}</p>
+                  <p className="settings-feedback">
+                    {waylandWindowFixed
+                      ? t('wayland_window_behavior_fixed')
+                      : t('window_pin_behavior')}
+                  </p>
                   <div className="settings-card">
                     <label className="setting-row">
                       {t('quick_paste_include_pinned')}
@@ -3145,6 +3178,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                     os={appearance.snapshot?.platform.os ?? ''}
                     saveMainShortcut={(shortcut) => saveDesktop({ shortcut })}
                   />
+                  {wayland && <p className="settings-feedback">{t('wayland_shortcut_hint')}</p>}
                   <KeyboardSettings
                     snapshot={desktop.status?.keyboard}
                     busy={desktop.busy || quickPaste.busy}

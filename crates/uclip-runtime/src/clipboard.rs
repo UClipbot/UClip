@@ -12,35 +12,39 @@ use clipboard_rs::{Clipboard, ClipboardContent};
 use x11rb::connection::RequestConnection;
 
 #[cfg(target_os = "linux")]
-pub struct Context {
-    clipboard: clipboard_rs::ClipboardContext,
-    max_property_bytes: usize,
+pub enum Context {
+    X11 {
+        clipboard: clipboard_rs::ClipboardContext,
+        max_property_bytes: usize,
+    },
+    Wayland(Box<crate::clipboard_wayland::Wayland>),
+    /// A GUI may supply a focused-window writer if data control is unavailable.
+    Foreground(fn(ClipPayload, &str, &[u8]) -> Result<(), AppError>),
+}
+
+#[cfg(target_os = "linux")]
+pub fn wayland_session() -> bool {
+    std::env::var("XDG_SESSION_TYPE").is_ok_and(|session| session == "wayland")
+        || std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
 #[cfg(target_os = "linux")]
 impl Context {
     pub fn new() -> Result<Self, AppError> {
-        if std::env::var("XDG_SESSION_TYPE").is_ok_and(|value| value == "wayland")
-            || std::env::var_os("WAYLAND_DISPLAY").is_some()
-        {
-            return Err(AppError::new(ErrorCode::Restricted));
+        if wayland_session() {
+            return crate::clipboard_wayland::Wayland::new()
+                .map(Box::new)
+                .map(Self::Wayland);
         }
         let (connection, _) = x11rb::connect(None).map_err(|_| error())?;
         // ChangeProperty has a 24-byte header and BIG-REQUESTS can add four bytes.
         // The server limit and the remaining capacity are both four-byte aligned.
         let max_property_bytes = connection.maximum_request_bytes().saturating_sub(28);
         let clipboard = clipboard_rs::ClipboardContext::new().map_err(|_| error())?;
-        Ok(Self {
+        Ok(Self::X11 {
             clipboard,
             max_property_bytes,
         })
-    }
-
-    fn check_property_size(&self, length: usize) -> Result<(), AppError> {
-        if length > self.max_property_bytes {
-            return Err(AppError::new(ErrorCode::LimitExceeded));
-        }
-        Ok(())
     }
 }
 
@@ -118,10 +122,24 @@ pub fn write(
     marker: &[u8],
 ) -> Result<(), AppError> {
     validate_write(&payload)?;
-    context.check_property_size(marker.len())?;
+    let (clipboard, max_property_bytes) = match context {
+        Context::Foreground(publish) => return publish(payload, format, marker),
+        Context::Wayland(w) => return w.write(payload, format, marker),
+        Context::X11 {
+            clipboard,
+            max_property_bytes,
+        } => (clipboard, *max_property_bytes),
+    };
+    let check_property_size = |length: usize| {
+        if length > max_property_bytes {
+            return Err(AppError::new(ErrorCode::LimitExceeded));
+        }
+        Ok(())
+    };
+    check_property_size(marker.len())?;
     let content = match payload {
         ClipPayload::Text(text) => {
-            context.check_property_size(text.len())?;
+            check_property_size(text.len())?;
             ClipboardContent::Text(text)
         }
         ClipPayload::Image {
@@ -130,7 +148,7 @@ pub fn write(
             rgba,
         } => {
             let bytes = crate::clipboard_native::png(width, height, rgba)?;
-            context.check_property_size(bytes.len())?;
+            check_property_size(bytes.len())?;
             ClipboardContent::Other("image/png".into(), bytes)
         }
         ClipPayload::Files(paths) => {
@@ -146,12 +164,11 @@ pub fn write(
             // the GNOME/Nautilus URI lists with a "copy\n" prefix.
             let uri_bytes: usize = paths.iter().map(String::len).sum();
             let separators = paths.len() - 1;
-            context.check_property_size(uri_bytes + (2 * separators).max(5 + separators))?;
+            check_property_size(uri_bytes + (2 * separators).max(5 + separators))?;
             ClipboardContent::Files(paths)
         }
     };
-    context
-        .clipboard
+    clipboard
         .set(vec![
             content,
             ClipboardContent::Other(format.into(), marker.to_vec()),
@@ -189,4 +206,86 @@ fn validate_write(payload: &ClipPayload) -> Result<(), AppError> {
         }
     }
     Ok(())
+}
+
+/// Keep format priority, parser limits and local-file validation identical on Linux.
+#[cfg(target_os = "linux")]
+pub fn linux_payload(
+    formats: &[String],
+    buffer: impl Fn(&str, usize) -> Result<Vec<u8>, AppError>,
+) -> Result<Option<ClipPayload>, AppError> {
+    use clipboard_rs::{common::RustImage, RustImageData};
+    use std::io::Cursor;
+    use uclip_core::MAX_IMAGE_PIXELS;
+    if let Some(format) = [
+        "text/uri-list",
+        "x-special/gnome-copied-files",
+        "x-special/nautilus-clipboard",
+    ]
+    .iter()
+    .find(|format| formats.iter().any(|f| f == **format))
+    {
+        let data = buffer(format, 8 * 1024 * 1024)?;
+        let text = String::from_utf8(data).map_err(|_| AppError::new(ErrorCode::InvalidInput))?;
+        let files = text
+            .lines()
+            .skip(if *format == "text/uri-list" { 0 } else { 1 })
+            .filter(|s| !s.is_empty() && !s.starts_with('#'))
+            .map(String::from)
+            .collect();
+        return Ok(Some(ClipPayload::Files(normalize_files(files)?)));
+    }
+    if let Some(format) = ["image/png", "image/jpeg"]
+        .iter()
+        .find(|format| formats.iter().any(|f| f == **format))
+    {
+        let data = buffer(format, 40 * 1024 * 1024)?;
+        let mut reader = image::ImageReader::new(Cursor::new(data))
+            .with_guessed_format()
+            .map_err(|_| error())?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        let image = RustImageData::from_dynamic_image(reader.decode().map_err(|e| {
+            AppError::new(if matches!(e, image::ImageError::Limits(_)) {
+                ErrorCode::LimitExceeded
+            } else {
+                ErrorCode::InvalidInput
+            })
+        })?);
+        let (width, height) = image.get_size();
+        if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+            return Err(AppError::new(ErrorCode::LimitExceeded));
+        }
+        return Ok(Some(ClipPayload::Image {
+            width,
+            height,
+            rgba: image.to_rgba8().map_err(|_| error())?.into_raw(),
+        }));
+    }
+    if let Some(format) = [
+        "UTF8_STRING",
+        "text/plain;charset=utf-8",
+        "text/plain;charset=UTF-8",
+        "text/plain",
+        "STRING",
+    ]
+    .iter()
+    .find(|format| formats.iter().any(|f| f == **format))
+    {
+        let bytes = buffer(format, uclip_core::MAX_TEXT_BYTES)?;
+        let text = if *format == "STRING" {
+            bytes.into_iter().map(char::from).collect()
+        } else {
+            String::from_utf8(bytes).map_err(|_| AppError::new(ErrorCode::InvalidInput))?
+        };
+        return Ok(if text.is_empty() {
+            None
+        } else {
+            Some(ClipPayload::Text(text))
+        });
+    }
+    Ok(None)
 }

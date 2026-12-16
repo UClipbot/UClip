@@ -140,7 +140,12 @@ pub async fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapSnapshot, 
         data_profile: DATA_PROFILE.into(),
         schema_version: SCHEMA_VERSION,
         settings: core.settings().await?,
-        platform: platform::report(),
+        platform: platform::report(
+            state
+                .clipboard
+                .as_ref()
+                .is_ok_and(|service| service.available()),
+        ),
     })
 }
 
@@ -282,11 +287,27 @@ pub async fn clipboard_status(
                 error: Some(error.clone()),
                 paste_available: false,
                 paste_target: false,
-                shortcut_available: false,
+                shortcut_available: state_desktop_shortcut(&app),
             })
         }
     }
 }
+#[tauri::command]
+pub async fn import_current_clipboard(state: State<'_, AppState>) -> Result<bool, AppError> {
+    #[cfg(target_os = "linux")]
+    return state
+        .clipboard
+        .as_ref()
+        .map_err(Clone::clone)?
+        .import_current()
+        .await;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state;
+        Err(AppError::new(uclip_core::ErrorCode::Restricted))
+    }
+}
+
 #[tauri::command]
 pub async fn update_capture_policy(
     app: tauri::AppHandle,
@@ -558,9 +579,6 @@ pub async fn update_quick_paste_settings(
     let old = quick.binding();
     let registered =
         if let Some(next) = next.filter(|next| Some(*next) != old || !existing.available) {
-            if desktop::wayland() {
-                return Err(AppError::new(ErrorCode::Restricted));
-            }
             quick_paste::prepare_window(&app)?;
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || quick_paste::register(&app, next))
@@ -596,10 +614,7 @@ pub async fn update_desktop_preferences(
     request: uclip_core::UpdateDesktopPreferences,
 ) -> Result<uclip_core::DesktopPreferences, AppError> {
     use uclip_core::ErrorCode;
-    use {
-        std::sync::atomic::Ordering, tauri::Manager,
-        tauri_plugin_global_shortcut::GlobalShortcutExt,
-    };
+    use {std::sync::atomic::Ordering, tauri::Manager};
     let desktop = app.state::<crate::desktop::DesktopState>();
     if desktop
         .updating
@@ -620,7 +635,14 @@ pub async fn update_desktop_preferences(
     }
     let old_shortcut = crate::desktop::parse_shortcut(&previous.shortcut)?;
     let was_registered = desktop.shortcut_available.load(Ordering::SeqCst);
-    let change_shortcut = next_shortcut != old_shortcut || !was_registered;
+    let wayland = crate::desktop::wayland();
+    let changes_window = request.native_titlebar != previous.native_titlebar
+        || request.close_to_tray != previous.close_to_tray
+        || request.auto_hide != previous.auto_hide;
+    // Re-recording an unavailable shortcut is an explicit retry. Unrelated
+    // window preferences must not cause an authorization dialog.
+    let change_shortcut =
+        next_shortcut != old_shortcut || (!was_registered && (!wayland || !changes_window));
     let mut newly_registered = false;
     if change_shortcut {
         let handle = app.clone();
@@ -632,12 +654,18 @@ pub async fn update_desktop_preferences(
         .map_err(|_| AppError::new(ErrorCode::Unavailable))?;
         match registered {
             Ok(()) => newly_registered = true,
-            Err(error) if next_shortcut != old_shortcut => return Err(error),
+            Err(error) if wayland || next_shortcut != old_shortcut => return Err(error),
             Err(_) => {}
         }
     }
     if (request.close_to_tray || request.auto_hide) && !desktop.recoverable() && !newly_registered {
-        return Err(AppError::new(ErrorCode::Restricted));
+        // Wayland keeps the user's X11 preferences on disk. The window event handlers
+        // still require a working recovery path before they actually hide the window.
+        let enables_hiding = (request.close_to_tray && !previous.close_to_tray)
+            || (request.auto_hide && !previous.auto_hide);
+        if !wayland || request.shortcut != previous.shortcut || enables_hiding || !changes_window {
+            return Err(AppError::new(ErrorCode::Restricted));
+        }
     }
     let window = app
         .get_webview_window("main")
@@ -661,7 +689,7 @@ pub async fn update_desktop_preferences(
             if change_shortcut && was_registered && next_shortcut != old_shortcut {
                 let handle = app.clone();
                 let removed = tauri::async_runtime::spawn_blocking(move || {
-                    handle.global_shortcut().unregister(old_shortcut)
+                    crate::desktop::unbind_shortcut(&handle, old_shortcut)
                 })
                 .await;
                 // A failed unregister must be visible; disable its callback by checking the current preference below.
@@ -678,7 +706,7 @@ pub async fn update_desktop_preferences(
             if newly_registered {
                 let handle = app.clone();
                 let _ = tauri::async_runtime::spawn_blocking(move || {
-                    handle.global_shortcut().unregister(next_shortcut)
+                    crate::desktop::unbind_shortcut(&handle, next_shortcut)
                 })
                 .await;
             }

@@ -209,6 +209,18 @@ export const english = {
   the_browser_blocked_copying_select_and_copy_text_in_the_full_preview:
     'The browser blocked copying. Select and copy text in the full preview.',
   capture_paused: 'Capture paused',
+  capture_rules_saved: 'Capture rules saved',
+  wayland_shortcut_hint:
+    'The desktop decides which shortcut is assigned. Without a shortcut portal, bind uclip-desktop or uclip-desktop --quick-paste in system settings while UClip is running.',
+  wayland_read_current: 'Import clipboard',
+  wayland_imported: 'Clipboard saved',
+  wayland_skipped: 'No eligible clipboard content',
+  wayland_allow_import: 'Allow manual import',
+  wayland_clipboard_unavailable: 'Background capture is unavailable on this Wayland desktop.',
+  wayland_window_behavior_fixed:
+    'No shortcut is bound. The main window stays visible when it loses focus. Closing it quits UClip.',
+  wayland_capture_preference_hint:
+    'This Wayland desktop allows foreground access. Import the current clipboard from the main window. The switch also controls automatic capture on supported desktops.',
   capture_rules_applied_only_future_copies_will_be_recorded:
     'Capture rules applied; only future copies will be recorded',
   collection_created: 'Collection created',
@@ -750,6 +762,17 @@ export const chinese: Record<keyof typeof english, string> = {
   the_browser_blocked_copying_select_and_copy_text_in_the_full_preview:
     '浏览器未允许复制，可在完整内容中选择文本复制。',
   capture_paused: '采集已暂停',
+  capture_rules_saved: '采集规则已保存',
+  wayland_shortcut_hint:
+    '实际快捷键以桌面系统分配为准。没有快捷键门户时，可在系统设置中绑定 uclip-desktop 或 uclip-desktop --quick-paste，分别唤起运行中的主窗口或快捷面板。',
+  wayland_read_current: '导入剪贴板',
+  wayland_imported: '已保存剪贴板内容',
+  wayland_skipped: '没有符合采集规则的内容',
+  wayland_allow_import: '允许手动导入',
+  wayland_clipboard_unavailable: '当前 Wayland 桌面不支持后台采集。',
+  wayland_window_behavior_fixed: '全局快捷键尚未绑定。主窗口失焦时不会隐藏，关闭主窗口会退出应用。',
+  wayland_capture_preference_hint:
+    '当前 Wayland 桌面可在主窗口手动导入剪贴板。此开关也控制其他支持后台采集的桌面上的自动采集。',
   capture_rules_applied_only_future_copies_will_be_recorded: '采集规则已生效；仅记录之后的新复制',
   collection_created: '分类已创建',
   collection_renamed: '分类已重命名',

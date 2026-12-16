@@ -9,10 +9,10 @@ pub fn publish(payload: ClipPayload) -> Result<(), AppError> {
 }
 
 #[cfg(target_os = "linux")]
-pub use x11::{hold_selection, publish};
+pub use linux::{hold_selection, publish};
 
 #[cfg(target_os = "linux")]
-mod x11 {
+mod linux {
     use std::{
         io::{self, BufRead, BufReader, Read, Write},
         os::unix::process::CommandExt,
@@ -63,10 +63,7 @@ mod x11 {
     }
 
     pub fn publish(payload: ClipPayload) -> Result<(), AppError> {
-        if std::env::var("XDG_SESSION_TYPE").is_ok_and(|value| value == "wayland")
-            || std::env::var_os("WAYLAND_DISPLAY").is_some()
-            || std::env::var_os("DISPLAY").is_none()
-        {
+        if !clipboard::wayland_session() && std::env::var_os("DISPLAY").is_none() {
             return Err(AppError::new(ErrorCode::Restricted));
         }
         payload.validate()?;
@@ -114,7 +111,11 @@ mod x11 {
         result
     }
 
-    fn open_selection() -> Result<(Context, Reader, u32), AppError> {
+    enum Selection {
+        X11(Context, Box<Reader>, u32),
+        Wayland(Box<uclip_runtime::clipboard_wayland::Wayland>),
+    }
+    fn open_selection() -> Result<Selection, AppError> {
         let packet = crate::history::read_bounded(io::stdin().lock(), MAX_PACKET)?;
         let mut decode = rmp_serde::Deserializer::new(packet.as_slice());
         decode.set_max_depth(8);
@@ -131,10 +132,13 @@ mod x11 {
             },
             Payload::Files(paths) => ClipPayload::Files(paths),
         };
-        let reader = Reader::new()?;
         let context = Context::new()?;
         let marker = uuid::Uuid::new_v4().to_string();
         clipboard::write(&context, payload, CLI_MARKER, marker.as_bytes())?;
+        if let Context::Wayland(wayland) = context {
+            return Ok(Selection::Wayland(wayland));
+        }
+        let reader = Reader::new()?;
         // A later copy may have already replaced our selection.
         let owner = reader.owner()?;
         if owner == 0
@@ -143,7 +147,7 @@ mod x11 {
         {
             return Err(error());
         }
-        Ok((context, reader, owner))
+        Ok(Selection::X11(context, Box::new(reader), owner))
     }
 
     pub fn hold_selection() -> Result<(), AppError> {
@@ -153,9 +157,13 @@ mod x11 {
         serde_json::to_writer(&mut acknowledgment, &receipt).map_err(|_| error())?;
         writeln!(acknowledgment).map_err(|_| error())?;
         drop(acknowledgment);
-        let (_context, reader, owner) = selection?;
-        while reader.owner().is_ok_and(|current| current == owner) {
-            std::thread::sleep(Duration::from_millis(250));
+        match selection? {
+            Selection::Wayland(wayland) => wayland.serve(),
+            Selection::X11(_context, reader, owner) => {
+                while reader.owner().is_ok_and(|current| current == owner) {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
         }
         Ok(())
     }

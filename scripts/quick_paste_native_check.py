@@ -12,14 +12,15 @@ def viewport(execute):
     return execute('return [innerWidth, innerHeight]')
 
 
-def drag_corner(execute, wait, xdo, window):
+def drag_resize(execute, wait, xdo, window, *, horizontal_only=False):
     old = viewport(execute)
-    grip = wait(lambda: execute("""const el = document.querySelector('.window-resize-grip');
+    selector = '[data-resize="East"]' if horizontal_only else '.window-resize-grip'
+    grip = wait(lambda: execute("""const el = document.querySelector(arguments[0]);
       if (!el) return null;
       const rect = el.getBoundingClientRect();
-      return {x: rect.left + 10, y: rect.top + 10, cursor: getComputedStyle(el).cursor,
-              scale: devicePixelRatio};"""), 'resize grip rendered')
-    assert grip['cursor'] == 'nwse-resize', grip
+      return {x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, cursor: getComputedStyle(el).cursor,
+              scale: devicePixelRatio};""", [selector]), 'resize grip rendered')
+    assert grip['cursor'] == ('ew-resize' if horizontal_only else 'nwse-resize'), grip
     xdo('mousemove', '--window', window, str(round(grip['x'] * grip['scale'])),
         str(round(grip['y'] * grip['scale'])))
     xdo('mousedown', '1')
@@ -27,10 +28,14 @@ def drag_corner(execute, wait, xdo, window):
         time.sleep(0.15)
         xdo('mousemove_relative', '--', '75', '45')
         time.sleep(0.15)
+        if horizontal_only:
+            assert viewport(execute)[1] == old[1], 'height changed during horizontal drag'
     finally:
         xdo('mouseup', '1')
-    wait(lambda: (new := viewport(execute)) and new[0] > old[0] + 20 and new[1] > old[1] + 15,
-         'native corner drag changed width and height')
+    def resized():
+        width, height = viewport(execute)
+        return width > old[0] + 20 and (height == old[1] if horizontal_only else height > old[1] + 15)
+    wait(resized, 'native horizontal resize' if horizontal_only else 'native corner resize')
     return viewport(execute)
 
 
@@ -122,7 +127,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         main_focused()
         click('[data-testid="footer-settings"]')
         wait(lambda: execute('return document.hasFocus()'), 'settings window focused')
-        settings_size = drag_corner(execute, wait, xdo, xdo('getactivewindow'))
+        settings_size = drag_resize(execute, wait, xdo, xdo('getactivewindow'))
         xdo('windowsize', xdo('getactivewindow'), '700', '560')
         wait(lambda: viewport(execute) != settings_size, 'programmatic settings resize')
         close_settings()
@@ -284,19 +289,18 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         with sqlite3.connect(layout_database) as database:
             assert database.execute("SELECT width,height FROM auxiliary_window_sizes WHERE window='quick-paste'").fetchone() is None
 
-        panel_size = drag_corner(execute, wait, xdo, panel)
-        xdo('windowsize', panel, '430', '220')
-        clipped = wait(lambda: (box := execute(layout)) and box['overflow'] > 0 and box,
-                       'programmatic panel resize causes list scrolling')
-        assert clipped['firstTop'] >= clipped['top'] and clipped['firstBottom'] <= clipped['bottom'], clipped
-        assert 6 <= clipped['right'] <= 9 and clipped['bottom'] <= viewport(execute)[1] - 24, clipped
-        assert execute("""const list = document.querySelector('.quick-paste-items');
-          list.scrollTop = list.scrollHeight;
-          return list.scrollTop > 0;""")
+        assert execute('return [...document.querySelectorAll("[data-resize]")].map(el => el.dataset.resize)') == ['East', 'West']
+        denied = invoke_current('start_window_resize', {'direction': 'South'})
+        assert not denied['ok'], denied
+        panel_size = drag_resize(execute, wait, xdo, panel, horizontal_only=True)
+        xdo('key', 'ctrl+f')
+        wait(lambda: viewport(execute)[1] > panel_size[1] + 25, 'resized panel fits its search box')
+        xdo('key', 'Escape')
+        wait(lambda: viewport(execute) == panel_size, 'resized panel refits after closing search')
         xdo('key', 'Escape')
         wait(lambda: xdo('getactivewindow') == target, 'closed resized quick panel')
         popup('ctrl+alt+v')
-        wait(lambda: viewport(execute) == panel_size, 'quick panel restored resized dimensions')
+        wait(lambda: viewport(execute) == panel_size, 'quick panel restored width and fitted height')
         assert execute('return [...document.querySelectorAll(".quick-paste-items button span")].map(e=>e.textContent)') == [
             f'quick sample {number}' for number in range(5, 0, -1)
         ]
@@ -332,8 +336,13 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         assert wait(lambda: (received() or {}).get('text', '').endswith('quick sample 3'),
                     'modified digit waited for native modifier release')
 
+        # Repeating the complete chord keeps the same panel session open.
+        panel = popup('ctrl+alt+v')
+        token = invoke_current('quick_paste_snapshot')['value']['token']
+        xdo('key', 'ctrl+alt+v')
+        time.sleep(0.15)
+        assert xdo('getactivewindow') == panel and invoke_current('quick_paste_snapshot')['value']['token'] == token
         # Releasing the opening letter then pressing it locally expands without typing in search.
-        popup('ctrl+alt+v')
         xdo('key', 'v')
         main_focused()
         assert execute('return document.querySelector("#history-search").value') == ''
@@ -437,14 +446,16 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         wait(lambda: execute('return document.activeElement === document.querySelector(arguments[0])', [search]),
              'search focused before global conflict check')
         xdo('type', '--delay', '0', 'quick sample')
+        # Ctrl+2 promoted the previous second result to the first slot.
         wait(lambda: execute('''const row = document.querySelectorAll('.quick-paste-items button')[0];
-          return row?.querySelector('span').textContent === 'quick sample 5';'''),
-             'first filtered item ready for conflict fallback')
+          return row?.querySelector('span').textContent === 'quick sample 4';'''),
+             'promoted search result ready for conflict fallback')
+        before_fallback = received()['text']
         xdo('key', 'Down')
         wait(lambda: execute('return document.activeElement.matches(".quick-paste-items button")'),
              'Down moved focus from search to result')
         xdo('key', '1')
-        wait(lambda: (received() or {}).get('text', '').endswith('quick sample 5'),
+        wait(lambda: (received() or {}).get('text') == before_fallback + 'quick sample 4',
              'Down then 1 pasted the first search result when Ctrl+1 is globally bound')
         wait(lambda: xdo('getactivewindow') == target, 'Down+digit restored receiver focus')
 
@@ -700,7 +711,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         xdo('key', 'shift+g')
         wait(lambda: focused_row() == 4, 'G focuses last row before Enter')
         xdo('key', 'Return')
-        wait(lambda: (received() or {}).get('text', '').endswith('quick sample 5'), 'Enter in vi mode pastes the focused row')
+        wait(lambda: (received() or {}).get('text', '').endswith(older_text), 'Enter in vi mode pastes the focused row')
         wait(lambda: xdo('getactivewindow') == target, 'vi Enter restored receiver focus')
 
         # Expand with the first bare e after either release order. Avoid waiting for WebView
@@ -724,12 +735,14 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         previous_paste = received()
         clipboard_before = source.send({'op': 'read', 'kind': 'text'})
         snapshot = invoke_current('quick_paste_snapshot')['value']
-        stale = invoke_current('pin_quick_paste_image', {'token': 'stale', 'slot': 2})
+        # Pasting the last row moved it to the front, shifting the image down one slot.
+        assert snapshot['items'][3]['kind'] == 'image', snapshot
+        stale = invoke_current('pin_quick_paste_image', {'token': 'stale', 'slot': 3})
         assert not stale['ok'] and stale['error']['code'] == 'target_lost', stale
         execute('''window.dispatchEvent(new KeyboardEvent('keydown', {
-            key: '#', code: 'Digit3', shiftKey: true, repeat: true, cancelable: true
+            key: '$', code: 'Digit4', shiftKey: true, repeat: true, cancelable: true
         }));
-        window.dispatchEvent(new KeyboardEvent('keyup', {key: '#', code: 'Digit3'}));''')
+        window.dispatchEvent(new KeyboardEvent('keyup', {key: '$', code: 'Digit4'}));''')
         xdo('key', 'shift+1', 'shift+9')
         time.sleep(0.2)
         assert not find_window('^UClip Pin$'), 'repeat, non-image and empty Shift+number slots must not pin'
@@ -748,9 +761,9 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
 
         xdo('key', 'j')
         wait(lambda: focused_row() == 1, 'focus a different row before pinning by number')
-        pin_with(('shift+3',), 'Shift+3 pins the image natively')
+        pin_with(('shift+4',), 'Shift+4 pins the image natively')
         popup('ctrl+alt+j')
-        pin_with(('shift+KP_Next',), 'Shift+keypad 3 pins the image natively')
+        pin_with(('shift+KP_Left',), 'Shift+keypad 4 pins the image natively')
 
         popup('ctrl+alt+j')
         xdo('key', 'slash')
@@ -763,7 +776,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
              'cleared punctuation from image search')
         xdo('type', image_note)
         wait(lambda: execute('''const rows = document.querySelectorAll('.quick-paste-items button');
-          return rows.length === 1 && rows[0].querySelector('.original-position')?.textContent === '#3';'''),
+          return rows.length === 1 && rows[0].querySelector('.original-position')?.textContent === '#4';'''),
              'matching image appeared at its search result slot')
         xdo('key', 'Escape')
         snapshot = invoke_current('quick_paste_snapshot')['value']
@@ -793,6 +806,8 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         print('PASS Quick Paste regressions: Dvorak final key, visible manual paste feedback after focus loss and user-only size persistence', flush=True)
 
         print('PASS Quick Paste: native settings, three actual paste formats, held modifiers, numeric and letter expansion, slot ACL, pinned filtering, Escape/focus cancellation and edge placement', flush=True)
+        with sqlite3.connect(layout_database) as database:
+            assert database.execute("UPDATE auxiliary_window_sizes SET height=850 WHERE window='quick-paste'").rowcount == 1
         return {
             'preferences': action('quick_paste_settings')['preferences'],
             'settingsSize': settings_size,

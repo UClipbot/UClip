@@ -36,7 +36,7 @@ def run(invoke, invoke_current, execute, execute_main, click, close_settings, sw
     """, [limit_input])
     wait(lambda: execute('return document.querySelector(arguments[0]).value === "30000" && document.querySelector("#history-tab-capacity-hint").textContent.includes("已将每个标签页的上限调整")', [limit_input]), 'clamped capacity and visible feedback')
     previous = invoke_current('clipboard_status')['value']['policy']['revision']
-    click('section:has(#history-tab-capacity-hint) button.secondary-button')
+    click('.capture-settings .primary-button')
     wait(lambda: (policy := invoke_current('clipboard_status')['value']['policy'])['revision'] != previous and policy['maxItems'] == 30000, 'the clamped capacity is saved')
     click('[data-settings-page="desktop"]')
     capture('settings-desktop')

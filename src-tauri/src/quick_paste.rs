@@ -8,7 +8,8 @@ use std::{
     time::Duration,
 };
 use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, WebviewWindow, WindowEvent};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{Modifiers, Shortcut, ShortcutState};
+use tauri_runtime::window::WindowSizeConstraints;
 use uclip_core::{
     AppError, AuxiliaryWindow, ClipKind, ClipVersion, CopyResult, ErrorCode, KeyboardSnapshot,
     QuickPasteItem, QuickPastePreferences, QuickPasteSettings, QuickPasteSlot, QuickPasteSnapshot,
@@ -113,39 +114,49 @@ impl QuickPasteState {
 }
 
 pub fn register(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppError> {
-    if desktop::wayland() {
-        return Err(AppError::new(ErrorCode::Restricted));
+    desktop::bind_shortcut(app, shortcut, true, |app, shortcut, event| {
+        let state = app.state::<QuickPasteState>();
+        if state.binding() != Some(*shortcut) {
+            return;
+        }
+        if event == ShortcutState::Released {
+            state.pressed.store(false, Ordering::Release);
+            return;
+        }
+        if state.pressed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if desktop::forward_shortcut_to_recorder(app, shortcut) {
+            return;
+        }
+        let app = app.clone();
+        let shortcut = *shortcut;
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = activate(&app, Some(shortcut)).await {
+                eprintln!("quick_paste_activation_failed: {:?}", error.code);
+                report(&app, &error);
+            }
+        });
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn binding_lost(app: &tauri::AppHandle, shortcut: Shortcut) {
+    let state = app.state::<QuickPasteState>();
+    if state.binding() == Some(shortcut) {
+        state.pressed.store(false, Ordering::Release);
+        if let Some(settings) = state.settings() {
+            state.cache(
+                settings.preferences,
+                false,
+                Some(AppError::new(ErrorCode::Restricted)),
+            );
+        }
     }
-    app.global_shortcut()
-        .on_shortcut(shortcut, |app, shortcut, event| {
-            let state = app.state::<QuickPasteState>();
-            if state.binding() != Some(*shortcut) {
-                return;
-            }
-            if event.state == ShortcutState::Released {
-                state.pressed.store(false, Ordering::Release);
-                return;
-            }
-            if state.pressed.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            if desktop::forward_shortcut_to_recorder(app, shortcut) {
-                return;
-            }
-            let app = app.clone();
-            let shortcut = *shortcut;
-            tauri::async_runtime::spawn(async move {
-                if let Err(error) = activate(&app, shortcut).await {
-                    eprintln!("quick_paste_activation_failed: {:?}", error.code);
-                    report(&app, &error);
-                }
-            });
-        })
-        .map_err(|_| AppError::new(ErrorCode::ShortcutConflict))
 }
 
 pub fn unregister(app: &tauri::AppHandle, shortcut: Shortcut) {
-    if let Err(_error) = app.global_shortcut().unregister(shortcut) {
+    if let Err(_error) = desktop::unbind_shortcut(app, shortcut) {
         eprintln!("quick_paste_shortcut_cleanup_failed");
     }
     app.state::<QuickPasteState>()
@@ -167,8 +178,11 @@ pub fn prepare_window(app: &tauri::AppHandle) -> Result<WebviewWindow, AppError>
     let builder = crate::local_window(app, LABEL, "index.html?window=quick-paste")
         .title("UClip")
         .inner_size(f64::from(size.width), f64::from(size.height))
-        .min_inner_size(f64::from(minimum.width), f64::from(minimum.height))
-        .max_inner_size(maximum, maximum)
+        .min_inner_size(
+            f64::from(minimum.width.min(size.width)),
+            f64::from(size.height),
+        )
+        .max_inner_size(maximum, f64::from(size.height))
         .always_on_top(true)
         .skip_taskbar(true)
         .minimizable(false)
@@ -237,10 +251,9 @@ fn place(
     let kind = AuxiliaryWindow::QuickPaste;
     let sizes = window.state::<crate::auxiliary_window::SizeState>();
     let mut desired = sizes.fit(kind, monitor.as_ref());
-    if !sizes.has_preferred_size(kind) {
-        // A first-frame estimate while the WebView measures the actual content.
-        desired.height = estimate_height(opening_rows);
-    }
+    // Only the width is a user preference. This is a first-frame height estimate while
+    // the WebView measures the actual content.
+    desired.height = estimate_height(opening_rows);
     let minimum = kind.minimum_size();
     let (width_limit, height_limit) = monitor.as_ref().map_or((u32::MAX, u32::MAX), |monitor| {
         let work = monitor.work_area().size;
@@ -252,19 +265,14 @@ fn place(
     });
     desired.width = desired.width.min(width_limit);
     desired.height = panel_height(desired.height, height_limit);
-    window
-        .set_min_size(Some(LogicalSize::new(
-            minimum.width.min(width_limit),
-            minimum.height.min(height_limit),
-        )))
-        .map_err(|_| unavailable())?;
+    constrain_panel(window, minimum.width.min(width_limit), desired.height)?;
     if inner.width.round() as u32 != desired.width || inner.height.round() as u32 != desired.height
     {
         window
             .set_size(LogicalSize::new(desired.width, desired.height))
             .map_err(|_| unavailable())?;
     }
-    let Some(monitor) = monitor else {
+    let Some(monitor) = monitor.filter(|_| !desktop::wayland()) else {
         return Ok(());
     };
     let work = monitor.work_area();
@@ -291,19 +299,20 @@ fn place(
         .map_err(|_| unavailable())
 }
 
-/// Content fitting only changes the presentation of the current automatic-size session.
+/// Height always follows content. It is never a saved preference.
 #[tauri::command]
 pub fn fit_quick_paste(window: WebviewWindow, token: String, height: u32) -> Result<(), AppError> {
     if window.label() != LABEL {
         return Err(AppError::new(ErrorCode::Restricted));
     }
-    let kind = AuxiliaryWindow::QuickPaste;
-    let sizes = window.state::<crate::auxiliary_window::SizeState>();
-    if sizes.has_preferred_size(kind) || !window.is_visible().unwrap_or(false) {
+    if !window.is_visible().unwrap_or(false) {
         return Ok(());
     }
     #[cfg(target_os = "windows")]
-    if sizes.is_sizing(kind) {
+    if window
+        .state::<crate::auxiliary_window::SizeState>()
+        .is_sizing(AuxiliaryWindow::QuickPaste)
+    {
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -346,7 +355,7 @@ pub fn fit_quick_paste(window: WebviewWindow, token: String, height: u32) -> Res
         return Ok(());
     }
 
-    if let Some(monitor) = monitor {
+    if let Some(monitor) = monitor.filter(|_| !desktop::wayland()) {
         let work = monitor.work_area();
         let position = window.outer_position().map_err(|_| unavailable())?;
         let scaled = ((f64::from(target) + frame_height) * monitor.scale_factor()).ceil() as i64;
@@ -359,8 +368,27 @@ pub fn fit_quick_paste(window: WebviewWindow, token: String, height: u32) -> Res
                 .map_err(|_| unavailable())?;
         }
     }
+    // Update the native bounds before requesting the new content height.
+    let minimum_width = AuxiliaryWindow::QuickPaste.minimum_size().width;
+    constrain_panel(
+        &window,
+        minimum_width.min(inner.width.round() as u32),
+        target,
+    )?;
     window
         .set_size(LogicalSize::new(inner.width, f64::from(target)))
+        .map_err(|_| unavailable())
+}
+
+fn constrain_panel(window: &WebviewWindow, min_width: u32, height: u32) -> Result<(), AppError> {
+    let logical = |value| Some(tauri::LogicalUnit(f64::from(value)).into());
+    window
+        .set_size_constraints(WindowSizeConstraints {
+            min_width: logical(min_width),
+            max_width: logical(AuxiliaryWindow::MAXIMUM_DIMENSION),
+            min_height: logical(height),
+            max_height: logical(height),
+        })
         .map_err(|_| unavailable())
 }
 
@@ -428,19 +456,22 @@ fn apply_slots(
     Ok(Some(thumbs))
 }
 
-async fn activate(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppError> {
+pub(crate) async fn activate(
+    app: &tauri::AppHandle,
+    shortcut: Option<Shortcut>,
+) -> Result<(), AppError> {
     let transition = TRANSITION.lock().await;
     let state = app.state::<QuickPasteState>();
-    if state.binding() != Some(shortcut) {
+    if shortcut.is_some() && state.binding() != shortcut {
         return Ok(());
     }
     let current = snapshot(app)?;
     if let Some(current) = current {
         if current.feedback_only {
             close_locked(app, &current.token)?;
-        } else if current.final_key.is_some() {
-            return expand_locked(app, Some(&current.token)).await.map(|_| ());
         } else {
+            // The complete chord never expands an open panel. Only the bare final key
+            // (handled by the WebView) or the main-window shortcut does.
             return Ok(());
         }
     }
@@ -474,11 +505,19 @@ async fn activate(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppE
         let item_count = preferences.item_count;
         async move { core.quick_paste_slots(include_pinned, item_count).await }
     });
-    let pointer = app.cursor_position().map_err(|_| unavailable())?;
-    let monitor = app
-        .monitor_from_point(pointer.x, pointer.y)
-        .map_err(|_| unavailable())?
-        .or_else(|| app.primary_monitor().ok().flatten());
+    let (pointer, monitor) = if desktop::wayland() {
+        (
+            PhysicalPosition::new(0., 0.),
+            app.primary_monitor().ok().flatten(),
+        )
+    } else {
+        let pointer = app.cursor_position().map_err(|_| unavailable())?;
+        let monitor = app
+            .monitor_from_point(pointer.x, pointer.y)
+            .map_err(|_| unavailable())?
+            .or_else(|| app.primary_monitor().ok().flatten());
+        (pointer, monitor)
+    };
     let target = tauri::async_runtime::spawn_blocking(move || clipboard.invocation_target())
         .await
         .map_err(|_| unavailable())?;
@@ -487,7 +526,7 @@ async fn activate(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppE
         let _ = window.destroy();
         return Err(error);
     }
-    if state.binding() != Some(shortcut) {
+    if shortcut.is_some() && state.binding() != shortcut {
         return Ok(());
     }
     // Pending slots must not delay native focus or block loading-state keyboard input.
@@ -514,7 +553,8 @@ async fn activate(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppE
         initial_items.len() as u32
     };
     let token = uuid::Uuid::new_v4().to_string();
-    let final_key = code(shortcut);
+    let shortcut = shortcut.or_else(|| state.binding());
+    let final_key = shortcut.map(code).unwrap_or_default();
     *state.session.lock().map_err(|_| unavailable())? = Some(Session {
         view: QuickPasteSnapshot {
             token: token.clone(),
@@ -522,12 +562,13 @@ async fn activate(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppE
             loading,
             copy_only: target.is_none(),
             feedback_only: false,
-            final_key: (!digit_key(&final_key) && final_key != "Escape").then(|| final_key.clone()),
+            final_key: (!final_key.is_empty() && !digit_key(&final_key) && final_key != "Escape")
+                .then(|| final_key.clone()),
             main_shortcut: main,
             main_code: code(main_binding),
             quick_code: final_key,
             main_modifiers: modifiers(main_binding),
-            quick_modifiers: modifiers(shortcut),
+            quick_modifiers: shortcut.map(modifiers).unwrap_or_default(),
             vi_mode: state.vi_mode(),
             error: initial_error,
             result: None,
@@ -559,7 +600,9 @@ async fn activate(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppE
         let focused_window = window.clone();
         tauri::async_runtime::spawn_blocking(move || {
             #[cfg(target_os = "linux")]
-            let activation = crate::window_activation::Activation::prepare().ok();
+            let activation = (!desktop::wayland())
+                .then(crate::window_activation::Activation::prepare)
+                .and_then(Result::ok);
             focused_window
                 .set_focusable(true)
                 .and_then(|_| focused_window.show())
@@ -577,7 +620,9 @@ async fn activate(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppE
         for _ in 0..150 {
             if window.is_focused().unwrap_or(false) {
                 if let Some(main) = app.get_webview_window("main") {
-                    if main.is_visible().unwrap_or(false) {
+                    if (!desktop::wayland() || desktop.recoverable())
+                        && main.is_visible().unwrap_or(false)
+                    {
                         main.hide().map_err(|_| unavailable())?;
                     }
                 }
@@ -734,6 +779,17 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
         return;
     }
     let app = window.app_handle();
+    // X11 passive shortcut grabs can blur GTK without changing the foreground window.
+    #[cfg(target_os = "linux")]
+    if matches!(event, WindowEvent::Focused(false))
+        && !desktop::wayland()
+        && app
+            .get_webview_window(LABEL)
+            .and_then(|window| crate::window_activation::window_id(&window).ok())
+            .is_some_and(crate::window_activation::is_active_window)
+    {
+        return;
+    }
     let state = app.state::<QuickPasteState>();
     let token = {
         let Ok(mut sessions) = state.session.lock() else {

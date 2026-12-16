@@ -1,6 +1,8 @@
 mod autostart;
 mod auxiliary_window;
 pub mod clipboard;
+#[cfg(target_os = "linux")]
+mod clipboard_foreground;
 mod clipboard_watch;
 mod commands;
 mod desktop;
@@ -18,6 +20,8 @@ mod quick_paste;
 mod status_notifier;
 mod sync_qr;
 mod tray_menu;
+#[cfg(target_os = "linux")]
+mod wayland_portal;
 mod window_frame;
 use uclip_runtime::sync;
 #[cfg(target_os = "linux")]
@@ -92,19 +96,40 @@ pub(crate) fn local_window<'a>(
     builder
 }
 
+async fn register_main(handle: &tauri::AppHandle, shortcut: String) {
+    let app = handle.clone();
+    let value = shortcut.clone();
+    let registered =
+        tauri::async_runtime::spawn_blocking(move || desktop::register_shortcut(&app, &value))
+            .await
+            .is_ok_and(|r| r.is_ok());
+    let state = handle.state::<desktop::DesktopState>();
+    if state.preferences().is_some_and(|p| p.shortcut == shortcut) {
+        state.shortcut_available.store(registered, Ordering::SeqCst);
+    } else if registered {
+        if let Ok(binding) = desktop::parse_shortcut(&shortcut) {
+            let _ = desktop::unbind_shortcut(handle, binding);
+        }
+    }
+}
+
 pub fn run() {
     let context = tauri::generate_context!();
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let graphics = graphics::Preferences::initialize(&context.config().identifier);
     let mut builder = tauri::Builder::default()
         // Upstream requires single-instance to be registered before every other plugin.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                if desktop::show(&app, false).is_err() {
-                    eprintln!("desktop_focus_failed");
-                }
-            });
+            if desktop::wayland() && args.get(1).is_some_and(|arg| arg == "--quick-paste") {
+                tauri::async_runtime::spawn(async move {
+                    if quick_paste::activate(&app, None).await.is_err() {
+                        eprintln!("quick_paste_activation_failed");
+                    }
+                });
+                return;
+            }
+            desktop::show_from_tray(&app);
         }))
         .manage(desktop::DesktopState::default())
         .manage(window_frame::ThemeReadiness::default())
@@ -141,6 +166,7 @@ pub fn run() {
             commands::clip_detail,
             commands::pin_preview_image,
             commands::clipboard_status,
+            commands::import_current_clipboard,
             commands::update_capture_policy,
             commands::copy_clip,
             commands::change_clip_deletion,
@@ -275,16 +301,9 @@ pub fn run() {
                         handle
                             .state::<desktop::DesktopState>()
                             .cache(preferences.clone());
-                        let app = handle.clone();
-                        let registered = tauri::async_runtime::spawn_blocking(move || {
-                            desktop::register_shortcut(&app, &preferences.shortcut)
-                        })
-                        .await
-                        .is_ok_and(|r| r.is_ok());
-                        handle
-                            .state::<desktop::DesktopState>()
-                            .shortcut_available
-                            .store(registered, Ordering::SeqCst);
+                        if !desktop::wayland() {
+                            register_main(&handle, preferences.shortcut).await;
+                        }
                     }
                 }
                 handle.manage(AppState {
@@ -324,9 +343,6 @@ pub fn run() {
                         }
                         if let Ok(prefs) = core.quick_paste_preferences().await {
                             let result = match prefs.shortcut.as_deref() {
-                                Some(_) if desktop::wayland() => {
-                                    Err(AppError::new(uclip_core::ErrorCode::Restricted))
-                                }
                                 Some(value) => {
                                     let app = handle.clone();
                                     let binding = desktop::parse_shortcut(value);
@@ -353,6 +369,14 @@ pub fn run() {
                                 available,
                                 result.err(),
                             );
+                            let _ = tauri::Emitter::emit(&handle, "settings-changed", ());
+                        }
+                    }
+                    // A portal can display a confirmation dialog. Never hold the
+                    // first frame or the clipboard worker waiting for the answer.
+                    if desktop::wayland() {
+                        if let Some(prefs) = handle.state::<desktop::DesktopState>().preferences() {
+                            register_main(&handle, prefs.shortcut).await;
                             let _ = tauri::Emitter::emit(&handle, "settings-changed", ());
                         }
                     }

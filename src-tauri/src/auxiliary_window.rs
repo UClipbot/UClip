@@ -39,13 +39,6 @@ struct Geometry {
 }
 
 impl SizeState {
-    pub fn has_preferred_size(&self, kind: AuxiliaryWindow) -> bool {
-        self.tracked(kind)
-            .geometry
-            .lock()
-            .is_ok_and(|geometry| geometry.preferred.is_some())
-    }
-
     #[cfg(target_os = "windows")]
     pub fn is_sizing(&self, kind: AuxiliaryWindow) -> bool {
         self.tracked(kind).sizing.load(Ordering::Relaxed)
@@ -63,8 +56,9 @@ impl SizeState {
             match core.saved_auxiliary_window_size(kind).await {
                 Ok(size) => {
                     if let Ok(mut geometry) = self.tracked(kind).geometry.lock() {
-                        geometry.preferred = size;
-                        geometry.persisted = size;
+                        // Quick Paste keeps only its width; legacy heights are discarded.
+                        geometry.preferred = size.map(|size| normalized(kind, size));
+                        geometry.persisted = geometry.preferred;
                     }
                 }
                 Err(error) => eprintln!(
@@ -132,6 +126,17 @@ fn macos_in_live_resize(pointer: *mut std::ffi::c_void) -> bool {
     // SAFETY: Tauri supplies the live NSWindow on the main thread.
     unsafe { pointer.cast::<objc2_app_kit::NSWindow>().as_ref() }
         .is_some_and(|window| window.inLiveResize())
+}
+
+/// Quick Paste height is content-driven, so a manual resize only remembers its width.
+fn normalized(kind: AuxiliaryWindow, size: AuxiliaryWindowSize) -> AuxiliaryWindowSize {
+    match kind {
+        AuxiliaryWindow::QuickPaste => AuxiliaryWindowSize {
+            height: kind.default_size().height,
+            ..size
+        },
+        AuxiliaryWindow::Settings => size,
+    }
 }
 
 fn kind_for(label: &str) -> Option<AuxiliaryWindow> {
@@ -266,6 +271,7 @@ fn logical_size(size: tauri::PhysicalSize<u32>, scale: f64) -> AuxiliaryWindowSi
 }
 
 fn remember_size(app: &tauri::AppHandle, kind: AuxiliaryWindow, size: AuxiliaryWindowSize) {
+    let size = normalized(kind, size);
     if !kind.accepts(size) {
         return;
     }
@@ -627,7 +633,10 @@ pub async fn start_window_resize(
     window: Window,
     direction: ResizeDirection,
 ) -> Result<(), AppError> {
-    if !can_start_window_resize(&window) {
+    if !can_start_window_resize(&window)
+        || (window.label() == "quick-paste"
+            && !matches!(direction, ResizeDirection::East | ResizeDirection::West))
+    {
         return Err(AppError::new(ErrorCode::Restricted));
     }
     #[cfg(target_os = "windows")]
@@ -644,9 +653,8 @@ pub async fn start_window_resize(
 
 fn can_start_window_resize(window: &Window) -> bool {
     let label = window.label();
-    let supported = label == "settings"
-        || (cfg!(target_os = "windows")
-            && matches!(label, "main" | "hover-preview" | "quick-paste"));
+    let supported = matches!(label, "settings" | "quick-paste")
+        || (cfg!(target_os = "windows") && matches!(label, "main" | "hover-preview"));
     supported && can_start_resize(window)
 }
 
@@ -679,4 +687,25 @@ async fn resize_auxiliary(window: Window, _direction: ResizeDirection) -> Result
     window
         .start_resize_dragging(_direction)
         .map_err(|_| AppError::new(ErrorCode::Unavailable))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_paste_keeps_width_but_never_a_height() {
+        let saved = AuxiliaryWindowSize {
+            width: 640,
+            height: 900,
+        };
+        assert_eq!(
+            normalized(AuxiliaryWindow::QuickPaste, saved),
+            AuxiliaryWindowSize {
+                width: 640,
+                height: AuxiliaryWindow::QuickPaste.default_size().height,
+            }
+        );
+        assert_eq!(normalized(AuxiliaryWindow::Settings, saved), saved);
+    }
 }

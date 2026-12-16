@@ -110,14 +110,13 @@ pub async fn refresh(app: &AppHandle) {
         let _ = item.set_enabled(theme.is_some());
         let _ = item.set_checked(theme == Some(value));
     }
-    if let Ok(status) = clipboard {
-        let _ = items
-            .capture
-            .set_enabled(status.available || status.policy.enabled);
-        let _ = items.capture.set_checked(status.policy.enabled);
-    } else {
-        let _ = items.capture.set_enabled(false);
-    }
+    let enabled = clipboard
+        .as_ref()
+        .is_ok_and(|s| s.available || (!desktop::wayland() && s.policy.enabled));
+    let _ = items.capture.set_enabled(enabled);
+    let _ = items
+        .capture
+        .set_checked(enabled && clipboard.is_ok_and(|s| s.policy.enabled));
 }
 
 fn on_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {

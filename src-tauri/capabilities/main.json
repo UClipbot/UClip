@@ -19,6 +19,7 @@
     "allow-clip-detail",
     "allow-pin-preview-image",
     "allow-clipboard-status",
+    "allow-import-current-clipboard",
     "allow-update-capture-policy",
     "allow-copy-clip",
     "allow-change-clip-deletion",

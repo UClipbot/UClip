@@ -691,6 +691,7 @@ export function useHistory(
       ? `${page?.revision}:${removedPositions.size}`
       : page?.revision,
     updatePolicy,
+    importCurrentClipboard: () => mutateHistory<boolean>('import_current_clipboard', undefined),
     changeDeletion,
     changeDeletions,
     savingDeletions: !!historyDeletion && mutating,

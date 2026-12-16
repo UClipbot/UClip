@@ -18,8 +18,10 @@ const directions = [
 export function WindowResizeHandles({
   os,
   onError,
+  horizontalOnly = false,
 }: {
   os: 'windows' | 'linux';
+  horizontalOnly?: boolean;
   onError: (message: string) => void;
 }) {
   const [available, setAvailable] = useState(false);
@@ -42,9 +44,10 @@ export function WindowResizeHandles({
   }, []);
 
   if (!available) return null;
+  const edges = horizontalOnly ? (['East', 'West'] as const) : directions;
   const handles = (
     <div className={`window-resize-handles window-resize-handles--${os}`} aria-hidden="true">
-      {directions.map((direction) => (
+      {edges.map((direction) => (
         <div
           key={direction}
           data-resize={direction}

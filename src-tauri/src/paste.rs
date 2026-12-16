@@ -1,12 +1,21 @@
 //! Automatic paste is deliberately independent from clipboard write success.
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "linux")]
+mod wayland;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "macos")]
 use macos as native;
 #[cfg(target_os = "windows")]
 use windows as native;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinuxTarget {
+    X11((u32, u32, std::time::Instant)),
+    Wayland(u64),
+}
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -17,7 +26,7 @@ use uclip_core::{AppError, ErrorCode};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct InvocationTarget {
     #[cfg(target_os = "linux")]
-    window: (u32, u32),
+    window: LinuxTarget,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     focus: native::Focus,
 }
@@ -25,7 +34,7 @@ pub struct InvocationTarget {
 #[derive(PartialEq, Eq)]
 pub struct PreparedPaste {
     #[cfg(target_os = "linux")]
-    target: (u32, u32, std::time::Instant),
+    target: LinuxTarget,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     target: native::Prepared,
 }
@@ -33,6 +42,8 @@ pub struct PreparedPaste {
 pub struct PasteService {
     #[cfg(target_os = "linux")]
     inner: Option<Arc<Mutex<x11::Desktop>>>,
+    #[cfg(target_os = "linux")]
+    wayland: Option<wayland::Desktop>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     inner: Option<Arc<Mutex<native::Desktop>>>,
     #[cfg(target_os = "windows")]
@@ -47,6 +58,14 @@ impl PasteService {
         let stop = Arc::new(AtomicBool::new(false));
         #[cfg(target_os = "linux")]
         {
+            if crate::desktop::wayland() {
+                return Self {
+                    inner: None,
+                    wayland: app.and_then(wayland::Desktop::start),
+                    stop,
+                    thread: Mutex::new(None),
+                };
+            }
             if let Ok(desktop) = x11::Desktop::new() {
                 let inner = Arc::new(Mutex::new(desktop));
                 let worker = inner.clone();
@@ -85,12 +104,14 @@ impl PasteService {
                 if thread.is_none() {
                     return Self {
                         inner: None,
+                        wayland: None,
                         stop,
                         thread: Mutex::new(None),
                     };
                 }
                 return Self {
                     inner: Some(inner),
+                    wayland: None,
                     stop,
                     thread: Mutex::new(thread),
                 };
@@ -128,6 +149,8 @@ impl PasteService {
         Self {
             #[cfg(target_os = "linux")]
             inner: None,
+            #[cfg(target_os = "linux")]
+            wayland: None,
             stop,
             thread: Mutex::new(None),
         }
@@ -139,10 +162,12 @@ impl PasteService {
         }
         #[cfg(target_os = "linux")]
         {
-            self.inner
-                .as_ref()
-                .and_then(|d| d.lock().ok())
-                .is_some_and(|d| d.healthy)
+            self.wayland.is_some()
+                || self
+                    .inner
+                    .as_ref()
+                    .and_then(|d| d.lock().ok())
+                    .is_some_and(|d| d.healthy)
         }
         #[cfg(target_os = "macos")]
         {
@@ -160,6 +185,9 @@ impl PasteService {
         }
         #[cfg(target_os = "linux")]
         {
+            if let Some(desktop) = &self.wayland {
+                return desktop.current().is_some();
+            }
             self.inner
                 .as_ref()
                 .and_then(|d| d.lock().ok())
@@ -171,6 +199,10 @@ impl PasteService {
         }
     }
     pub fn capture_target(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(desktop) = &self.wayland {
+            desktop.capture();
+        }
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         if let Some(inner) = &self.inner {
             if let Ok(mut desktop) = inner.lock() {
@@ -182,15 +214,20 @@ impl PasteService {
         }
     }
     pub fn invocation_target(&self) -> Option<InvocationTarget> {
+        #[cfg(target_os = "linux")]
+        if let Some(desktop) = &self.wayland {
+            return Some(InvocationTarget {
+                window: LinuxTarget::Wayland(desktop.capture()?),
+            });
+        }
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         {
             let mut desktop = self.inner.as_ref()?.lock().ok()?;
             #[cfg(target_os = "linux")]
             {
                 desktop.capture_target().ok()?;
-                let (window, pid, _) = desktop.target?;
                 Some(InvocationTarget {
-                    window: (window, pid),
+                    window: LinuxTarget::X11(desktop.target?),
                 })
             }
             #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -253,6 +290,9 @@ impl PasteService {
     fn modifiers_released(&self) -> Result<bool, AppError> {
         #[cfg(target_os = "linux")]
         {
+            if self.wayland.is_some() {
+                return Ok(true); // PasteText does not send keys.
+            }
             self.inner
                 .as_ref()
                 .ok_or_else(|| AppError::new(ErrorCode::Restricted))?
@@ -295,6 +335,15 @@ impl PasteService {
         }
         #[cfg(target_os = "linux")]
         {
+            if let Some(desktop) = &self.wayland {
+                return Ok(PreparedPaste {
+                    target: LinuxTarget::Wayland(
+                        desktop
+                            .current()
+                            .ok_or_else(|| AppError::new(ErrorCode::TargetLost))?,
+                    ),
+                });
+            }
             let desktop = self
                 .inner
                 .as_ref()
@@ -303,9 +352,11 @@ impl PasteService {
                 .map_err(|_| AppError::new(ErrorCode::Unavailable))?;
             desktop.validate()?;
             Ok(PreparedPaste {
-                target: desktop
-                    .target
-                    .ok_or_else(|| AppError::new(ErrorCode::TargetLost))?,
+                target: LinuxTarget::X11(
+                    desktop
+                        .target
+                        .ok_or_else(|| AppError::new(ErrorCode::TargetLost))?,
+                ),
             })
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -319,6 +370,7 @@ impl PasteService {
         #[cfg(target_os = "macos")] marker: &[u8],
         #[cfg(target_os = "windows")] publication: uclip_runtime::clipboard::ClipboardWrite,
         #[cfg(target_os = "linux")] selection_owner: Option<u32>,
+        #[cfg(target_os = "linux")] context: &uclip_runtime::clipboard::Context,
         #[cfg(any(target_os = "windows", target_os = "linux"))] is_text: bool,
     ) -> Result<(), AppError> {
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -338,12 +390,23 @@ impl PasteService {
         }
         #[cfg(target_os = "linux")]
         {
+            let target = match prepared.target {
+                LinuxTarget::Wayland(id) if is_text => {
+                    return self
+                        .wayland
+                        .as_ref()
+                        .ok_or_else(|| AppError::new(ErrorCode::Restricted))?
+                        .paste(id, context)
+                }
+                LinuxTarget::Wayland(_) => return Err(AppError::new(ErrorCode::Restricted)),
+                LinuxTarget::X11(target) => target,
+            };
             self.inner
                 .as_ref()
                 .ok_or_else(|| AppError::new(ErrorCode::Restricted))?
                 .lock()
                 .map_err(|_| AppError::new(ErrorCode::Unavailable))?
-                .paste(prepared.target, selection_owner, is_text)
+                .paste(target, selection_owner, is_text)
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
@@ -375,7 +438,13 @@ impl PreparedPaste {
     fn matches(&self, invocation: InvocationTarget) -> bool {
         #[cfg(target_os = "linux")]
         {
-            (self.target.0, self.target.1) == invocation.window
+            match (self.target, invocation.window) {
+                (LinuxTarget::X11((w, pid, _)), LinuxTarget::X11((original, process, _))) => {
+                    w == original && pid == process
+                }
+                (LinuxTarget::Wayland(a), LinuxTarget::Wayland(b)) => a == b,
+                _ => false,
+            }
         }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
@@ -478,11 +547,6 @@ mod x11 {
     }
     impl Desktop {
         pub fn new() -> Result<Self, AppError> {
-            if std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s == "wayland")
-                || std::env::var_os("WAYLAND_DISPLAY").is_some()
-            {
-                return Err(AppError::new(ErrorCode::Restricted));
-            }
             let (conn, screen) = RustConnection::connect(None).map_err(|_| fail())?;
             let root = conn.setup().roots[screen].root;
             let active_atom = conn

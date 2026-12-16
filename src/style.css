@@ -2210,6 +2210,10 @@ kbd {
 .window-resize-handles [data-resize='West'] {
   left: 0;
 }
+/* Keep the X11 width handles inside the WebView's native resize border. */
+.quick-paste-panel .window-resize-handles--linux > div {
+  width: 14px;
+}
 .window-resize-handles
   :is([data-resize='NorthEast'], [data-resize='NorthWest'], [data-resize='SouthWest']) {
   width: var(--resize-corner);

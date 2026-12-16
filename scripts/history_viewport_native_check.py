@@ -38,7 +38,10 @@ def run(invoke, execute, click, wait, capture):
 
     selector = '[data-clip-id="' + execute('return window.__scrollFixture.id') + '"]'
     click(selector + ' .row-more')
-    click('.action-menu button:nth-child(3)')
+    execute("""
+      const items = document.querySelectorAll('.action-menu [role=menuitem]');
+      [...items].find(item => item.textContent.trim() === '查看完整内容').click();
+    """)
     wait(lambda: execute('return document.querySelector(".history-panel").hidden'), 'preview opened')
     click('[aria-label="返回历史列表"]')
     wait(aligned, 'preview return preserves viewport')

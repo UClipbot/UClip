@@ -151,7 +151,6 @@ assert.deepEqual(
     'core:event:allow-unlisten',
     'allow-bootstrap',
     'allow-window-theme-ready',
-    'allow-resize-auxiliary-corner',
     ...windowResizePermissions,
     ...quickSessionCommands.map((name) => `allow-${name.replaceAll('_', '-')}`),
   ].toSorted(),

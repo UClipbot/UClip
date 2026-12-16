@@ -35,6 +35,10 @@ tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 clipboard-rs = "=0.3.5"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+rustix = { version = "1", features = ["fs", "pipe", "event"] }
 x11rb = { version = "=0.13.2", features = ["res"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

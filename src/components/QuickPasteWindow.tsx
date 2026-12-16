@@ -22,7 +22,6 @@ import {
 import { decodeViHistoryKey, type ViPrefixState } from '../platform/keyboard';
 import { useAppearance } from '../platform/useAppearance';
 import { globalShortcutKeyCode } from '../platform/globalShortcut';
-import { WindowResizeGrip } from './WindowResizeGrip';
 import { WindowResizeHandles } from './WindowResizeHandles';
 import { ActionMenu } from './ActionMenu';
 import { Icon } from './Icon';
@@ -352,13 +351,15 @@ export function QuickPasteWindow() {
       }
       const keyId = event.code || event.key;
       const isRepeat = event.repeat && pressedKeysRef.current.has(keyId);
+      // WebKitGTK can mark the first fresh bare key as a repeat after a global grab.
+      const canExpand = os === 'linux' ? !isRepeat : !event.repeat;
       pressedKeysRef.current.add(keyId);
       const mask = modifiers(event);
       const keyCode = globalShortcutKeyCode(event, os);
       if (!session) {
         // Native focus can arrive before the first session snapshot reaches the WebView.
         // Look up a possible bare expansion key without replaying any slot or Vi action.
-        if (mask === 0 && !isRepeat && !typingInSearch) {
+        if (mask === 0 && canExpand && !typingInSearch) {
           const generation = focusGeneration.current;
           void readQuickPaste().then(
             (next) => {
@@ -554,16 +555,15 @@ export function QuickPasteWindow() {
           }
         }
       }
-      if (mask !== 0 && mask !== session.quickModifiers) return;
       if (
+        mask === 0 &&
         !searchOpen &&
         keyCode === session.finalKey &&
-        !(mask === 0 && quickPasteFinalKeyCollidesWithVi(session.finalKey, session.viMode))
+        !quickPasteFinalKeyCollidesWithVi(session.finalKey, session.viMode)
       ) {
         clearViPrefix();
         event.preventDefault();
-        // WebKit can mark the first bare press as a repeat after the global grab.
-        if (!isRepeat) void act(session, () => expandQuickPaste(session.token));
+        if (canExpand) void act(session, () => expandQuickPaste(session.token));
       }
     };
     document.addEventListener('keydown', handle);
@@ -600,8 +600,9 @@ export function QuickPasteWindow() {
       data-vi-mode={viMode ? 'true' : undefined}
       aria-label={t('quick_paste')}
     >
-      {!feedbackOnly && os && os !== 'macos' && <WindowResizeGrip os={os} onError={setError} />}
-      {!feedbackOnly && os === 'windows' && <WindowResizeHandles os={os} onError={setError} />}
+      {!feedbackOnly && (os === 'windows' || os === 'linux') && (
+        <WindowResizeHandles os={os} horizontalOnly onError={setError} />
+      )}
       <header className="quick-paste-header">
         <strong>{t('quick_paste')}</strong>
         {view && !feedbackOnly && (

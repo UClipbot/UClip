@@ -5,6 +5,7 @@ Build first: npm run tauri:build -- --debug
 """
 import argparse
 import base64
+from http.client import RemoteDisconnected
 import json
 import os
 from pathlib import Path
@@ -58,6 +59,8 @@ def main():
     parser.add_argument('--paste-performance',action='store_true',help='Twenty actual automatic paste receives per payload type.')
     parser.add_argument('--wake-only',action='store_true',help='Twenty isolated shortcut hide/wake cycles.')
     parser.add_argument('--startup-performance',action='store_true',help='Ten disposable process launches, no clipboard fixtures.')
+    parser.add_argument('--wayland-clipboard', metavar='GTK_FIXTURE')
+    parser.add_argument('--wayland-cli', default='target/debug/uclip')
     parser.add_argument('--wayland-restrictions', action='store_true', help='Read-only/restricted capability checks in isolated native Wayland.')
     parser.add_argument('--clipboard-fixtures', action='store_true', help='Synthetic three-type and automatic paste checks; requires isolated-copy-paste.py.')
     args = parser.parse_args()
@@ -72,11 +75,19 @@ def main():
     def request(method, path, payload=None):
         data = None if payload is None else json.dumps(payload).encode()
         req = urllib.request.Request(base + path, data=data, method=method, headers={'Content-Type': 'application/json'})
-        try:
-            with urllib.request.urlopen(req, timeout=25) as response:
-                result = json.load(response)
-        except urllib.error.HTTPError as error:
-            raise RuntimeError(error.read().decode()) from error
+        # The native driver can reset a connection during window switches. Only
+        # reads and selecting the same handle are safe to replay.
+        repeatable = method == 'GET' or (method == 'POST' and path.endswith('/window'))
+        for attempt in range(2):
+            try:
+                with urllib.request.urlopen(req, timeout=25) as response:
+                    result = json.load(response)
+                break
+            except RemoteDisconnected:
+                if not repeatable or attempt:
+                    raise
+            except urllib.error.HTTPError as error:
+                raise RuntimeError(error.read().decode()) from error
         value = result.get('value')
         if isinstance(value, dict) and 'ok' not in value and isinstance(value.get('error'), str):
             raise RuntimeError(str(value))
@@ -94,7 +105,10 @@ def main():
             Path(env['XDG_CONFIG_HOME']).mkdir()
             Path(env['XDG_CONFIG_HOME'], 'autostart').write_text('blocked fixture')
         with open(Path(directory, 'driver.log'), 'w+') as log:
-            driver = subprocess.Popen(['dbus-run-session', '--', 'tauri-driver', '--port', str(port), '--native-port', str(native_port)], env=env, stdout=log, stderr=log, start_new_session=True)
+            # Only the isolated Wayland fixture needs to share a private AT-SPI
+            # bus with the separate GTK receiver and second-instance launcher.
+            prefix = [] if args.wayland_clipboard and env.get('UCLIP_PRIVATE_WAYLAND') == '1' else ['dbus-run-session', '--']
+            driver = subprocess.Popen([*prefix, 'tauri-driver', '--port', str(port), '--native-port', str(native_port)], env=env, stdout=log, stderr=log, start_new_session=True)
             session = None
             clipboard_checks = None
             try:
@@ -154,6 +168,17 @@ def main():
                     # Existing business fixtures run against the main window's ACL.
                     return on_main(invoke_current, command, arguments)
 
+                def quit_and_wait():
+                    assert len(owned_processes()) == 1
+                    try:
+                        result = invoke('quit_app')
+                        assert result['ok'], result
+                    except RuntimeError as error:
+                        # The last WebView may exit before its JS callback replies.
+                        if 'Session terminated without a reply' not in str(error):
+                            raise
+                    wait_for(lambda: not owned_processes(), 'desktop process exits after quit')
+
                 def execute_main(script, arguments=None):
                     return on_main(execute, script, arguments)
 
@@ -212,6 +237,12 @@ def main():
 
                 wait_for(lambda: execute('return !!document.querySelector("#history-search")'), 'workspace UI ready')
                 wait_for(lambda: execute('const e=document.querySelector(".app-more");return e && e.getBoundingClientRect().width>0 && innerWidth>0'), 'window layout ready')
+                if args.wayland_clipboard:
+                    from wayland_native_check import run
+                    run(invoke, wait_for, env, directory, args.wayland_clipboard, args.wayland_cli)
+                    from wayland_native_check import paste
+                    paste(invoke, invoke_current, switch_window, wait_for, env, args.wayland_clipboard, binary)
+                    return
                 if args.hover_preview_only:
                     from hover_preview_native_check import run
                     run(invoke, invoke_current, execute, switch_window, wait_for, env)
@@ -397,8 +428,7 @@ def main():
                     for iteration in range(10):
                         wait_for(lambda:execute('return document.hasFocus() && !!document.querySelector(".capture-toggle:not(:disabled)") && document.querySelector(".history-scroll")?.getAttribute("aria-busy")==="false"'),'interactive native startup')
                         times.append((time.monotonic()-launch_started)*1000)
-                        invoke('quit_app')
-                        wait_for(lambda:not owned_processes(),'benchmark process exit')
+                        quit_and_wait()
                         try:request('DELETE',f'/session/{session}')
                         except (RuntimeError,OSError):pass
                         session=None
@@ -462,6 +492,16 @@ def main():
                     assert status['ok'] and not status['value']['available'] and status['value']['error']['code']=='restricted',status
                     policy=status['value']['policy']
                     assert policy['enabled'] and policy['maxItems']==30000,policy
+                    click('[data-testid="footer-settings"]')
+                    click('[data-settings-page="capture"]')
+                    wait_for(lambda: execute('return document.querySelector(".capture-settings")?.textContent.includes("Wayland")'),
+                             'Wayland capture preference explained')
+                    click('.capture-settings .primary-button')
+                    wait_for(lambda: execute('return document.querySelector(".toast")?.textContent.includes("采集规则已保存")'),
+                             'saving rules does not claim monitoring is active')
+                    close_settings()
+                    policy = invoke('clipboard_status')['value']['policy']
+                    assert policy['enabled'] and policy['maxItems'] == 30000, policy
                     def update_policy(enabled, max_items, policy):
                         return invoke('update_capture_policy',{'request':{'enabled':enabled,'excludePattern':'','maxItems':max_items,'expectedRevision':policy['revision']}})
                     saved=update_policy(True,29999,policy)
@@ -470,8 +510,10 @@ def main():
                     assert not stale['ok'] and stale['error']['code']=='conflict',stale
                     disabled=update_policy(False,29999,saved['value'])
                     assert disabled['ok'] and not disabled['value']['enabled'],disabled
-                    refused=update_policy(True,29999,disabled['value'])
+                    refused=invoke('import_current_clipboard')
                     assert not refused['ok'] and refused['error']['code']=='restricted',refused
+                    enabled=update_policy(True,29999,disabled['value'])
+                    assert enabled['ok'] and enabled['value']['enabled'] and not invoke('clipboard_status')['value']['available']
                     desktop=invoke('desktop_status')['value']
                     assert not desktop['shortcutAvailable']
                     quick = invoke('quick_paste_settings')['value']
@@ -484,22 +526,72 @@ def main():
                     }})
                     assert not refused['ok'] and refused['error']['code'] == 'restricted', refused
                     assert invoke('quick_paste_settings')['value'] == quick
-                    preferences=desktop['preferences']
-                    refused=invoke('update_desktop_preferences',{'request':{'closeToTray':True,'autoHide':False,'nativeTitlebar':preferences['nativeTitlebar'],'shortcut':preferences['shortcut'],'expectedRevision':preferences['revision']}})
-                    assert not refused['ok'] and refused['error']['code']=='restricted',refused
-                    assert invoke('desktop_status')['value']['preferences']==preferences
+                    def desktop_update(current, **changes):
+                        request = {k: v for k, v in current.items() if k != 'revision'}
+                        request.update(changes, expectedRevision=current['revision'])
+                        return invoke('update_desktop_preferences', {'request': request})
+
+                    def rejected(result, code='restricted'):
+                        assert not result['ok'] and result['error']['code'] == code, result
+
+                    prefs = desktop['preferences']
+                    assert prefs['closeToTray'] and not prefs['autoHide'] and not prefs['nativeTitlebar'], prefs
+                    rejected(desktop_update(prefs))
+                    rejected(desktop_update(prefs, autoHide=True, nativeTitlebar=True))
+                    rejected(desktop_update(prefs, shortcut='Control+Alt+K'))
+                    rejected(invoke('hide_main_window'))
+                    assert invoke('desktop_status')['value']['preferences'] == prefs
+
+                    # The UI must describe the effective behavior without overwriting the X11 preferences.
+                    assert execute('return !!document.querySelector(".window-titlebar")')
+                    assert execute('return document.querySelector(".footer-tools [aria-label=固定窗口]")?.disabled')
+                    click('[data-testid="open-settings"]')
+                    click('[data-settings-page="desktop"]')
+                    wait_for(lambda: execute("""
+                        const options = [...document.querySelectorAll('.setting-row')];
+                        return ['关闭窗口后常驻', '固定窗口'].every((name, index) => {
+                            const input = options.find(row => row.textContent.trim() === name)?.querySelector('input');
+                            return input?.disabled && input.checked === (index === 1);
+                        });
+                    """), 'Wayland close exits and blur keeps the window visible')
+                    click('[aria-label="使用系统原生标题栏"]')
+                    wait_for(lambda: invoke('desktop_status')['value']['preferences']['nativeTitlebar'],
+                             'Wayland native titlebar saved from UI')
+                    wait_for(lambda: not execute_main('return !!document.querySelector(".window-titlebar")'),
+                             'Wayland custom titlebar removed')
+                    titlebar = invoke('desktop_status')['value']['preferences']
+                    assert titlebar == {**prefs, 'nativeTitlebar': True, 'revision': str(int(prefs['revision']) + 1)}, titlebar
+                    close_settings()
+                    rejected(desktop_update(prefs), 'conflict')
+                    rejected(desktop_update(titlebar, autoHide=True))
+                    assert invoke('desktop_status')['value']['preferences'] == titlebar
+                    database_path, = Path(directory, 'data').rglob('foundation.sqlite3')
+                    with sqlite3.connect(database_path) as database:
+                        database.execute("CREATE TRIGGER fail_titlebar BEFORE UPDATE ON desktop_preferences BEGIN SELECT RAISE(ABORT,'fixture'); END")
+                    try:
+                        rejected(desktop_update(titlebar, nativeTitlebar=False), 'storage')
+                        assert invoke('desktop_status')['value']['preferences'] == titlebar
+                        assert not execute('return !!document.querySelector(".window-titlebar")')
+                    finally:
+                        with sqlite3.connect(database_path) as database:
+                            database.execute("DROP TRIGGER fail_titlebar")
                     history=invoke('history_query',{'request':{'query':'中文','regex':False,'kind':None,'offset':0,'expectedRevision':None}})
                     assert history['ok'] and history['value']['total']==0,history
                     print('PASS Wayland: native GDK Wayland WebKit, no DISPLAY/XWayland; local history/theme work; capture/global shortcut/hide-without-recovery explicitly restricted',flush=True)
-                    assert invoke('quit_app')['ok']
-                    wait_for(lambda: not owned_processes(), 'Wayland process exits')
+                    quit_and_wait()
                     try: request('DELETE', f'/session/{session}')
                     except (OSError, RuntimeError): pass
-                    database_path, = Path(directory, 'data').rglob('foundation.sqlite3')
                     # Simulate reopening a profile with a binding saved in X11.
                     with sqlite3.connect(database_path) as database:
                         database.execute("UPDATE quick_paste_preferences SET shortcut='Control+Alt+V', revision=1 WHERE singleton=1")
                     session = start()
+                    wait_for(lambda: execute('return !!document.querySelector("#history-search")'), 'Wayland UI restored')
+                    assert invoke('desktop_status')['value']['preferences'] == titlebar
+                    assert not execute('return !!document.querySelector(".window-titlebar")')
+                    off = desktop_update(titlebar, closeToTray=False)
+                    assert off['ok'] and not off['value']['closeToTray'], off
+                    rejected(desktop_update(off['value'], closeToTray=True))
+                    print('PASS Wayland: titlebar change survives restart, saved X11 preferences stay inactive and hiding is refused', flush=True)
                     quick = wait_for(lambda: (result := invoke('quick_paste_settings'))['ok'] and result['value'],
                                      'existing Quick Paste preferences restored on Wayland')
                     assert quick['preferences']['shortcut'] == 'Control+Alt+V', quick

@@ -58,7 +58,7 @@ pub fn open_system_target(target: &OsStr) -> Result<(), AppError> {
 }
 
 /// Environment is a hint, never proof of the GDK backend, portal support or permissions.
-pub fn report() -> PlatformReport {
+pub fn report(capture_available: bool) -> PlatformReport {
     let session_hint = if cfg!(target_os = "linux") {
         let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
         session_hint(
@@ -81,40 +81,40 @@ pub fn report() -> PlatformReport {
         capabilities: vec![
             capability(
                 "clipboard_capture",
-                if wayland_hint {
-                    State::Restricted
-                } else {
+                if !wayland_hint {
                     State::Unverified
+                } else if capture_available {
+                    State::Available
+                } else {
+                    State::Restricted
                 },
-                "已实现文本、图片、文件引用适配；运行状态见采集设置，目标平台需原生验收。",
+                if wayland_hint {
+                    "自动采集需要 ext-data-control 或 wlr-data-control。缺少协议时可在前台手动读取。"
+                } else {
+                    "支持文本、图片和文件引用。实时状态见采集设置。"
+                },
             ),
             capability(
                 "clipboard_write",
+                State::Unverified,
                 if wayland_hint {
-                    State::Restricted
+                    "优先使用 data-control，缺少协议时由前台窗口通过 GTK 写回。"
                 } else {
-                    State::Unverified
+                    "系统写入成功后才报告成功。文件失效时整批拒绝。"
                 },
-                "已实现系统写回；完成 OS 写入才报告成功，文件失效整批拒绝。",
             ),
             capability(
                 "global_shortcut",
+                State::Unverified,
                 if wayland_hint {
-                    State::Restricted
+                    "通过 GlobalShortcuts 门户申请，实际绑定以系统授权和桌面设置为准。"
                 } else {
-                    State::Unverified
-                },
-                if wayland_hint {
-                    "检测到 Wayland 会话线索；上游全局快捷键支持受限，尚未接入 portal。"
-                } else {
-                    "默认 Ctrl/Cmd+Shift+V，可在桌面设置修改；冲突保持原设置，实际注册状态见桌面设置。"
+                    "默认 Ctrl/Cmd+Shift+V，可在桌面设置修改。冲突时保持原设置。"
                 },
             ),
             capability(
                 "paste_to_app",
-                if wayland_hint {
-                    State::Restricted
-                } else if cfg!(any(
+                if cfg!(any(
                     target_os = "linux",
                     target_os = "windows",
                     target_os = "macos"
@@ -124,7 +124,7 @@ pub fn report() -> PlatformReport {
                     State::NotImplemented
                 },
                 if wayland_hint {
-                    "恢复外部焦点与模拟按键受 compositor 限制，尚未实现。"
+                    "用 AT-SPI 向重新获得焦点的原输入框请求文本粘贴。无法确认时仅复制。"
                 } else if cfg!(target_os = "macos") {
                     "在系统设置的「隐私与安全性 → 辅助功能」中允许 UClip，才能自动回粘到原应用。"
                 } else {

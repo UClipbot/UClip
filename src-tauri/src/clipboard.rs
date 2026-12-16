@@ -28,6 +28,8 @@ enum Request {
         Option<crate::sync::StagedFiles>,
         Reply<CopyResult>,
     ),
+    #[cfg(target_os = "linux")]
+    Import(Reply<bool>),
     Stop(Reply<()>),
 }
 enum CopyRequest {
@@ -262,18 +264,27 @@ fn block<T>(future: impl std::future::Future<Output = T>) -> T {
     tauri::async_runtime::block_on(future)
 }
 
+fn pairing_code(payload: &ClipPayload, sync: Option<&crate::sync::SyncService>) -> bool {
+    matches!(payload, ClipPayload::Text(text) if crate::sync::is_pairing_code(text)
+        || sync.is_some_and(|service| service.is_local_pairing_pin(text)))
+}
+
 impl ClipboardService {
+    #[cfg(target_os = "linux")]
+    pub async fn import_current(&self) -> Result<bool, AppError> {
+        let (tx, rx) = oneshot::channel();
+        self.submit(Request::Import(tx))?;
+        rx.await.map_err(|_| error())?
+    }
+    pub fn available(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.available)
+    }
+
     pub(crate) fn start(
         core: CoreService,
         app: Option<tauri::AppHandle>,
         sync: Option<crate::sync::SyncService>,
     ) -> Result<Self, AppError> {
-        #[cfg(target_os = "linux")]
-        if std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s == "wayland")
-            || std::env::var_os("WAYLAND_DISPLAY").is_some()
-        {
-            return Err(AppError::new(ErrorCode::Restricted));
-        }
         let (sender, receiver) = mpsc::sync_channel(32);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let state = Arc::new(Mutex::new(State::default()));
@@ -290,12 +301,19 @@ impl ClipboardService {
             .spawn(move || {
                 let context = match ClipboardContext::new() {
                     Ok(c) => c,
-                    Err(_) => {
-                        let _ = ready_tx.send(Err(error()));
+                    #[cfg(target_os = "linux")]
+                    Err(e) if crate::desktop::wayland() && e.code == ErrorCode::Restricted => {
+                        ClipboardContext::Foreground(crate::clipboard_foreground::write)
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
                         return;
                     }
                 };
-                let mut watch = match crate::clipboard_watch::Watch::start() {
+                let mut watch = match crate::clipboard_watch::Watch::start(
+                    #[cfg(target_os = "linux")]
+                    &context,
+                ) {
                     Ok(w) => w,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -367,26 +385,32 @@ impl ClipboardService {
                                             replacements,
                                         ))?;
                                         let prepare = || {
+                                            #[cfg(target_os = "linux")]
+                                            if matches!(context, ClipboardContext::Foreground(_))
+                                                || (matches!(context, ClipboardContext::Wayland(_))
+                                                    && !matches!(&payload, ClipPayload::Text(_)))
+                                            {
+                                                return Err(AppError::new(ErrorCode::Restricted));
+                                            }
                                             if wait_for_modifiers {
                                                 paste.prepare_history_shortcut()
                                             } else {
                                                 paste.prepare()
                                             }
                                         };
-                                        let prepared =
-                                            match auto_paste.then(prepare).transpose() {
-                                                Err(error)
-                                                    if fallback
-                                                        && matches!(
-                                                            error.code,
-                                                            ErrorCode::TargetLost
-                                                                | ErrorCode::Restricted
-                                                        ) =>
-                                                {
-                                                    None
-                                                }
-                                                result => result?,
-                                            };
+                                        let prepared = match auto_paste.then(prepare).transpose() {
+                                            Err(error)
+                                                if fallback
+                                                    && matches!(
+                                                        error.code,
+                                                        ErrorCode::TargetLost
+                                                            | ErrorCode::Restricted
+                                                    ) =>
+                                            {
+                                                None
+                                            }
+                                            result => result?,
+                                        };
                                         (ids, payload, prepared, None)
                                     }
                                     CopyRequest::Quick {
@@ -425,13 +449,17 @@ impl ClipboardService {
                                     staged.preserve();
                                 }
                                 #[cfg(target_os = "linux")]
-                                let selection_owner = if active.is_some() && prepared.is_some() {
+                                let selection_owner = if active.is_some()
+                                    && prepared.is_some()
+                                    && matches!(context, ClipboardContext::X11 { .. })
+                                {
                                     quick_selection_owner(&marker).map(Some)
                                 } else {
                                     Ok(None)
                                 };
-                                let usage =
-                                    ids.iter().try_for_each(|id| block(core.mark_used(id.clone())));
+                                let usage = ids
+                                    .iter()
+                                    .try_for_each(|id| block(core.mark_used(id.clone())));
                                 let mut result = CopyResult {
                                     copied: true,
                                     usage_saved: usage.is_ok(),
@@ -451,7 +479,12 @@ impl ClipboardService {
                                             publication,
                                             #[cfg(target_os = "linux")]
                                             selection_owner?,
-                                            #[cfg(any(target_os = "windows", target_os = "linux"))]
+                                            #[cfg(target_os = "linux")]
+                                            &context,
+                                            #[cfg(any(
+                                                target_os = "windows",
+                                                target_os = "linux"
+                                            ))]
                                             is_text,
                                         )
                                     })();
@@ -472,6 +505,22 @@ impl ClipboardService {
                                 Ok(result)
                             })();
                             let _ = reply.send(response);
+                        }
+                        #[cfg(target_os = "linux")]
+                        Ok(Request::Import(reply)) => {
+                            let result = (|| {
+                                if !enabled || !matches!(context, ClipboardContext::Foreground(_)) {
+                                    return Err(AppError::new(ErrorCode::Restricted));
+                                }
+                                let Some(payload) = crate::clipboard_foreground::read()? else {
+                                    return Ok(false);
+                                };
+                                if pairing_code(&payload, sync.as_ref()) {
+                                    return Ok(false);
+                                }
+                                block(core.capture(payload)).map(|id| id.is_some())
+                            })();
+                            let _ = reply.send(result);
                         }
                         Ok(Request::Stop(reply)) => {
                             let stopped = watch.stop();
@@ -525,12 +574,12 @@ impl ClipboardService {
                     if !tracker.should_capture(observed) || read_retry.is_waiting(observed, now) {
                         continue;
                     }
-                    let captured = stable_read(&context, &marker, &mut watch, observed)
-                        .and_then(|snapshot| {
-                            let Some(snapshot) = snapshot else { return Ok(false) };
-                            if matches!(&snapshot.payload, ClipPayload::Text(text)
-                                if crate::sync::is_pairing_code(text)
-                                    || sync.as_ref().is_some_and(|service| service.is_local_pairing_pin(text))) {
+                    let captured =
+                        stable_read(&context, &marker, &mut watch, observed).and_then(|snapshot| {
+                            let Some(snapshot) = snapshot else {
+                                return Ok(false);
+                            };
+                            if pairing_code(&snapshot.payload, sync.as_ref()) {
                                 return Ok(false);
                             }
                             captures.push(snapshot)?;
@@ -607,8 +656,8 @@ impl ClipboardService {
             history_revision,
             available: s.available,
             error: s.error.clone(),
-            paste_available: self.paste.available(),
-            paste_target: self.paste.has_target(),
+            paste_available: s.available && self.paste.available(),
+            paste_target: s.available && self.paste.has_target(),
             shortcut_available: self.paste.shortcut_available(),
         })
     }
@@ -665,7 +714,11 @@ impl ClipboardService {
         rx.await.map_err(|_| error())?
     }
     pub fn invocation_target(&self) -> Option<crate::paste::InvocationTarget> {
-        self.paste.invocation_target()
+        if self.available() {
+            self.paste.invocation_target()
+        } else {
+            None
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -789,11 +842,14 @@ pub fn detail(id: String, payload: ClipPayload, thumbnail: bool) -> Result<ClipD
 
 #[cfg(target_os = "linux")]
 fn stable_read(
-    _context: &ClipboardContext,
+    context: &ClipboardContext,
     marker: &[u8],
     watch: &mut crate::clipboard_watch::Watch,
     expected_generation: u64,
 ) -> Result<Option<Captured>, AppError> {
+    if let ClipboardContext::Wayland(wayland) = context {
+        return wayland.read(expected_generation);
+    }
     let before = watch.generation()?;
     if before != expected_generation {
         return Err(AppError::new(ErrorCode::Busy));

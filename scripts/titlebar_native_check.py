@@ -50,7 +50,7 @@ def run(invoke, execute, click, close_settings, env, directory, capture, execute
     wait(lambda: decorations(False), 'custom native window by default')
     wait(lambda: '_NET_WM_STATE_ABOVE' in output('xprop', '-id', window(), '_NET_WM_STATE'), 'topmost by default')
     settings()
-    assert execute('const rows=Array.from(document.querySelectorAll(".setting-row")).filter(e=>["关闭窗口后常驻","窗口置顶","登录时启动"].some(t=>e.textContent.includes(t)));return rows.length===3 && rows.every(e=>e.querySelector("input").checked)')
+    assert execute('const rows=Array.from(document.querySelectorAll(".setting-row")).filter(e=>["关闭窗口后常驻","固定窗口","登录时启动"].some(t=>e.textContent.includes(t)));return rows.length===3 && rows.every(e=>e.querySelector("input").checked)')
     click('[aria-label="使用系统原生标题栏"]')
     wait(lambda: action('desktop_status')['preferences']['nativeTitlebar'], 'native titlebar can be enabled')
     wait(lambda: decorations(True), 'native decorations can be enabled')

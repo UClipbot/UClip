@@ -1,12 +1,10 @@
 //! Bounded X11 selection reader. Unlike clipboard-rs's 50ms-per-conversion polling,
 //! this drains notifications at 1ms and never reserves an untrusted INCR length.
-use clipboard_rs::{common::RustImage, RustImageData};
 use std::{
-    io::Cursor,
     thread,
     time::{Duration, Instant},
 };
-use uclip_core::{AppError, ClipPayload, ErrorCode, MAX_IMAGE_PIXELS};
+use uclip_core::{AppError, ClipPayload, ErrorCode};
 use x11rb::{
     connection::Connection,
     protocol::{xproto::*, Event},
@@ -210,79 +208,6 @@ impl Reader {
         }
     }
     pub fn payload(&self, formats: &[String]) -> Result<Option<ClipPayload>, AppError> {
-        if let Some(format) = [
-            "text/uri-list",
-            "x-special/gnome-copied-files",
-            "x-special/nautilus-clipboard",
-        ]
-        .iter()
-        .find(|format| formats.iter().any(|f| f == **format))
-        {
-            let data = self.buffer(format, 8 * 1024 * 1024)?;
-            let text =
-                String::from_utf8(data).map_err(|_| AppError::new(ErrorCode::InvalidInput))?;
-            let files = text
-                .lines()
-                .skip(if *format == "text/uri-list" { 0 } else { 1 })
-                .filter(|s| !s.is_empty() && !s.starts_with('#'))
-                .map(String::from)
-                .collect();
-            return Ok(Some(ClipPayload::Files(super::clipboard::normalize_files(
-                files,
-            )?)));
-        }
-        if let Some(format) = ["image/png", "image/jpeg"]
-            .iter()
-            .find(|format| formats.iter().any(|f| f == **format))
-        {
-            let data = self.buffer(format, 40 * 1024 * 1024)?;
-            let mut reader = image::ImageReader::new(Cursor::new(data))
-                .with_guessed_format()
-                .map_err(|_| error())?;
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(8192);
-            limits.max_image_height = Some(8192);
-            limits.max_alloc = Some(64 * 1024 * 1024);
-            reader.limits(limits);
-            let image = RustImageData::from_dynamic_image(reader.decode().map_err(|e| {
-                AppError::new(if matches!(e, image::ImageError::Limits(_)) {
-                    ErrorCode::LimitExceeded
-                } else {
-                    ErrorCode::InvalidInput
-                })
-            })?);
-            let (width, height) = image.get_size();
-            if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-                return Err(AppError::new(ErrorCode::LimitExceeded));
-            }
-            return Ok(Some(ClipPayload::Image {
-                width,
-                height,
-                rgba: image.to_rgba8().map_err(|_| error())?.into_raw(),
-            }));
-        }
-        if let Some(format) = [
-            "UTF8_STRING",
-            "text/plain;charset=utf-8",
-            "text/plain;charset=UTF-8",
-            "text/plain",
-            "STRING",
-        ]
-        .iter()
-        .find(|format| formats.iter().any(|f| f == **format))
-        {
-            let bytes = self.buffer(format, uclip_core::MAX_TEXT_BYTES)?;
-            let text = if *format == "STRING" {
-                bytes.into_iter().map(char::from).collect()
-            } else {
-                String::from_utf8(bytes).map_err(|_| AppError::new(ErrorCode::InvalidInput))?
-            };
-            return Ok(if text.is_empty() {
-                None
-            } else {
-                Some(ClipPayload::Text(text))
-            });
-        }
-        Ok(None)
+        super::clipboard::linux_payload(formats, |format, limit| self.buffer(format, limit))
     }
 }
