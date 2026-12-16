@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
 import type { QuickPasteItem, QuickPasteSnapshot } from '../generated/contracts';
 import { t } from '../i18n';
 import { safeError } from '../platform/client';
@@ -69,6 +69,7 @@ export function QuickPasteWindow() {
   const searchField = useRef<HTMLInputElement>(null);
   const searchToggle = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLOListElement>(null);
+  const lastFit = useRef<{ token: string; height: number } | null>(null);
   const acting = useRef(false);
   const current = useRef(view);
   const os = appearance.snapshot?.platform.os;
@@ -160,6 +161,9 @@ export function QuickPasteWindow() {
           setComposing(false);
         }
         setRefreshError('');
+        // Native fitting can be skipped before show or during a Windows width drag.
+        // Retry on the post-show or end-of-drag notification even for the same content.
+        if (lastFit.current?.height !== window.innerHeight) lastFit.current = null;
         current.current = next;
         setView(next);
       } catch (failure) {
@@ -210,9 +214,10 @@ export function QuickPasteWindow() {
   }, [activeSearch, query, composing, view?.result]);
 
   // Ask native code for a window height that fits the visible content. It never persists a size.
-  const lastFit = useRef<{ token: string; height: number } | null>(null);
   const fitWindow = useEffectEvent((force: boolean) => {
-    if (!main.current || !view) return;
+    if (!main.current || !view || document.hidden) return;
+    // Keep the current height while the results are temporarily empty.
+    if (loading && !items.length) return;
     const { token } = view;
     const height = quickPasteWindowHeight(main.current, list.current);
     if (!force && token === lastFit.current?.token && height === lastFit.current.height) return;
@@ -222,7 +227,7 @@ export function QuickPasteWindow() {
       if (lastFit.current === request) lastFit.current = null;
     });
   });
-  useEffect(() => {
+  useLayoutEffect(() => {
     fitWindow(false);
   });
   useEffect(() => {
@@ -231,10 +236,15 @@ export function QuickPasteWindow() {
     const observer = new ResizeObserver(() => fitWindow(false));
     observer.observe(panel);
     const onFocus = () => fitWindow(true);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') fitWindow(true);
+    };
     window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       observer.disconnect();
       window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, []);
 

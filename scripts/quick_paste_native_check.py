@@ -280,9 +280,19 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         wait(lambda: execute('return document.activeElement?.matches("#quick-paste-search input")'),
              'automatic layout search focused')
         wait(lambda: viewport(execute)[1] > full_height + 25, 'automatic height includes search')
+        wait(lambda: (box := execute(layout)) and box['overflow'] == 0,
+             'opening search keeps every row visible')
+        # A pending search briefly has no rows. It must not collapse the native window.
+        execute('''window.quickHeights = [innerHeight];
+            window.recordQuickHeight = () => window.quickHeights.push(innerHeight);
+            window.addEventListener("resize", window.recordQuickHeight);''')
         xdo('type', 'quick sample 5')
         wait(lambda: execute('return document.querySelectorAll(".quick-paste-items button").length === 1')
-             and viewport(execute)[1] < full_height - 50, 'single search result shrinks the window')
+             and viewport(execute)[1] < full_height - 50 and execute(layout)['overflow'] == 0,
+             'single search result shrinks the window')
+        search_heights = execute('''window.removeEventListener("resize", window.recordQuickHeight);
+            return [...window.quickHeights, innerHeight];''')
+        assert min(search_heights) >= search_heights[-1], search_heights
         xdo('key', 'Escape')
         wait(lambda: viewport(execute)[1] == full_height, 'collapsed search restores compact height')
         layout_database, = Path(directory, 'data').rglob('foundation.sqlite3')

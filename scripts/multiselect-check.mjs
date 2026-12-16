@@ -12,6 +12,17 @@ try {
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto('http://127.0.0.1:1420');
   const rows = page.locator('[data-row-main]');
+  const waitForFocusedClip = (id) =>
+    page.waitForFunction((expectedId) => {
+      const active = document.activeElement;
+      return (
+        active instanceof HTMLElement &&
+        active.matches('[data-row-main]') &&
+        active.getAttribute('aria-pressed') === 'true' &&
+        active.closest('.clip-row')?.getAttribute('data-clip-id') === expectedId &&
+        document.querySelectorAll('[data-row-main][aria-pressed=true]').length === 1
+      );
+    }, id);
   await rows.first().waitFor();
   for (const theme of ['light', 'dark']) {
     await page.evaluate((theme) => {
@@ -43,11 +54,16 @@ try {
   assert.equal(copied.replace(/\n\s*\n/g, '\n'), expected.join('\n'));
   assert.ok(copied.includes('\n\n'), 'original blank lines are preserved');
   const before = await rows.count();
+  const nextAfterBatch = await page
+    .locator('.clip-row:not(.selected)')
+    .first()
+    .getAttribute('data-clip-id');
   await page.keyboard.press('Delete');
   await page.waitForFunction(
     (before) => document.querySelectorAll('[data-row-main]').length === before - 2,
     before,
   );
+  await waitForFocusedClip(nextAfterBatch);
   await page.locator('.toast button').first().click();
   await page.waitForFunction(
     (before) => document.querySelectorAll('[data-row-main]').length === before,
@@ -106,11 +122,38 @@ try {
     (before) => document.querySelectorAll('[data-row-main]').length === before - 2,
     before,
   );
+  await waitForFocusedClip(nextAfterBatch);
   await page.locator('.toast button').first().click();
   await page.waitForFunction(
     (before) => document.querySelectorAll('[data-row-main]').length === before,
     before,
   );
+  // Consecutive presses follow the original neighbours, including the Shift-selection anchor.
+  const clipIds = await page
+    .locator('.clip-row')
+    .evaluateAll((nodes) => nodes.map((node) => node.dataset.clipId));
+  await rows.nth(1).click();
+  for (const id of [clipIds[2], clipIds[3]]) {
+    await page.keyboard.press('Delete');
+    await waitForFocusedClip(id);
+  }
+  await page.keyboard.press('Shift+ArrowDown');
+  assert.equal(await page.locator('[data-row-main][aria-pressed=true]').count(), 2);
+  await rows.last().click();
+  await page.keyboard.press('Delete');
+  await waitForFocusedClip(clipIds.at(-2));
+  await rows.first().click({ button: 'right' });
+  await page.getByTestId('delete-history-item').click();
+  await waitForFocusedClip(clipIds[3]);
+  assert.equal(await rows.count(), before - 4);
+  await search.fill('brand-assets.zip');
+  await page.waitForFunction(() => document.querySelectorAll('[data-row-main]').length === 1);
+  await rows.first().click();
+  await page.keyboard.press('Delete');
+  await rows.first().waitFor({ state: 'detached' });
+  await page.waitForFunction(() => document.activeElement?.matches('.history-scroll'));
+  await search.fill('');
+  await rows.first().waitFor();
   await rows.nth(0).click();
   await rows.nth(1).click({ modifiers: ['Control'] });
   await page.locator('#history-search').fill('no-such-item-123');
@@ -133,7 +176,7 @@ try {
   await toolbar.waitFor();
   assert.deepEqual(errors, []);
   console.log(
-    'PASS multi-selection: light/dark, toggle/range/arrows/select-all, Ctrl+C merged copy, Delete/undo, minimal context menu, blank deselection, native input copy, query reset',
+    'PASS multi-selection: light/dark, toggle/range/arrows/select-all, Ctrl+C merged copy, consecutive Delete/focus/undo, minimal context menu, blank deselection, native input copy, query reset',
   );
 } finally {
   await browser.close();

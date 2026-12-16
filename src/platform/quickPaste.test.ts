@@ -112,6 +112,11 @@ test('flags bare vi-colliding final keys only when vi mode is enabled', () => {
 test('sums only visible panel blocks plus flex gaps for the window fit', () => {
   // 5 collapsed-search rows at 520 px: 26 chrome + header 30 + list 212 + footer 25 + 2 gaps of 8.
   expect(quickPasteContentHeight(26, 8, [30, 212, 25])).toBe(309);
+  // Expanded search adds the search box (34 px) and one more 8 px gap.
+  expect(quickPasteContentHeight(26, 8, [30, 34, 212, 25])).toBe(351);
+  // Wrapped footer increases the footer block height directly.
+  expect(quickPasteContentHeight(26, 8, [30, 212, 42])).toBe(326);
+  expect(quickPasteContentHeight(26, 8, [30, 34, 212, 42])).toBe(368);
   expect(quickPasteContentHeight(26, 8, [])).toBe(26);
   expect(quickPasteContentHeight(26, 8, [30.2])).toBe(57);
 });

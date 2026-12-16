@@ -1,5 +1,5 @@
 import { t, formatHistoryTime, getLocale } from './i18n';
-import { selectionRange } from './platform/selection';
+import { removalTarget, selectionRange } from './platform/selection';
 import {
   useEffect,
   useEffectEvent,
@@ -213,6 +213,12 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const viPrefixRef = useRef<ViPrefixState>(null);
   const [pendingTarget, setPendingTargetState] = useState<PendingHistoryTarget | null>(null);
   const pendingTargetRef = useRef<PendingHistoryTarget | null>(null);
+  const [pendingRemoval, setPendingRemoval] = useState<{
+    query: string;
+    index: number;
+    id?: string;
+    confirmed: boolean;
+  } | null>(null);
   const pendingRowFocusRef = useRef<{ index: number; id: string; scope: string } | null>(null);
   const transferringToListRef = useRef(false);
   const explicitSearchFocusRef = useRef(false);
@@ -301,6 +307,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     setPendingTargetState(next);
   }
   function clearPendingTarget() {
+    setPendingRemoval(null);
     pendingRowFocusRef.current = null;
     if (!pendingTargetRef.current) return;
     pendingTargetRef.current = null;
@@ -332,7 +339,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     result.pending,
     result.error,
   ]);
-  const selectionEntries = selection.scope === selectionScope ? selection.entries : [];
+  const selectionEntries =
+    selection.scope === selectionScope && !pendingRemoval?.confirmed ? selection.entries : [];
   const selectedClips = appearance.native
     ? selectionEntries.map(({ clip }) => clip)
     : result.items.filter((clip) => selectionEntries.some((entry) => entry.clip.id === clip.id));
@@ -387,6 +395,18 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     replaceSelection([]);
     anchorIndex.current = null;
   }
+  function prepareRemovalFocus(indices: number[]) {
+    clearPendingTarget();
+    // Keep focus inside the list while the original button is unmounted.
+    list.current?.focus({ preventScroll: true });
+    const target = removalTarget(itemsByPosition, total, indices);
+    if (target)
+      setPendingRemoval({ ...target, query: selectionQuery, confirmed: !appearance.native });
+  }
+  function finishRemovalFocus(success: boolean) {
+    // Intervening navigation, focus changes or a window blur cancel the request.
+    setPendingRemoval((target) => (success && target ? { ...target, confirmed: true } : null));
+  }
   async function removeSelected() {
     if (!ready || batchLock.current || copying.current || live.mutating || !selectedClips.length)
       return;
@@ -399,7 +419,11 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     setBatchBusy(true);
     replaceSelection([]);
     anchorIndex.current = null;
-    list.current?.focus({ preventScroll: true });
+    prepareRemovalFocus(
+      appearance.native
+        ? selectionEntries.map(({ index }) => index)
+        : targets.map((clip) => positions.get(clip.id)!),
+    );
     try {
       if (!appearance.native) {
         const ids = new Set(targets.map((clip) => clip.id));
@@ -426,6 +450,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
           })),
           new Map(selectionEntries.map(({ clip, index }) => [clip.id, index])),
         );
+        finishRemovalFocus(!outcome.failure && outcome.completed.length === targets.length);
         const undo =
           outcome.completed.length && view !== 'trash'
             ? () => {
@@ -472,6 +497,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         });
       }
     } catch (error) {
+      finishRemovalFocus(false);
       setToast({ message: safeError(error).message });
     } finally {
       batchLock.current = false;
@@ -650,11 +676,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       void deleteNativeClip(clip);
       return;
     }
-    const index = result.items.findIndex((item) => item.id === clip.id);
-    setSelectedId((result.items[index + 1] ?? result.items[index - 1])?.id ?? '');
+    prepareRemovalFocus([result.items.findIndex((item) => item.id === clip.id)]);
     changeClip(clip.id, { deleted: !clip.deleted });
-    if (preview) closePreview();
-    else requestAnimationFrame(() => list.current?.focus({ preventScroll: true }));
+    if (preview) setPreview(null);
     setToast({
       message: clip.deleted ? t('sample_restored') : t('sample_moved_to_trash'),
       undo: () => changeClip(clip.id, { deleted: !!clip.deleted }),
@@ -662,11 +686,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   }
   async function deleteNativeClip(clip: Clip) {
     if (!ready || live.mutating || !clip.revision) return;
-    const index = positions.get(clip.id);
-    const nextId =
-      index === undefined
-        ? ''
-        : ((itemsByPosition.get(index + 1) ?? itemsByPosition.get(index - 1))?.id ?? '');
+    const index =
+      positions.get(clip.id) ?? selectionEntries.find((entry) => entry.clip.id === clip.id)?.index;
+    prepareRemovalFocus(index === undefined ? [] : [index]);
     try {
       const deleted = await live.changeDeletion(
         {
@@ -676,9 +698,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         },
         index,
       );
-      setSelectedId(nextId);
-      if (preview) closePreview();
-      else requestAnimationFrame(() => list.current?.focus({ preventScroll: true }));
+      finishRemovalFocus(true);
+      if (preview) setPreview(null);
       if (clip.deleted) {
         const missingCollection =
           clip.collectionId &&
@@ -705,6 +726,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         },
       });
     } catch (error) {
+      finishRemovalFocus(false);
       setToast({ message: safeError(error).message });
     }
   }
@@ -1310,6 +1332,37 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     live.moreError,
     itemsByPosition,
   ]);
+  useEffect(() => {
+    if (!pendingRemoval) return;
+    if (
+      pendingRemoval.query !== selectionQuery ||
+      result.error ||
+      live.moreError ||
+      modal ||
+      menu ||
+      preview ||
+      settingsWindow ||
+      (document.activeElement !== list.current && document.activeElement !== document.body)
+    ) {
+      setPendingRemoval(null);
+      return;
+    }
+    if (!pendingRemoval.confirmed || !ready || searching || batchBusy) return;
+    if (!total) {
+      clearSelection();
+      setSelectedId('');
+      list.current?.focus({ preventScroll: true });
+      return;
+    }
+    const index =
+      (pendingRemoval.id ? positions.get(pendingRemoval.id) : undefined) ??
+      clampHistoryIndex(pendingRemoval.index, total);
+    if (!itemsByPosition.has(index)) {
+      viewport.current?.scrollToIndex(index);
+      return;
+    }
+    navigateToIndex(index, { focusMode: 'row' });
+  });
   useEffect(() => {
     const wanted = pendingRowFocusRef.current;
     if (!wanted) return;

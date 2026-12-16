@@ -590,6 +590,10 @@ mod windows_resize {
             WM_EXITSIZEMOVE => {
                 drag.set_sizing(false);
                 let window = &drag.window;
+                if drag.kind == AuxiliaryWindow::QuickPaste {
+                    // Fitting was suspended during the drag. The footer may now wrap differently.
+                    crate::quick_paste::notify(window.app_handle());
+                }
                 if drag.sizing.replace(false)
                     && !window.is_maximized().unwrap_or(true)
                     && !window.is_fullscreen().unwrap_or(true)

@@ -207,7 +207,7 @@ pub fn prepare_window(app: &tauri::AppHandle) -> Result<WebviewWindow, AppError>
     Ok(window)
 }
 
-fn notify(app: &tauri::AppHandle) {
+pub(crate) fn notify(app: &tauri::AppHandle) {
     let _ = app.emit_to(LABEL, CHANGED, ());
 }
 
