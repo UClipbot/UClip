@@ -60,6 +60,8 @@ import {
 } from './platform/keyboard';
 import { useDesktop } from './platform/useDesktop';
 import { useQuickPastePreferences } from './platform/useQuickPastePreferences';
+import { RemoteFileButton } from './components/RemoteFileButton';
+import { useRemoteFileTransfer } from './platform/useRemoteFileTransfer';
 import { safeError } from './platform/client';
 import { useAppearance } from './platform/useAppearance';
 import {
@@ -77,7 +79,7 @@ import type {
   PurgeTrash,
 } from './generated/contracts';
 
-type Toast = { message: string; undo?: () => void };
+type Toast = { message: string; undo?: () => void; persistent?: boolean };
 type Menu = { anchor: HTMLElement; clipId?: string; collectionId?: string };
 type AppView = View | `collection:${string}`;
 type AppModal =
@@ -156,10 +158,15 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const [trashPurge, setTrashPurge] = useState<PurgeTrash | null>(null);
   const [trashPurgeError, setTrashPurgeError] = useState('');
   const [toast, setToast] = useState<Toast | null>(null);
+  const [remoteFileBusy, setRemoteFileBusy] = useState(false);
   const os = appearance.snapshot?.platform.os;
   const settingsWindow =
     appearance.native && new URLSearchParams(window.location.search).get('window') === 'settings';
-  const desktop = useDesktop(appearance.native, !!(modal || menu || preview), !settingsWindow);
+  const desktop = useDesktop(
+    appearance.native,
+    !!(modal || menu || preview || remoteFileBusy),
+    !settingsWindow,
+  );
   const viMode = appearance.native && !settingsWindow && !!desktop.status?.keyboard.viMode;
   const desktopReady = !appearance.native || !!desktop.status || !!desktop.error;
   const hardwareAcceleration = desktop.status?.hardwareAcceleration;
@@ -562,6 +569,11 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const menuCollection = menu?.collectionId
     ? live.collections.find((collection) => collection.id === menu.collectionId)
     : undefined;
+  const remoteFile = useRemoteFileTransfer(
+    previewClip || (selectedClips.length <= 1 ? menuClip : undefined),
+    setToast,
+    setRemoteFileBusy,
+  );
   useEffect(() => {
     if (menu && !menu.anchor.isConnected) setMenu(null);
   });
@@ -1317,7 +1329,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     }
   });
   useEffect(() => {
-    if (!toast) return;
+    if (!toast || toast.persistent) return;
     const timer = setTimeout(() => setToast(null), toast.undo ? 6000 : 4000);
     return () => clearTimeout(timer);
   }, [toast]);
@@ -2209,6 +2221,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   : undefined
               }
               error={appearance.native ? t(live.detailError) : undefined}
+              remoteFile={remoteFile}
               onMore={(anchor) => openMenu(anchor, previewClip)}
             />
           )}
@@ -2350,6 +2363,13 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                       <Icon name="pin" size={15} />
                       {t('pin_image_to_desktop')}
                     </button>
+                  )}
+                  {remoteFile && (
+                    <RemoteFileButton
+                      state={remoteFile}
+                      disabled={!ready}
+                      menuAction={menuAction}
+                    />
                   )}
                   {appearance.native && !menuClip.deleted && menuClip.type !== 'image' && (
                     <button
@@ -2576,7 +2596,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         </ActionMenu>
       )}
       {toast && (
-        <div className="toast" role="status">
+        <div className={remoteFile ? 'toast toast-above-actions' : 'toast'} role="status">
           <span>{t(toast.message)}</span>
           {toast.undo && (
             <button

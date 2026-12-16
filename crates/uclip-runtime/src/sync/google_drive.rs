@@ -302,7 +302,11 @@ impl GoogleDrive {
                 let Some(name) = item.name else {
                     continue;
                 };
-                if !area.matches(&name) {
+                let matches = match logical_name {
+                    Some(_) => area.matches_lookup(&name),
+                    None => area.matches(&name),
+                };
+                if !matches {
                     continue;
                 }
                 if item.app_properties.get("uclip_ns").map(String::as_str)

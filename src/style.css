@@ -964,6 +964,23 @@ option {
   color: var(--muted);
   font-size: 12px;
 }
+.detail-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.remote-file-hint {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
 .primary-button,
 .secondary-button {
   min-height: 34px;
@@ -1661,6 +1678,9 @@ kbd {
   font-size: 12px;
   width: max-content;
   max-width: calc(100vw - 24px);
+}
+.toast-above-actions {
+  bottom: 108px;
 }
 .toast > span {
   min-width: 0;

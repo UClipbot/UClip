@@ -5,6 +5,7 @@ export const QUICK_PASTE_MIN_ITEMS = 3;
 export const QUICK_PASTE_MAX_ITEMS = 9;
 export const QUICK_PASTE_DEFAULT_ITEMS = 5;
 export const MAX_CLIP_NOTE_CHARS = 500;
+export const MAX_REMOTE_FILE_BYTES = 10485760;
 
 export type KeyChord = { code: string, primary: boolean, alt: boolean, shift: boolean, };
 
@@ -165,6 +166,16 @@ export type SyncJoinMode = "merge" | "replace" | "new_records";
 export type SyncJoinPreview = { id: string, remote: SyncRemoteSettings | null, verifiedOnLan: boolean, };
 
 export type UpdateSync = { "action": "create" } | { "action": "create_from_now" } | { "action": "join", code: string, } | { "action": "join_from_now", code: string, } | { "action": "finish_join", id: string, mode: SyncJoinMode, } | { "action": "cancel_join", id: string, } | { "action": "stop_pairing" } | { "action": "lan", enabled: boolean, } | { "action": "remote", remote: SyncRemoteInput | null, } | { "action": "sync_remote_now" };
+
+export type RemoteFileRole = "unavailable" | "source" | "receiver";
+
+export type RemoteFileStatus = { role: RemoteFileRole, uploaded: boolean, };
+
+export type RemoteFileUploadState = "uploaded" | "already_uploaded";
+
+export type RemoteFileUploadResult = { state: RemoteFileUploadState, fileCount: number, totalBytes: number, };
+
+export type RemoteFileDownloadResult = { cancelled: boolean, fileCount: number, totalBytes: number, };
 
 export type ErrorCode = "storage" | "unsupported_schema" | "foreign_database" | "conflict" | "invalid_input" | "busy" | "unavailable" | "limit_exceeded" | "invalid_pattern" | "not_found" | "clipboard" | "missing_file" | "restricted" | "target_lost" | "shortcut_conflict" | "query_timeout" | "excluded" | "duplicate_name" | "sync_connection" | "sync_authentication" | "sync_data" | "sync_proxy" | "sync_rate_limited" | "sync_quota_exceeded" | "sync_archive_missing" | "sync_conflict" | "sync_credential_store" | "sync_cli_unavailable" | "sync_cli_profile_required" | "sync_remote_target_changed" | "sync_manifest_cleanup" | "file_peer_offline";
 

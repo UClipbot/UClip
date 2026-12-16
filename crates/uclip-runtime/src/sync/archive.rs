@@ -30,7 +30,7 @@ const MAGIC: &[u8] = b"UClip encrypted sync v1\0";
 const MANIFEST_VERSION: u8 = 5;
 const PACK_VERSION: u8 = 1;
 const MAX_MANIFESTS: usize = 256;
-const OVERHEAD: usize = MAGIC.len() + 24 + 16;
+pub(super) const OVERHEAD: usize = MAGIC.len() + 24 + 16;
 // Keep the number of concurrently buffered objects bounded even for large records.
 pub(super) const PARALLEL_READS: usize = 4;
 pub(super) const PACK_ENTRY_MAX_BYTES: usize = 64 * 1024;
@@ -57,12 +57,58 @@ impl Area {
         }
     }
 
+    /// Matches names allowed in direct by-name lookups (including on-demand `.ufile` blobs).
+    pub fn matches_lookup(self, name: &str) -> bool {
+        match self {
+            Self::Manifests => self.matches(name),
+            Self::Objects => self.matches(name) || name.ends_with(".ufile"),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Manifests => "manifests",
             Self::Objects => "objects",
         }
     }
+}
+
+pub(super) fn seal_object(key: &[u8; 32], name: &str, data: &[u8]) -> Result<Vec<u8>, AppError> {
+    let mut nonce = [0; 24];
+    getrandom::fill(&mut nonce).map_err(|_| unavailable())?;
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let data = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: data,
+                aad: name.as_bytes(),
+            },
+        )
+        .map_err(|_| invalid())?;
+    let mut result = Vec::with_capacity(MAGIC.len() + nonce.len() + data.len());
+    result.extend_from_slice(MAGIC);
+    result.extend_from_slice(&nonce);
+    result.extend_from_slice(&data);
+    Ok(result)
+}
+
+pub(super) fn open_object(key: &[u8; 32], name: &str, data: &[u8]) -> Result<Vec<u8>, AppError> {
+    let data = data
+        .strip_prefix(MAGIC)
+        .filter(|data| data.len() >= 24 + 16)
+        .ok_or_else(invalid)?;
+    let (nonce, ciphertext) = data.split_at(24);
+    let cipher = XChaCha20Poly1305::new(key.into());
+    cipher
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad: name.as_bytes(),
+            },
+        )
+        .map_err(|_| AppError::new(ErrorCode::SyncAuthentication))
 }
 
 pub(super) struct ObjectUpload {
@@ -454,41 +500,11 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
     }
 
     fn seal(&self, name: &str, data: &[u8]) -> Result<Vec<u8>, AppError> {
-        let mut nonce = [0; 24];
-        getrandom::fill(&mut nonce).map_err(|_| unavailable())?;
-        let cipher = XChaCha20Poly1305::new((&self.key).into());
-        let data = cipher
-            .encrypt(
-                XNonce::from_slice(&nonce),
-                Payload {
-                    msg: data,
-                    aad: name.as_bytes(),
-                },
-            )
-            .map_err(|_| invalid())?;
-        let mut result = Vec::with_capacity(MAGIC.len() + nonce.len() + data.len());
-        result.extend_from_slice(MAGIC);
-        result.extend_from_slice(&nonce);
-        result.extend_from_slice(&data);
-        Ok(result)
+        seal_object(&self.key, name, data)
     }
 
     fn open(&self, name: &str, data: &[u8]) -> Result<Vec<u8>, AppError> {
-        let data = data
-            .strip_prefix(MAGIC)
-            .filter(|data| data.len() >= 24 + 16)
-            .ok_or_else(invalid)?;
-        let (nonce, ciphertext) = data.split_at(24);
-        let cipher = XChaCha20Poly1305::new((&self.key).into());
-        cipher
-            .decrypt(
-                XNonce::from_slice(nonce),
-                Payload {
-                    msg: ciphertext,
-                    aad: name.as_bytes(),
-                },
-            )
-            .map_err(|_| AppError::new(ErrorCode::SyncAuthentication))
+        open_object(&self.key, name, data)
     }
 
     fn latest(&mut self) -> Result<Manifests, AppError> {

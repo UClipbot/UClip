@@ -818,3 +818,45 @@ pub enum UpdateSync {
     Remote { remote: Option<SyncRemoteInput> },
     SyncRemoteNow,
 }
+
+pub const MAX_REMOTE_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteFileRole {
+    Unavailable,
+    Source,
+    Receiver,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileStatus {
+    pub role: RemoteFileRole,
+    pub uploaded: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteFileUploadState {
+    Uploaded,
+    AlreadyUploaded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileUploadResult {
+    pub state: RemoteFileUploadState,
+    pub file_count: u32,
+    #[ts(type = "number")]
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileDownloadResult {
+    pub cancelled: bool,
+    pub file_count: u32,
+    #[ts(type = "number")]
+    pub total_bytes: u64,
+}

@@ -1372,3 +1372,106 @@ fn clip_note_updates_replicate_between_devices() {
     transfer(&mut b, &mut a);
     assert_eq!(history_items(&a, false)[0].note, None);
 }
+
+#[test]
+fn server_upload_requires_a_current_shared_local_reference() {
+    use uclip_core::RemoteFileRecord;
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = Storage::open(&dir.path().join("a")).unwrap();
+    let mut peer = storage(&dir.path().join("b"));
+    let path = dir.path().join("file.txt").to_string_lossy().into_owned();
+    let files = ClipPayload::Files(vec![path.clone()]);
+    let old = source.create_clip_version(files.clone(), None).unwrap();
+    assert!(matches!(
+        source.inspect_remote_file(&old).unwrap(),
+        RemoteFileRecord::Unavailable
+    ));
+    source.save_replica_profile("group".into(), true).unwrap();
+    assert!(matches!(
+        source.inspect_remote_file(&old).unwrap(),
+        RemoteFileRecord::Unavailable
+    ));
+    assert!(source.ensure_local_file_ticket(&old).is_err());
+
+    let clip = source.create_clip_version(files, None).unwrap();
+    let (ticket, _) = source.ensure_local_file_ticket(&clip).unwrap();
+    transfer(&mut source, &mut peer);
+    assert!(peer.remote_file_ticket(&clip.id).unwrap().as_ref() == Some(&ticket));
+    assert!(peer.ensure_local_file_ticket(&clip).is_err());
+    // Even a copy of an existing ticket and its matching path cannot grant access
+    // for an unrelated id that only the peer knows about.
+    let mut forged = entries(&mut peer).remove(0);
+    forged.stamp.id.id = uuid::Uuid::new_v4().to_string();
+    let fake = ClipVersion {
+        id: forged.stamp.id.id.clone(),
+        expected_revision: "0".into(),
+    };
+    source.apply_replica_entry(forged).unwrap();
+    assert!(matches!(
+        source.ensure_local_file_ticket(&fake),
+        Err(e) if e.code == ErrorCode::Restricted
+    ));
+
+    let noted = peer
+        .update_clip_note(uclip_core::UpdateClipNote {
+            id: clip.id.clone(),
+            expected_revision: clip.expected_revision.clone(),
+            note: Some("note".into()),
+        })
+        .unwrap();
+    let col = peer
+        .create_collection(CreateCollection {
+            name: "copy".into(),
+        })
+        .unwrap();
+    let copy = peer
+        .transfer_clip(uclip_core::TransferClip {
+            id: noted.id,
+            expected_revision: noted.revision,
+            collection_id: Some(col.id),
+            mode: uclip_core::TransferMode::Copy,
+        })
+        .unwrap();
+    let copied = ClipVersion {
+        id: copy.id,
+        expected_revision: copy.revision,
+    };
+    assert!(matches!(
+        peer.inspect_remote_file(&copied).unwrap(),
+        RemoteFileRecord::Receiver { ticket: remote } if remote == ticket
+    ));
+
+    source
+        .edit_clip(EditClip {
+            clip: clip.clone(),
+            content: EditableContent::Files(vec![dir
+                .path()
+                .join("other.txt")
+                .to_string_lossy()
+                .into_owned()]),
+        })
+        .unwrap();
+    assert!(matches!(
+        source.ensure_local_file_ticket(&clip),
+        Err(e) if e.code == ErrorCode::Conflict
+    ));
+    let updated = ClipVersion {
+        id: clip.id,
+        expected_revision: "1".into(),
+    };
+    let (new_ticket, _) = source.ensure_local_file_ticket(&updated).unwrap();
+    assert!(ticket != new_ticket);
+    source
+        .change_clip_deletion(ChangeClipDeletion {
+            id: updated.id.clone(),
+            expected_revision: updated.expected_revision,
+            deleted: true,
+        })
+        .unwrap();
+    assert!(source
+        .ensure_local_file_ticket(&ClipVersion {
+            id: updated.id,
+            expected_revision: "2".into()
+        })
+        .is_err());
+}

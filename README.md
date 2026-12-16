@@ -53,7 +53,7 @@ UClip captures what you copy into a local SQLite library so you can search, orga
 ### End-to-end encrypted sync
 - **Zero-account LAN sync**: Automatic IPv4 local-network discovery paired with a single-use 8-digit code.
 - **Optional server & cloud storage**: Sync across devices that are online at different times using **WebDAV**, **SFTP**, **Google Drive**, or **OneDrive** with encrypted archives.
-- **Cross-device file transfer**: Paste files or folders copied on another online LAN device (up to **256 MiB** per transfer).
+- **Cross-device file transfer** supports files and folders up to **256 MiB** per LAN transfer. You can also upload an encrypted copy of up to **10 MiB** per record for later download.
 
 ### Bundled CLI & headless peer
 - **Scriptable `uclip` CLI**: Included with every desktop installer for shell pipelines, JSON Lines queries, backup/import, and shell completions.
@@ -127,6 +127,10 @@ Keep history synchronized across devices without a central UClip account. LAN sy
    - For **Google Drive** or **OneDrive**, select the provider in **Server storage** on each paired device using an access token from the same cloud account and OAuth app, add an HTTP CONNECT proxy if needed, test the connection, and save.
    - Click **Sync server storage now** to trigger an immediate sync.
 4. **Paste files from another device**: Select a remote file record and copy or paste as usual. UClip fetches the original file or folder (up to **256 MiB**) from the online source device over LAN and caches it locally (cached copies older than 24 hours are cleaned at startup or before a later transfer).
+5. **Transfer small files through server storage.** Configure the same WebDAV, SFTP, Google Drive (including gwscli), or OneDrive storage on both devices in the group. On the source device, open a shared file record’s preview or **More** menu and choose **Upload to server**. Once the record syncs, choose **Download from server** on the other device. The source can be offline.
+   - Ordinary sync shares only file references. To upload, select a record containing regular files with distinct, portable names, up to **10 MiB** in total. Folders and symlinks are excluded.
+   - Choose a save location for a single file or a destination folder for multiple files. A batch stops if any name already exists.
+   - UClip encrypts file contents and names with the group key and stores each snapshot as an opaque `.ufile` object. Editing the originals, deleting the record, or emptying Trash leaves the server copy unchanged.
 
 <details>
 <summary><strong>Sync protocol, conflict rules & safety backups</strong></summary>

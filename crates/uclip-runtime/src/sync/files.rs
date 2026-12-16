@@ -39,7 +39,7 @@ fn storage() -> AppError {
     AppError::new(ErrorCode::Storage)
 }
 
-fn file_name(value: &str) -> bool {
+pub(super) fn file_name(value: &str) -> bool {
     let first = value
         .split('.')
         .next()
@@ -75,15 +75,22 @@ fn file_name(value: &str) -> bool {
         })
 }
 
-pub(super) fn safe_metadata(path: &Path) -> Result<Metadata, AppError> {
-    let metadata = fs::symlink_metadata(path).map_err(|_| missing())?;
+pub(super) fn is_symlink_or_reparse(meta: &Metadata) -> bool {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(missing());
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
         }
+    }
+    meta.is_symlink()
+}
+
+pub(super) fn safe_metadata(path: &Path) -> Result<Metadata, AppError> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| missing())?;
+    if is_symlink_or_reparse(&metadata) {
+        return Err(missing());
     }
     if !metadata.is_file() && !metadata.is_dir() {
         return Err(missing());

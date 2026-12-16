@@ -16,6 +16,7 @@ __pycache__/
 *.pyc
 
 # Local documentation, planning, research, and validation artifacts.
+/doc.md
 doc/
 docs/
 research/

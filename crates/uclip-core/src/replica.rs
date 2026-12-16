@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{AppError, ClipPayload, ErrorCode, Storage, SyncCapacity};
+use crate::{AppError, ClipPayload, ClipVersion, ErrorCode, Storage, SyncCapacity};
 
 pub(crate) const MAX_ENTITIES: u32 = 25_000;
 const MAX_PAYLOAD_BYTES: i64 = 2 * 1024 * 1024 * 1024;
@@ -515,6 +515,19 @@ pub(crate) fn remote_file(
             },
         )
         .optional()?)
+}
+
+pub enum RemoteFileRecord {
+    /// Not eligible for remote server file transfer (deleted, not enrolled, or local-only).
+    Unavailable,
+    /// Locally owned, non-deleted file clip authorized for upload.
+    /// `ticket` is `Some` once assigned and backed by a verified local grant.
+    Source {
+        ticket: Option<FileTicket>,
+        paths: Vec<String>,
+    },
+    /// Remote file clip originating from another device, eligible for download only.
+    Receiver { ticket: FileTicket },
 }
 
 /// Staged by the native adapter. This type never reaches IPC or the sync protocol.
@@ -1538,6 +1551,90 @@ impl Storage {
 
     pub fn remote_file_ticket(&self, id: &str) -> Result<Option<FileTicket>, AppError> {
         remote_file(&self.connection, id)
+    }
+
+    pub fn inspect_remote_file(&self, clip: &ClipVersion) -> Result<RemoteFileRecord, AppError> {
+        Self::inspect_remote_file_on(&self.connection, clip)
+    }
+
+    pub(crate) fn inspect_remote_file_on(
+        conn: &rusqlite::Connection,
+        clip: &ClipVersion,
+    ) -> Result<RemoteFileRecord, AppError> {
+        // Read the revision, ownership and grant in one snapshot. A remote entry may
+        // claim our device ID but cannot grant access to a path on this machine.
+        let revision = crate::history::mutation_revision(&clip.expected_revision)?;
+        let mut statement = conn.prepare_cached(
+            "SELECT c.revision, c.kind, c.deleted OR s.enrolled=0 OR l.id IS NOT NULL,
+                    f.device, f.token, f.device=s.device, g.token IS NOT NULL, c.text
+             FROM clips c JOIN replica_state s ON s.singleton=1
+             LEFT JOIN replica_local_clips l ON l.id=c.id
+             LEFT JOIN replica_files f ON f.id=c.id
+             LEFT JOIN replica_grant_refs r ON r.id=c.id AND r.token=f.token
+             LEFT JOIN replica_grants g ON g.token=r.token AND g.paths=c.text
+             WHERE c.id=?1",
+        )?;
+        let mut rows = statement.query([&clip.id])?;
+        let row = rows
+            .next()?
+            .ok_or_else(|| AppError::new(ErrorCode::NotFound))?;
+        if row.get::<_, i64>(0)? != revision {
+            return Err(AppError::new(ErrorCode::Conflict));
+        }
+        if row.get_ref(1)?.as_str().map_err(|_| storage_error())? != "files" {
+            return Err(invalid());
+        }
+        if row.get::<_, bool>(2)? {
+            return Ok(RemoteFileRecord::Unavailable);
+        }
+        // A new local clip gets its ticket lazily on replication or explicit upload.
+        let ticket = if let Some(device) = row.get::<_, Option<String>>(3)? {
+            let ticket = FileTicket {
+                device,
+                token: row.get(4)?,
+            };
+            if !canonical_uuid(&ticket.device) || !canonical_uuid(&ticket.token) {
+                return Err(storage_error());
+            }
+            if !row.get::<_, bool>(5)? {
+                return Ok(RemoteFileRecord::Receiver { ticket });
+            }
+            if !row.get::<_, bool>(6)? {
+                return Err(AppError::new(ErrorCode::Restricted));
+            }
+            Some(ticket)
+        } else {
+            None
+        };
+        let paths = serde_json::from_str::<Vec<String>>(
+            row.get_ref(7)?.as_str().map_err(|_| storage_error())?,
+        )
+        .map_err(|_| storage_error())?;
+        ClipPayload::Files(paths.clone()).validate()?;
+        Ok(RemoteFileRecord::Source { ticket, paths })
+    }
+
+    pub fn ensure_local_file_ticket(
+        &mut self,
+        clip: &ClipVersion,
+    ) -> Result<(FileTicket, Vec<String>), AppError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let RemoteFileRecord::Source { ticket, paths } = Self::inspect_remote_file_on(&tx, clip)?
+        else {
+            return Err(AppError::new(ErrorCode::Restricted));
+        };
+        let ticket = match ticket {
+            Some(ticket) => ticket,
+            None => file_ticket(
+                &tx,
+                &clip.id,
+                &serde_json::to_string(&paths).map_err(|_| storage_error())?,
+            )?,
+        };
+        tx.commit()?;
+        Ok((ticket, paths))
     }
 
     pub fn replica_grant(&self, token: &str) -> Result<Vec<String>, AppError> {

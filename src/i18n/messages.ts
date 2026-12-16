@@ -570,6 +570,36 @@ export const english = {
   the_browser_remembers_language_and_appearance_preferences:
     'The browser remembers language and appearance preferences.',
   simplified_chinese: 'Simplified Chinese',
+  upload_to_server: 'Upload to server',
+  uploaded_to_server: 'Uploaded to server',
+  uploading_to_server: 'Uploading to server…',
+  download_from_server: 'Download from server',
+  downloading_from_server: 'Downloading from server…',
+  checking_server_file: 'Checking server…',
+  not_uploaded_to_server: 'Not uploaded · Check again',
+  not_uploaded_to_server_hint:
+    'Not uploaded to the server yet. Upload it from the source device first.',
+  server_file_upload_hint:
+    'Upload an encrypted copy of up to {0} MiB in total. Other devices in this group can download it even when this device is offline.',
+  server_file_snapshot_hint:
+    'The server keeps the uploaded copy even if you edit the original or delete this record.',
+  retry_check_server_file: 'Retry server check',
+  remote_file_uploaded_0: 'Uploaded to server ({0})',
+  remote_file_already_uploaded: 'Already uploaded to server',
+  remote_file_downloaded_0: 'Downloaded from server ({0})',
+  remote_file_downloaded_files_0_1: 'Downloaded {0} files from server ({1})',
+  remote_file_upload_limit_exceeded: 'Files exceed the 10 MiB server upload limit.',
+  remote_file_upload_unsupported:
+    'Only regular files with safe filenames can be uploaded (no folders, symlinks, or duplicate names).',
+  remote_file_upload_missing: 'One or more source files are missing or changed during reading.',
+  remote_file_upload_conflict: 'Different file data already exists on the server for this record.',
+  remote_file_transfer_busy: 'Another server file upload or download is already in progress.',
+  remote_file_not_uploaded: 'This file has not been uploaded to the server yet.',
+  remote_file_target_exists:
+    'A file with the same name already exists in the chosen folder. Nothing was overwritten.',
+  remote_file_corrupted: 'The file data on the server is incomplete or corrupted.',
+  remote_file_download_conflict: 'Conflicting file copies exist on the server for this record.',
+  remote_file_download_limit_exceeded: 'The file on the server exceeds the 10 MiB limit.',
 } as const;
 
 export const chinese: Record<keyof typeof english, string> = {
@@ -1102,4 +1132,32 @@ export const chinese: Record<keyof typeof english, string> = {
   language_preference_is_saved_on_this_device: '语言偏好保存在此设备。',
   the_browser_remembers_language_and_appearance_preferences: '浏览器记住语言和外观偏好。',
   simplified_chinese: '简体中文',
+  upload_to_server: '上传到服务器',
+  uploaded_to_server: '已上传到服务器',
+  uploading_to_server: '正在上传到服务器…',
+  download_from_server: '从服务器下载',
+  downloading_from_server: '正在从服务器下载…',
+  checking_server_file: '正在检查服务器…',
+  not_uploaded_to_server: '尚未上传，重新检查',
+  not_uploaded_to_server_hint: '该文件尚未上传到服务器，请先在来源设备上传。',
+  server_file_upload_hint:
+    '仅限普通文件，合计不超过 {0} MiB。上传加密副本后，即使本机离线，同组设备也能下载。',
+  server_file_snapshot_hint:
+    '服务器保留上传时的副本。修改原文件或删除此记录不会更改服务器上的副本。',
+  retry_check_server_file: '重试检查服务器',
+  remote_file_uploaded_0: '已上传到服务器（{0}）',
+  remote_file_already_uploaded: '服务器已有相同文件',
+  remote_file_downloaded_0: '已从服务器下载（{0}）',
+  remote_file_downloaded_files_0_1: '已从服务器下载 {0} 个文件（{1}）',
+  remote_file_upload_limit_exceeded: '文件总大小超过 10 MiB 服务器上传限制。',
+  remote_file_upload_unsupported:
+    '仅支持上传文件名安全的普通文件（不支持文件夹、软链接或重名文件）。',
+  remote_file_upload_missing: '部分源文件缺失或在读取期间发生变化。',
+  remote_file_upload_conflict: '服务器上已存在该记录的不同文件内容，未覆盖。',
+  remote_file_transfer_busy: '另一项服务器文件上传或下载正在进行，请稍后重试。',
+  remote_file_not_uploaded: '该文件尚未上传到服务器。',
+  remote_file_target_exists: '所选文件夹中已存在同名文件，已取消保存以防覆盖。',
+  remote_file_corrupted: '服务器上的文件数据不完整或已损坏。',
+  remote_file_download_conflict: '服务器上存在该记录的冲突文件副本，已停止下载。',
+  remote_file_download_limit_exceeded: '服务器上的文件超过 10 MiB 限制。',
 };

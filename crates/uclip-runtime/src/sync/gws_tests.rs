@@ -1798,3 +1798,17 @@ fn gwscli_rejects_archive_located_only_in_a_sibling_folder() {
     assert_ne!(selected_id, existing_id);
     service.stop();
 }
+
+#[test]
+fn gwscli_file_snapshot_survives_sender_shutdown() {
+    super::cloud_tests::check_file_snapshot(
+        Arc::new(MockGwsConnector {
+            runner: MockGwsRunner::new("alice@example.com"),
+        }),
+        SyncRemoteInput::GoogleDriveGwscli {
+            folder_path: "Apps/UClip Sync".into(),
+            proxy_url: None,
+            tested_target: None,
+        },
+    );
+}

@@ -1805,3 +1805,135 @@ fn seal_divergent_clip(key: [u8; 32], clip_name: &str, original_ciphertext: &[u8
     out.extend_from_slice(&next_ct);
     out
 }
+
+#[test]
+fn file_snapshots_on_cloud_drives() {
+    let gd_server = spawn_mock_google_drive(Arc::new(Mutex::new(MockDriveState::new(
+        "test-google",
+        "perm-1",
+    ))));
+    let od_server = spawn_mock_onedrive(Arc::new(Mutex::new(MockGraphState::new(
+        "test-one", "drive-A", "root-A",
+    ))));
+    let connector = Arc::new(TestCloudConnector {
+        google_api: Some((
+            gd_server.base_url("/drive/v3/"),
+            gd_server.base_url("/upload/drive/v3/"),
+        )),
+        onedrive_api: Some(od_server.base_url("/v1.0/")),
+    });
+    for remote in [
+        SyncRemoteInput::GoogleDrive {
+            access_token: Some("test-google".into()),
+            proxy_url: None,
+        },
+        SyncRemoteInput::OneDrive {
+            access_token: Some("test-one".into()),
+            proxy_url: None,
+        },
+    ] {
+        check_file_snapshot(connector.clone(), remote);
+    }
+}
+
+pub(super) fn check_file_snapshot(connector: Arc<dyn CloudConnector>, remote: SyncRemoteInput) {
+    let device = |join| {
+        let dir = tempfile::tempdir().unwrap();
+        let core = block(CoreService::open(dir.path().join("db.sqlite3"))).unwrap();
+        let sync = SyncService::open_for_test(
+            core.clone(),
+            dir.path(),
+            true,
+            connector.clone(),
+            Arc::new(MemoryCredentialStore::new()),
+        )
+        .unwrap();
+        sync.update(join).unwrap();
+        sync.update(UpdateSync::Lan { enabled: false }).unwrap();
+        (dir, core, sync)
+    };
+    let (dir, a, sender) = device(UpdateSync::Create);
+    let (target, b, receiver) = device(UpdateSync::Join {
+        code: sender.pairing_code().unwrap(),
+    });
+    let path = dir.path().join("sample.bin");
+    let data = vec![0x73; 360 * 1024];
+    std::fs::write(&path, &data).unwrap();
+    let clip = block(a.create_clip_version(
+        ClipPayload::Files(vec![path.to_str().unwrap().into()]),
+        None,
+    ))
+    .unwrap();
+    // Only the reference is synchronized during a normal round.
+    for sync in [&sender, &receiver] {
+        sync.update(UpdateSync::Remote {
+            remote: Some(remote.clone()),
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = sync.live_status().unwrap();
+            if status.remote_synced_records == Some(1) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "sync failed: {:?}",
+                status.remote_error
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+    let status = receiver.remote_file_status(clip.clone()).unwrap();
+    assert_eq!(status.role, uclip_core::RemoteFileRole::Receiver);
+    assert!(!status.uploaded);
+    assert!(matches!(
+        receiver.download_remote_file(clip.clone()),
+        Err(e) if e.code == ErrorCode::MissingFile
+    ));
+    assert!(matches!(
+        receiver.upload_remote_file(clip.clone()),
+        Err(e) if e.code == ErrorCode::Restricted
+    ));
+    let sent = sender.upload_remote_file(clip.clone()).unwrap();
+    assert_eq!(sent.total_bytes, data.len() as u64);
+    assert_eq!(sent.state, uclip_core::RemoteFileUploadState::Uploaded);
+    let retry = sender.upload_remote_file(clip.clone()).unwrap();
+    assert_eq!(
+        retry.state,
+        uclip_core::RemoteFileUploadState::AlreadyUploaded
+    );
+    std::fs::write(&path, b"changed after upload").unwrap();
+    assert!(matches!(
+        sender.upload_remote_file(clip.clone()),
+        Err(e) if e.code == ErrorCode::SyncConflict
+    ));
+    sender.stop();
+    block(a.shutdown()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    // Source offline and original removed. No LAN or shared filesystem is needed.
+    assert!(receiver.remote_file_status(clip.clone()).unwrap().uploaded);
+    let files = receiver.download_remote_file(clip.clone()).unwrap();
+    assert!(matches!(
+        receiver.download_remote_file(clip.clone()),
+        Err(e) if e.code == ErrorCode::Busy
+    ));
+    assert_eq!(files.single_file_name(), Some("sample.bin"));
+    let dest = target.path().join("received.bin");
+    files.save_single(&dest).unwrap();
+    assert_eq!(std::fs::read(dest).unwrap(), data);
+    drop(files);
+    receiver
+        .update(UpdateSync::Remote { remote: None })
+        .unwrap();
+    assert_eq!(
+        receiver.remote_file_status(clip.clone()).unwrap().role,
+        uclip_core::RemoteFileRole::Unavailable
+    );
+    assert!(matches!(
+        receiver.download_remote_file(clip),
+        Err(e) if e.code == ErrorCode::Restricted
+    ));
+    receiver.stop();
+    block(b.shutdown()).unwrap();
+}

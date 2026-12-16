@@ -19,7 +19,8 @@ pub use history::{
 pub use keyboard::*;
 pub use replica::{
     replica_paste_time_ceiling, validate_replica_paste_order, FileReplacement, FileTicket,
-    ReplicaBody, ReplicaEntry, ReplicaId, ReplicaPasteOrder, ReplicaStamp, ReplicaType,
+    RemoteFileRecord, ReplicaBody, ReplicaEntry, ReplicaId, ReplicaPasteOrder, ReplicaStamp,
+    ReplicaType,
 };
 pub use service::CoreService;
 pub use storage::{Storage, SCHEMA_VERSION};

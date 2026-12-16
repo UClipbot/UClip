@@ -13,11 +13,13 @@ mod lan;
 mod one_drive;
 mod pairing;
 mod qr;
+mod remote_files;
 mod sftp;
 mod transport;
 mod wire;
 
 pub use qr::is_sync_qr;
+pub use remote_files::DownloadedRemoteFiles;
 
 use std::{
     fs,
@@ -1593,6 +1595,7 @@ pub struct SyncService {
     pairing_offer: Arc<Mutex<Option<pairing::Offer>>>,
     preparing_join: Arc<Mutex<()>>,
     transfer: Arc<AtomicBool>,
+    remote_file_transfer: Arc<AtomicBool>,
     _lock: Arc<fs::File>,
 }
 
@@ -1738,6 +1741,7 @@ impl SyncService {
             pairing_offer: Arc::new(Mutex::new(None)),
             preparing_join: Arc::new(Mutex::new(())),
             transfer: Arc::new(AtomicBool::new(false)),
+            remote_file_transfer: Arc::new(AtomicBool::new(false)),
             _lock: lock.into(),
         })
     }

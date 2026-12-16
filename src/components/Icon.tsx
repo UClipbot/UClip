@@ -35,7 +35,9 @@ export type IconName =
   | 'shield'
   | 'external'
   | 'note'
-  | 'sync';
+  | 'sync'
+  | 'upload'
+  | 'download';
 const paths: Record<IconName, React.ReactNode> = {
   minimize: <path d="M5 12h14" />,
   maximize: <rect x="5" y="5" width="14" height="14" rx="1" />,
@@ -192,6 +194,8 @@ const paths: Record<IconName, React.ReactNode> = {
       <path d="M18.4 15A8 8 0 0 1 5 16l-1-4" />
     </>
   ),
+  upload: <path d="M12 16V4m-5 5 5-5 5 5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />,
+  download: <path d="M12 4v12m-5-5 5 5 5-5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />,
 };
 export function Icon({
   name,

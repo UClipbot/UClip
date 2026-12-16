@@ -318,6 +318,22 @@ impl CoreService {
         self.operation(move |s| s.replica_grant(&token)).await
     }
 
+    pub async fn inspect_remote_file(
+        &self,
+        clip: crate::ClipVersion,
+    ) -> Result<crate::RemoteFileRecord, AppError> {
+        self.history_read_only(move |conn| Storage::inspect_remote_file_on(conn, &clip))
+            .await
+    }
+
+    pub async fn ensure_local_file_ticket(
+        &self,
+        clip: crate::ClipVersion,
+    ) -> Result<(crate::FileTicket, Vec<String>), AppError> {
+        self.operation(move |s| s.ensure_local_file_ticket(&clip))
+            .await
+    }
+
     pub async fn capture_policy(&self) -> Result<crate::CapturePolicy, AppError> {
         self.read_only(crate::history::read_capture_policy).await
     }

@@ -932,7 +932,11 @@ impl GwsDrive {
                     let Some(name) = item.title else {
                         continue;
                     };
-                    if !area.matches(&name) {
+                    let matches = match logical_name {
+                        Some(_) => area.matches_lookup(&name),
+                        None => area.matches(&name),
+                    };
+                    if !matches {
                         continue;
                     }
                     if let Some(expected) = logical_name {
@@ -992,7 +996,7 @@ impl GwsDrive {
         {
             return Ok(files);
         }
-        if self.area_listed(area).load(Ordering::Acquire) {
+        if self.area_listed(area).load(Ordering::Acquire) && area.matches(name) {
             return Ok(Vec::new());
         }
         let mut queried = self.query_files(area, Some(name), stop)?;

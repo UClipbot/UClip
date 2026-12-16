@@ -74,12 +74,25 @@ try {
       await page.screenshot({ path: `docs/previews/languages/en-${theme}-${width}.png` });
       await page.locator('.modal-heading .icon-button').click();
       await page.getByRole('button', { name: 'More options', exact: true }).click();
-      assert.equal(
-        await page.evaluate(() => {
-          const r = document.querySelector('.action-menu').getBoundingClientRect();
-          return r.left >= 0 && r.right <= innerWidth;
+      assert.deepEqual(
+        await page.evaluate(async () => {
+          const waitLayout = () =>
+            new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const inViewport = (r) =>
+            r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight;
+          const menu = document.querySelector('.action-menu');
+          await waitLayout();
+          const before = menu.getBoundingClientRect();
+          menu.append(menu.querySelector('button').cloneNode(true));
+          await waitLayout();
+          const after = menu.getBoundingClientRect();
+          return {
+            initialInViewport: inViewport(before),
+            grew: after.height > before.height,
+            grownInViewport: inViewport(after),
+          };
         }),
-        true,
+        { initialInViewport: true, grew: true, grownInViewport: true },
       );
       await page.keyboard.press('Escape');
     }

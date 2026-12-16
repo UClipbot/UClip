@@ -37,6 +37,7 @@ pub async fn sync_history_usage(
 
 #[tauri::command]
 pub async fn update_sync(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     request: uclip_core::UpdateSync,
 ) -> Result<uclip_core::SyncStatus, AppError> {
@@ -54,9 +55,11 @@ pub async fn update_sync(
         ));
     }
     let sync = state.sync.as_ref().map_err(Clone::clone)?.clone();
-    tauri::async_runtime::spawn_blocking(move || sync.update(request))
+    let status = tauri::async_runtime::spawn_blocking(move || sync.update(request))
         .await
-        .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?
+        .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))??;
+    let _ = app.emit("sync-changed", ());
+    Ok(status)
 }
 
 #[tauri::command]
@@ -87,6 +90,62 @@ pub async fn prepare_sync_join(
     tauri::async_runtime::spawn_blocking(move || sync.prepare_join(&code))
         .await
         .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?
+}
+
+#[tauri::command]
+pub async fn remote_file_status(
+    state: State<'_, AppState>,
+    clip: uclip_core::ClipVersion,
+) -> Result<uclip_core::RemoteFileStatus, AppError> {
+    static STATUS_BUDGET: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _permit = STATUS_BUDGET
+        .acquire()
+        .await
+        .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?;
+    let sync = state.sync.as_ref().map_err(Clone::clone)?.clone();
+    tauri::async_runtime::spawn_blocking(move || sync.remote_file_status(clip))
+        .await
+        .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?
+}
+
+#[tauri::command]
+pub async fn upload_remote_file(
+    state: State<'_, AppState>,
+    clip: uclip_core::ClipVersion,
+) -> Result<uclip_core::RemoteFileUploadResult, AppError> {
+    let sync = state.sync.as_ref().map_err(Clone::clone)?.clone();
+    tauri::async_runtime::spawn_blocking(move || sync.upload_remote_file(clip))
+        .await
+        .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?
+}
+
+#[tauri::command]
+pub async fn download_remote_file(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    clip: uclip_core::ClipVersion,
+) -> Result<uclip_core::RemoteFileDownloadResult, AppError> {
+    let sync = state.sync.as_ref().map_err(Clone::clone)?.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let downloaded = sync.download_remote_file(clip)?;
+        let dialog = rfd::FileDialog::new().set_parent(&window);
+        let single = downloaded.single_file_name();
+        let path = match single {
+            Some(name) => dialog.set_file_name(name).save_file(),
+            None => dialog.pick_folder(),
+        };
+        match path {
+            Some(path) if single.is_some() => downloaded.save_single(&path),
+            Some(path) => downloaded.save_to_directory(&path),
+            None => Ok(uclip_core::RemoteFileDownloadResult {
+                cancelled: true,
+                file_count: 0,
+                total_bytes: 0,
+            }),
+        }
+    })
+    .await
+    .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?
 }
 
 #[tauri::command]
