@@ -104,12 +104,13 @@ fn configure_webkit(saved: Option<bool>) -> bool {
 
     const DISABLE_COMPOSITING: &str = "WEBKIT_DISABLE_COMPOSITING_MODE";
     const CPU_PAINTING: &str = "WEBKIT_SKIA_ENABLE_CPU_RENDERING";
+    let wayland = crate::desktop::wayland();
     let enabled = saved.unwrap_or_else(|| {
         if let Some(value) = env::var_os(DISABLE_COMPOSITING) {
             return value == "0";
         }
         // NVIDIA GPU painting can leak fence descriptors until the renderer stalls.
-        let nvidia_x11 = !crate::desktop::wayland()
+        let nvidia_x11 = !wayland
             && env::var_os("DISPLAY").is_some_and(|display| !display.is_empty())
             && Path::new("/sys/module/nvidia").is_dir();
         !nvidia_x11
@@ -117,9 +118,15 @@ fn configure_webkit(saved: Option<bool>) -> bool {
     if !enabled {
         env::remove_var("WEBKIT_FORCE_COMPOSITING_MODE");
         env::set_var(DISABLE_COMPOSITING, "1");
-        env::set_var(CPU_PAINTING, "1");
     } else if saved == Some(true) {
         env::remove_var(DISABLE_COMPOSITING);
+    }
+    // On Wayland, WebKitGTK 2.52 can leave holes in the list and duplicate
+    // borders in hover previews. Default to CPU painting while keeping
+    // accelerated compositing and respecting explicit Skia overrides.
+    if !enabled || (wayland && env::var_os(CPU_PAINTING).is_none()) {
+        env::set_var(CPU_PAINTING, "1");
+    } else if !wayland && saved == Some(true) {
         env::remove_var(CPU_PAINTING);
     }
     enabled

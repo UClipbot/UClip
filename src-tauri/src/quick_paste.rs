@@ -70,6 +70,10 @@ fn target_lost() -> AppError {
 }
 
 impl QuickPasteState {
+    pub(crate) fn has_session(&self) -> Result<bool, AppError> {
+        Ok(self.session.lock().map_err(|_| unavailable())?.is_some())
+    }
+
     pub fn binding(&self) -> Option<Shortcut> {
         let settings = self.settings.lock().ok()?;
         desktop::parse_shortcut(settings.as_ref()?.preferences.shortcut.as_deref()?).ok()

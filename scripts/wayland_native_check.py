@@ -4,6 +4,7 @@ from pathlib import Path
 import select
 import subprocess
 import time
+import uuid
 
 
 def run(invoke, wait_for, env, directory, fixture, cli):
@@ -102,7 +103,8 @@ def run(invoke, wait_for, env, directory, fixture, cli):
 def paste(invoke, current, switch, wait_for, env, fixture, binary):
     assert env.get('UCLIP_PRIVATE_WAYLAND') == '1' and not env.get('DISPLAY')
     text = 'UClip-Wayland-6793'
-    assert invoke('create_text', {'text': text})['ok']
+    created = invoke('create_text', {'text': text})
+    assert created['ok'], created
     editor = subprocess.Popen([fixture, 'editor', 'text'], env=env, stdout=subprocess.PIPE)
     try:
         time.sleep(.65)
@@ -111,6 +113,13 @@ def paste(invoke, current, switch, wait_for, env, fixture, binary):
         view = wait_for(lambda: (v := current('quick_paste_snapshot')['value'])
                         and not v['loading'] and v, 'panel slots')
         assert not view['copyOnly'] and view['items'][0]['text'] == text, view
+        # A pending main-window hover must not take focus from Quick Paste.
+        late = invoke('show_hover_preview', {'request': {
+            'id': created['value'], 'token': str(uuid.uuid4()), 'kind': 'text', 'source': 'UClip',
+            'savedAt': '1764000000000', 'size': None,
+            'anchor': {'x': 30, 'y': 88, 'width': 180, 'height': 24},
+        }})
+        assert late == {'ok': True, 'value': False}, late
         result = current('select_quick_paste', {'token': view['token'], 'slot': 0})
         assert result['ok'] and result['value']['pasteRequested'], result
         assert select.select([editor.stdout], [], [], 4)[0], 'no text in external editor'

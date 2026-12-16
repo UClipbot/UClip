@@ -1,4 +1,5 @@
 //! One reusable, read-only preview window. Events carry hints, never clipboard content.
+use crate::quick_paste::QuickPasteState;
 use std::{collections::VecDeque, sync::Mutex, time::Duration};
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, Window, WindowEvent};
 use uclip_core::{AppError, ErrorCode, HoverPreviewRequest};
@@ -140,6 +141,12 @@ pub async fn show(
         .lock()
         .map_err(|_| unavailable())?
         .dismiss_generation;
+    // On Wayland the main window can stay visible behind Quick Paste. Reject
+    // delayed hovers before building a preview. A later Quick Paste activation
+    // already invalidates in-flight requests via dismiss_generation.
+    if crate::desktop::wayland() && app.state::<QuickPasteState>().has_session()? {
+        return Ok(false);
+    }
     // Construction remains async and serialized. Visibility and request changes run together on the UI thread.
     static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _opening = OPENING.lock().await;
