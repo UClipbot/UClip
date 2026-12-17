@@ -108,6 +108,18 @@ On Linux, install the `.deb` or `.rpm` with your package manager. To run the App
 - **Search bar visibility**: Search and filters are visible by default and can be toggled in **Settings → Appearance**.
 - **Single instance**: Launching UClip again focuses the running window. A development build (`npm run tauri:dev`) can run alongside an installed release. On Linux, single-instance detection requires a session D-Bus.
 
+### AI Assistant
+
+In the desktop app, open **Settings → AI** and choose a model with tool calling from an OpenAI-compatible service or a local Ollama instance. Enter the base URL and model name, test the connection, then enable the assistant and save. OpenAI-compatible services require an API key. UClip keeps it in process memory only, so enter it again after a restart or endpoint change. The connection test uses sample text.
+
+Click the robot beside Search in the bottom toolbar. Type in the search area and press **Enter** to submit, **Shift+Enter** for a new line or **Esc** to return to your previous search. For each independent request, the model chooses whether to answer directly or use a history tool.
+
+- **Process text.** Select a text record, click **Attach selected text**, then ask for a translation. The service receives your prompt and the full attached text. Copy the answer or save it as a new record subject to your normal sync settings.
+- **Find records.** Try “Find images copied from Firefox yesterday.” The model can combine literal content or note matches, type, source app, collection name, pinned state and local dates. The search covers all active history. Matches stay on your device.
+- **Move matches to Trash.** Try “Delete text records containing ‘temporary’.” Keywords match text or file paths by default. You can also specify notes alone or both content and notes. Review the filters and items before confirming. Each batch can contain up to 100 unpinned records. Submit again if history changes or the five-minute preview expires.
+
+AI is off by default. Normal capture and search do not call a model. Check that you trust the configured service before sending prompts or attaching text.
+
 ## Encrypted Sync
 
 Keep history synchronized across devices without a central UClip account. LAN sync and remote storage run independently and can be combined.

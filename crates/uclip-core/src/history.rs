@@ -22,6 +22,88 @@ pub struct QuickPasteSlot {
     pub item: crate::QuickPasteItem,
 }
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryMatchField {
+    #[default]
+    Any,
+    Content,
+    Note,
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct HistoryFilter {
+    pub query: String,
+    pub field: HistoryMatchField,
+    pub kind: Option<ClipKind>,
+    pub source: Option<String>,
+    pub from_ms: Option<i64>,
+    pub before_ms: Option<i64>,
+    pub pinned: Option<bool>,
+    pub collection: Option<String>,
+}
+
+struct HistoryWindowSpec {
+    query: String,
+    // Ordinary search also matches generated image labels. Structured filters
+    // only operate on stored text, file paths and notes.
+    field: Option<HistoryMatchField>,
+    regex: bool,
+    kind: Option<ClipKind>,
+    pinned: Option<bool>,
+    collection_id: Option<String>,
+    collection_name: Option<String>,
+    source: Option<String>,
+    from_ms: Option<i64>,
+    before_ms: Option<i64>,
+    offset: u32,
+    expected_revision: Option<String>,
+}
+
+impl HistoryWindowSpec {
+    fn from_query(query: HistoryQuery) -> Self {
+        Self {
+            query: query.query,
+            field: None,
+            regex: query.regex,
+            kind: query.kind,
+            pinned: query.pinned_only.then_some(true),
+            collection_id: query.collection_id,
+            collection_name: None,
+            source: None,
+            from_ms: None,
+            before_ms: None,
+            offset: query.offset,
+            expected_revision: query.expected_revision,
+        }
+    }
+
+    fn from_filter(filter: HistoryFilter) -> Self {
+        Self {
+            query: filter.query,
+            field: Some(filter.field),
+            regex: false,
+            kind: filter.kind,
+            pinned: filter.pinned,
+            collection_id: None,
+            collection_name: filter.collection,
+            source: filter.source,
+            from_ms: filter.from_ms,
+            before_ms: filter.before_ms,
+            offset: 0,
+            expected_revision: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ClipDeletionPolicy {
+    max_items: u32,
+    enrolled: bool,
+    allow_pinned: bool,
+    allow_eviction: bool,
+}
+
 pub const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_IMAGE_PIXELS: u64 = 8_388_608;
 pub const MAX_HISTORY_ITEMS_PER_TAB: u32 = 30_000;
@@ -380,7 +462,38 @@ impl Storage {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let snapshot = connection.unchecked_transaction()?;
-        Self::history_in_snapshot_on(&snapshot, query, trash, count, None, || true)
+        Self::history_in_snapshot_on(
+            &snapshot,
+            HistoryWindowSpec::from_query(query),
+            trash,
+            count,
+            None,
+            || true,
+        )
+    }
+
+    pub fn filter_history(
+        &self,
+        filter: HistoryFilter,
+        limit: u32,
+    ) -> Result<HistoryPage, AppError> {
+        Self::filter_history_on(&self.connection, filter, limit)
+    }
+
+    pub(crate) fn filter_history_on(
+        connection: &rusqlite::Connection,
+        filter: HistoryFilter,
+        limit: u32,
+    ) -> Result<HistoryPage, AppError> {
+        let snapshot = connection.unchecked_transaction()?;
+        Self::history_in_snapshot_on(
+            &snapshot,
+            HistoryWindowSpec::from_filter(filter),
+            false,
+            Some(limit),
+            None,
+            || true,
+        )
     }
 
     /// Read a cancellable window and optionally publish an ordered prefix for the first page.
@@ -418,7 +531,7 @@ impl Storage {
         let snapshot = connection.unchecked_transaction()?;
         Self::history_in_snapshot_on(
             &snapshot,
-            query,
+            HistoryWindowSpec::from_query(query),
             trash,
             count,
             on_first_page.map(|publish| Box::new(publish) as Box<dyn FnOnce(HistoryPage)>),
@@ -432,8 +545,14 @@ impl Storage {
         count: u32,
     ) -> Result<Vec<(HistoryItem, ClipPayload)>, AppError> {
         let snapshot = self.connection.unchecked_transaction()?;
-        let page =
-            Self::history_in_snapshot_on(&snapshot, query, false, Some(count), None, || true)?;
+        let page = Self::history_in_snapshot_on(
+            &snapshot,
+            HistoryWindowSpec::from_query(query),
+            false,
+            Some(count),
+            None,
+            || true,
+        )?;
         let mut remaining = MAX_FULL_HISTORY_RESPONSE_BYTES;
         page.items
             .into_iter()
@@ -456,14 +575,17 @@ impl Storage {
 
     fn history_in_snapshot_on(
         connection: &rusqlite::Connection,
-        query: HistoryQuery,
+        spec: HistoryWindowSpec,
         trash: bool,
         count: Option<u32>,
         mut on_first_page: Option<Box<dyn FnOnce(HistoryPage) + '_>>,
         is_current: impl Fn() -> bool,
     ) -> Result<HistoryPage, AppError> {
         if count.is_some_and(|count| !(1..=1000).contains(&count))
-            || (trash && (query.pinned_only || query.collection_id.is_some()))
+            || (trash
+                && (spec.pinned.is_some()
+                    || spec.collection_id.is_some()
+                    || spec.collection_name.is_some()))
         {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
@@ -473,7 +595,7 @@ impl Storage {
         let limit = count.map_or(PAGE_SIZE, |count| count as usize);
         let started = std::time::Instant::now();
         let revision = read_history_revision(connection)?;
-        if query
+        if spec
             .expected_revision
             .as_ref()
             .is_some_and(|v| *v != revision)
@@ -486,7 +608,7 @@ impl Storage {
         } else {
             MAX_HISTORY_ITEMS
         };
-        if query.offset > max_offset {
+        if spec.offset > max_offset {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let order = if synchronized {
@@ -494,11 +616,17 @@ impl Storage {
         } else {
             LOCAL_HISTORY_ORDER
         };
-        let matcher = (!query.query.is_empty())
-            .then(|| pattern(&query.query, !query.regex))
+        let matcher = (!spec.query.is_empty())
+            .then(|| pattern(&spec.query, !spec.regex))
+            .transpose()?;
+        let source_matcher = spec
+            .source
+            .as_deref()
+            .filter(|source| !source.is_empty())
+            .map(|source| pattern(source, true))
             .transpose()?;
         let preview_matcher = matcher.as_ref().and_then(|regex| {
-            if !query.regex {
+            if !spec.regex {
                 return Some((regex, false));
             }
             let hir = regex_syntax::Parser::new().parse(regex.as_str()).ok()?;
@@ -511,27 +639,57 @@ impl Storage {
         }
         let mut filter = String::from("deleted=?");
         let mut values = vec![Value::Integer(i64::from(trash))];
-        if query.pinned_only {
-            filter.push_str(" AND pinned=1");
+        if let Some(pinned) = spec.pinned {
+            filter.push_str(" AND pinned=?");
+            values.push(Value::Integer(i64::from(pinned)));
         }
-        if let Some(id) = &query.collection_id {
+        if let Some(id) = &spec.collection_id {
             crate::collections::ensure_collection(connection, id)?;
             filter.push_str(" AND collection=?");
             values.push(Value::Text(id.clone()));
+        } else if let Some(name) = &spec.collection_name {
+            let collection_id: Option<String> = connection
+                .query_row(
+                    "SELECT id FROM collections WHERE deleted=0 AND name=?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(id) = collection_id else {
+                return Ok(HistoryPage {
+                    items: Vec::new(),
+                    total: 0,
+                    revision,
+                });
+            };
+            filter.push_str(" AND collection=?");
+            values.push(Value::Text(id));
         }
-        if let Some(kind) = query.kind {
+        if let Some(kind) = spec.kind {
             filter.push_str(" AND kind=?");
             values.push(Value::Text(kind_name(kind).into()));
         }
+        if let Some(from_ms) = spec.from_ms {
+            filter.push_str(" AND captured_at>=?");
+            values.push(Value::Integer(from_ms));
+        }
+        if let Some(before_ms) = spec.before_ms {
+            filter.push_str(" AND captured_at<?");
+            values.push(Value::Integer(before_ms));
+        }
+        if source_matcher.is_some() {
+            filter.push_str(" AND source_app IS NOT NULL");
+        }
+        let row_filtered = matcher.is_some() || source_matcher.is_some();
         let mut total = 0;
-        let paging = if matcher.is_none() {
+        let paging = if !row_filtered {
             total = connection.query_row(
                 &format!("SELECT count(*) FROM clips WHERE {filter}"),
                 params_from_iter(&values),
                 |row| row.get(0),
             )?;
             values.push(Value::Integer(limit as i64));
-            values.push(Value::Integer(i64::from(query.offset)));
+            values.push(Value::Integer(i64::from(spec.offset)));
             "LIMIT ? OFFSET ?"
         } else {
             ""
@@ -554,7 +712,6 @@ impl Storage {
         let mut items = vec![];
         let mut original_position = 0;
         while let Some(row) = rows.next()? {
-            original_position += 1;
             if !is_current() {
                 return Err(AppError::new(ErrorCode::Conflict));
             }
@@ -562,6 +719,16 @@ impl Storage {
             if elapsed > std::time::Duration::from_secs(2) {
                 return Err(AppError::new(ErrorCode::QueryTimeout));
             }
+            if let Some(regex) = source_matcher.as_ref() {
+                let matches_source = row
+                    .get_ref(12)?
+                    .as_str()
+                    .is_ok_and(|app| regex.is_match(app));
+                if !matches_source {
+                    continue;
+                }
+            }
+            original_position += 1;
             if on_first_page.is_some()
                 && !items.is_empty()
                 && (items.len() == limit || elapsed >= std::time::Duration::from_millis(30))
@@ -573,6 +740,10 @@ impl Storage {
                         revision: revision.clone(),
                     });
                 }
+            }
+            if row_filtered && matcher.is_none() && (total < spec.offset || items.len() >= limit) {
+                total += 1;
+                continue;
             }
             let kind = parse_kind(&row.get::<_, String>(1)?)?;
             let bytes = row
@@ -594,15 +765,20 @@ impl Storage {
                 _ => Cow::Borrowed(text),
             };
             let note: Option<String> = row.get(13)?;
-            let matches_content = matcher
-                .as_ref()
-                .is_some_and(|regex| regex.is_match(&searchable));
+            let matches_content = spec.field != Some(HistoryMatchField::Note)
+                && (kind != ClipKind::Image || spec.field.is_none())
+                && matcher
+                    .as_ref()
+                    .is_some_and(|regex| regex.is_match(&searchable));
+            let searchable_note = note
+                .as_deref()
+                .filter(|_| spec.field != Some(HistoryMatchField::Content));
             if matcher.as_ref().is_some_and(|regex| {
-                !matches_content && !note.as_deref().is_some_and(|note| regex.is_match(note))
+                !matches_content && !searchable_note.is_some_and(|note| regex.is_match(note))
             }) {
                 continue;
             }
-            if matcher.is_none() || (total >= query.offset && items.len() < limit) {
+            if !row_filtered || (total >= spec.offset && items.len() < limit) {
                 let preview: String = if let Some(paths) = paths {
                     paths
                         .iter()
@@ -633,7 +809,7 @@ impl Storage {
                             .then(|| search_preview(regex, &searchable, keep_scanning))
                             .flatten()
                             .or_else(|| {
-                                note.as_deref()
+                                searchable_note
                                     .and_then(|note| search_preview(regex, note, keep_scanning))
                             });
                         if can_match_empty {
@@ -662,7 +838,7 @@ impl Storage {
                     revision: row.get::<_, i64>(8)?.to_string(),
                 });
             }
-            if matcher.is_some() {
+            if row_filtered {
                 total += 1;
             }
         }
@@ -792,10 +968,10 @@ impl Storage {
     }
 
     pub fn read_quick_paste_slot(&self, id: &str, revision: &str) -> Result<ClipPayload, AppError> {
-        Self::read_quick_paste_slot_on(&self.connection, id, revision)
+        Self::read_clip_version_on(&self.connection, id, revision)
     }
 
-    pub(crate) fn read_quick_paste_slot_on(
+    pub(crate) fn read_clip_version_on(
         connection: &rusqlite::Connection,
         id: &str,
         revision: &str,
@@ -1127,14 +1303,19 @@ impl Storage {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let policy = read_capture_policy(&tx)?;
         let enrolled = crate::replica::enrolled(&tx)?;
+        let deletion_policy = ClipDeletionPolicy {
+            max_items: policy.max_items,
+            enrolled,
+            allow_pinned: true,
+            allow_eviction: true,
+        };
         let mut tracker = LocalDeletionTracker::default();
         let (changed, _) = Self::set_clip_deletion(
             &tx,
             id,
             expected_revision,
             deleted,
-            policy.max_items,
-            enrolled,
+            deletion_policy,
             &mut tracker,
         )?;
         tx.commit()?;
@@ -1153,6 +1334,12 @@ impl Storage {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let policy = read_capture_policy(&tx)?;
         let enrolled = crate::replica::enrolled(&tx)?;
+        let deletion_policy = ClipDeletionPolicy {
+            max_items: policy.max_items,
+            enrolled,
+            allow_pinned: true,
+            allow_eviction: true,
+        };
         let mut tracker = LocalDeletionTracker::default();
         let mut completed = Vec::with_capacity(requests.len());
         let mut failure = None;
@@ -1164,8 +1351,7 @@ impl Storage {
                 request.id,
                 Some(&request.expected_revision),
                 request.deleted,
-                policy.max_items,
-                enrolled,
+                deletion_policy,
                 &mut tracker,
             ) {
                 Ok((changed, update)) => {
@@ -1186,29 +1372,89 @@ impl Storage {
         Ok(ClipDeletionBatch { completed, failure })
     }
 
+    /// Apply exactly one reviewed snapshot, without partial commits or eviction of unrelated records.
+    pub fn trash_previewed(
+        &mut self,
+        expected_revision: String,
+        clips: Vec<ClipVersion>,
+    ) -> Result<u32, AppError> {
+        let expected_revision = mutation_revision(&expected_revision)?;
+        if clips.is_empty() || clips.len() > 100 {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        {
+            let mut seen = std::collections::HashSet::with_capacity(clips.len());
+            for clip in &clips {
+                if uuid::Uuid::parse_str(&clip.id).is_err() || !seen.insert(clip.id.as_str()) {
+                    return Err(AppError::new(ErrorCode::InvalidInput));
+                }
+                mutation_revision(&clip.expected_revision)?;
+            }
+        }
+        if expected_revision.checked_add(clips.len() as i64).is_none() {
+            return Err(AppError::new(ErrorCode::LimitExceeded));
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if history_revision_number(&tx)? != expected_revision {
+            return Err(AppError::new(ErrorCode::Conflict));
+        }
+        let policy = read_capture_policy(&tx)?;
+        let enrolled = crate::replica::enrolled(&tx)?;
+        let deletion_policy = ClipDeletionPolicy {
+            max_items: policy.max_items,
+            enrolled,
+            allow_pinned: false,
+            allow_eviction: false,
+        };
+        let mut tracker = LocalDeletionTracker::default();
+        let count = clips.len() as u32;
+        for clip in clips {
+            let (_, update) = Self::set_clip_deletion(
+                &tx,
+                clip.id,
+                Some(&clip.expected_revision),
+                true,
+                deletion_policy,
+                &mut tracker,
+            )?;
+            if let Some(update) = update {
+                tracker.apply(update);
+            }
+        }
+        if enrolled && trash_count(&tx)? > MAX_TRASH_ITEMS {
+            return Err(AppError::new(ErrorCode::LimitExceeded));
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
     fn set_clip_deletion(
         tx: &Connection,
         id: String,
         expected_revision: Option<&str>,
         target_deleted: bool,
-        max_items: u32,
-        enrolled: bool,
+        policy: ClipDeletionPolicy,
         tracker: &mut LocalDeletionTracker,
     ) -> Result<(ClipDeletionSnapshot, Option<LocalDeletionUpdate>), AppError> {
         if uuid::Uuid::parse_str(&id).is_err() {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let expected_revision = expected_revision.map(mutation_revision).transpose()?;
-        let current: Option<(i64, bool, Option<String>)> = tx
-            .prepare_cached("SELECT revision,deleted,collection FROM clips WHERE id=?1")?
-            .query_row([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        let current: Option<(i64, bool, bool, Option<String>)> = tx
+            .prepare_cached("SELECT revision,deleted,pinned,collection FROM clips WHERE id=?1")?
+            .query_row([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .optional()?;
-        let (revision, deleted, old_collection) =
+        let (revision, deleted, pinned, old_collection) =
             current.ok_or_else(|| AppError::new(ErrorCode::NotFound))?;
         if expected_revision.is_some_and(|expected| expected != revision)
             || deleted == target_deleted
         {
             return Err(AppError::new(ErrorCode::Conflict));
+        }
+        if !policy.allow_pinned && pinned {
+            return Err(AppError::new(ErrorCode::Restricted));
         }
         let next_collection = if !target_deleted {
             match &old_collection {
@@ -1225,11 +1471,12 @@ impl Storage {
         } else {
             old_collection.clone()
         };
-        let replica_delta = enrolled
+        let replica_delta = policy
+            .enrolled
             .then(|| crate::replica::clip_deletion_capacity_delta(tx, &id))
             .transpose()?;
         // Pre-populate cached local counts before UPDATE so a rolled-back savepoint never leaves stale counts.
-        let local_before = if !enrolled {
+        let local_before = if !policy.enrolled {
             let trash = tracker.trash_count(tx)?;
             let unclassified = tracker.active_count(tx, None)?;
             let target_active = if !target_deleted {
@@ -1262,7 +1509,7 @@ impl Storage {
                 local_before.expect("local counts loaded when not enrolled");
             if let Some(active) = target_active {
                 // Undo must never evict another active record to make room.
-                if active >= max_items {
+                if active >= policy.max_items {
                     return Err(AppError::new(ErrorCode::LimitExceeded));
                 }
             }
@@ -1280,6 +1527,9 @@ impl Storage {
             // Keep the record just changed so a successful delete always starts undoable.
             let trash_excess = next_trash.saturating_sub(MAX_TRASH_ITEMS);
             if trash_excess > 0 {
+                if !policy.allow_eviction {
+                    return Err(AppError::new(ErrorCode::LimitExceeded));
+                }
                 let removed = tx
                     .prepare_cached(
                         "DELETE FROM clips WHERE id IN (
@@ -1293,8 +1543,11 @@ impl Storage {
                 }
                 next_trash -= removed as u32;
             }
-            let excess = next_unclassified.saturating_sub(max_items);
+            let excess = next_unclassified.saturating_sub(policy.max_items);
             if excess > 0 {
+                if !policy.allow_eviction {
+                    return Err(AppError::new(ErrorCode::LimitExceeded));
+                }
                 let removed = tx
                     .prepare_cached(
                         "DELETE FROM clips WHERE id IN (
@@ -2292,5 +2545,603 @@ mod disk_tests {
             .unwrap();
         let id = storage.capture(payload.clone()).unwrap().unwrap();
         assert_eq!(storage.read_clip(&id).unwrap(), payload);
+    }
+
+    #[test]
+    fn filter_history_applies_all_predicates_limits_and_excludes_trash() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut storage = Storage::open(&directory.path().join("filter.sqlite3")).unwrap();
+        let work = storage
+            .create_collection(crate::CreateCollection {
+                name: "Work".into(),
+            })
+            .unwrap();
+        let notes = storage
+            .create_collection(crate::CreateCollection {
+                name: "Notes".into(),
+            })
+            .unwrap();
+
+        let text_match = storage
+            .capture_with_source(
+                ClipPayload::Text("alpha a.b[0]+ payload".into()),
+                Some("VS Code".into()),
+            )
+            .unwrap()
+            .unwrap();
+        let note_match = storage
+            .capture_with_source(
+                ClipPayload::Text("unrelated body".into()),
+                Some("100%_App".into()),
+            )
+            .unwrap()
+            .unwrap();
+        storage
+            .update_clip_note(crate::UpdateClipNote {
+                id: note_match.clone(),
+                expected_revision: "0".into(),
+                note: Some("remember A.B[0]+ token".into()),
+            })
+            .unwrap();
+        let pinned_work = storage
+            .create_text_in_collection("work regex-like aXb00".into(), Some(work.id.clone()))
+            .unwrap();
+        storage
+            .change_clip_pin(crate::ChangeClipPin {
+                id: pinned_work.clone(),
+                expected_revision: "0".into(),
+                pinned: true,
+            })
+            .unwrap();
+        let unpinned_work = storage
+            .create_text_in_collection("second work item".into(), Some(work.id.clone()))
+            .unwrap();
+        let image_id = storage
+            .capture_with_source(
+                ClipPayload::Image {
+                    width: 2,
+                    height: 3,
+                    rgba: vec![0; 24],
+                },
+                Some("Code Preview".into()),
+            )
+            .unwrap()
+            .unwrap();
+        let trashed_id = storage
+            .capture_with_source(
+                ClipPayload::Text("alpha a.b[0]+ trashed".into()),
+                Some("VS Code".into()),
+            )
+            .unwrap()
+            .unwrap();
+        storage
+            .change_clip_deletion(ChangeClipDeletion {
+                id: trashed_id.clone(),
+                expected_revision: "0".into(),
+                deleted: true,
+            })
+            .unwrap();
+        let deleted_collection_item = storage
+            .create_text_in_collection("old note".into(), Some(notes.id.clone()))
+            .unwrap();
+        let _ = deleted_collection_item;
+        storage
+            .delete_collection(crate::DeleteCollection {
+                id: notes.id,
+                expected_revision: notes.revision,
+            })
+            .unwrap();
+
+        // Assign deterministic captured_at timestamps for range boundary tests.
+        for (id, ts) in [
+            (&text_match, 1_000_i64),
+            (&note_match, 2_000),
+            (&pinned_work, 3_000),
+            (&unpinned_work, 4_000),
+            (&image_id, 5_000),
+        ] {
+            storage
+                .connection
+                .execute(
+                    "UPDATE clips SET captured_at=?1 WHERE id=?2",
+                    params![ts, id],
+                )
+                .unwrap();
+        }
+        let expected_rev = storage.history_revision().unwrap();
+
+        // Limit bounds.
+        assert_eq!(
+            storage
+                .filter_history(HistoryFilter::default(), 0)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            storage
+                .filter_history(HistoryFilter::default(), 1001)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+
+        // Literal (non-regex) matching on content or note, excluding trash.
+        let literal = storage
+            .filter_history(
+                HistoryFilter {
+                    query: "a.b[0]+".into(),
+                    ..HistoryFilter::default()
+                },
+                1,
+            )
+            .unwrap();
+        assert_eq!(literal.revision, expected_rev);
+        assert_eq!(literal.total, 2);
+        assert_eq!(literal.items.len(), 1);
+        let literal_all = storage
+            .filter_history(
+                HistoryFilter {
+                    query: "a.b[0]+".into(),
+                    ..HistoryFilter::default()
+                },
+                10,
+            )
+            .unwrap();
+        let literal_ids: Vec<_> = literal_all.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(literal_ids, vec![note_match.as_str(), text_match.as_str()]);
+
+        for (field, expected) in [
+            (HistoryMatchField::Content, &text_match),
+            (HistoryMatchField::Note, &note_match),
+        ] {
+            let page = storage
+                .filter_history(
+                    HistoryFilter {
+                        query: "a.b[0]+".into(),
+                        field,
+                        ..HistoryFilter::default()
+                    },
+                    10,
+                )
+                .unwrap();
+            assert_eq!(page.total, 1);
+            assert_eq!(&page.items[0].id, expected);
+        }
+        let synthetic = storage
+            .filter_history(
+                HistoryFilter {
+                    query: "图片 2".into(),
+                    ..HistoryFilter::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(synthetic.total, 0);
+
+        // Case-insensitive literal substring on source_app, including SQL LIKE metacharacters.
+        let source_code = storage
+            .filter_history(
+                HistoryFilter {
+                    source: Some("code".into()),
+                    ..HistoryFilter::default()
+                },
+                1,
+            )
+            .unwrap();
+        assert_eq!(source_code.revision, expected_rev);
+        assert_eq!(source_code.total, 2);
+        assert_eq!(source_code.items.len(), 1);
+        assert_eq!(source_code.items[0].id, image_id);
+
+        let source_wildcards = storage
+            .filter_history(
+                HistoryFilter {
+                    source: Some("100%_a".into()),
+                    ..HistoryFilter::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(source_wildcards.total, 1);
+        assert_eq!(source_wildcards.items[0].id, note_match);
+        assert_eq!(
+            storage
+                .filter_history(
+                    HistoryFilter {
+                        source: Some("100x_".into()),
+                        ..HistoryFilter::default()
+                    },
+                    10,
+                )
+                .unwrap()
+                .total,
+            0
+        );
+
+        // Collection exact match (case-sensitive) and deleted/missing collection handling.
+        let work_page = storage
+            .filter_history(
+                HistoryFilter {
+                    collection: Some("Work".into()),
+                    ..HistoryFilter::default()
+                },
+                1,
+            )
+            .unwrap();
+        assert_eq!(work_page.revision, expected_rev);
+        assert_eq!(work_page.total, 2);
+        assert_eq!(work_page.items.len(), 1);
+        assert_eq!(work_page.items[0].id, pinned_work);
+
+        for miss in ["work", "Notes", "' OR 1=1 --"] {
+            let empty = storage
+                .filter_history(
+                    HistoryFilter {
+                        collection: Some(miss.into()),
+                        ..HistoryFilter::default()
+                    },
+                    10,
+                )
+                .unwrap();
+            assert_eq!(empty.revision, expected_rev);
+            assert_eq!(empty.total, 0);
+            assert!(empty.items.is_empty());
+        }
+
+        // Time bounds: from_ms inclusive, before_ms exclusive.
+        let ranged = storage
+            .filter_history(
+                HistoryFilter {
+                    from_ms: Some(2_000),
+                    before_ms: Some(4_000),
+                    ..HistoryFilter::default()
+                },
+                10,
+            )
+            .unwrap();
+        let ranged_ids: Vec<_> = ranged.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ranged.total, 2);
+        assert_eq!(ranged_ids, vec![pinned_work.as_str(), note_match.as_str()]);
+
+        let empty_range = storage
+            .filter_history(
+                HistoryFilter {
+                    from_ms: Some(2_000),
+                    before_ms: Some(2_000),
+                    ..HistoryFilter::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(empty_range.total, 0);
+
+        // Pinned true / false and kind filter.
+        let only_pinned = storage
+            .filter_history(
+                HistoryFilter {
+                    pinned: Some(true),
+                    ..HistoryFilter::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(only_pinned.total, 1);
+        assert_eq!(only_pinned.items[0].id, pinned_work);
+
+        let only_unpinned = storage
+            .filter_history(
+                HistoryFilter {
+                    pinned: Some(false),
+                    kind: Some(ClipKind::Text),
+                    ..HistoryFilter::default()
+                },
+                2,
+            )
+            .unwrap();
+        assert_eq!(only_unpinned.total, 3);
+        assert_eq!(only_unpinned.items.len(), 2);
+        assert!(only_unpinned.items.iter().all(|item| !item.pinned));
+
+        let images = storage
+            .filter_history(
+                HistoryFilter {
+                    kind: Some(ClipKind::Image),
+                    source: Some("code".into()),
+                    ..HistoryFilter::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(images.total, 1);
+        assert_eq!(images.items[0].id, image_id);
+    }
+
+    #[test]
+    fn trash_previewed_validates_rolls_back_syncs_and_protects_trash_capacity() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut storage = Storage::open(&directory.path().join("trash_previewed.sqlite3")).unwrap();
+        let a = storage.create_text("first".into()).unwrap();
+        let b = storage.create_text("second".into()).unwrap();
+        let pinned = storage.create_text("pinned".into()).unwrap();
+        storage
+            .change_clip_pin(crate::ChangeClipPin {
+                id: pinned.clone(),
+                expected_revision: "0".into(),
+                pinned: true,
+            })
+            .unwrap();
+        let already_deleted = storage.create_text("already".into()).unwrap();
+        storage
+            .change_clip_deletion(ChangeClipDeletion {
+                id: already_deleted.clone(),
+                expected_revision: "0".into(),
+                deleted: true,
+            })
+            .unwrap();
+        let rev = storage.history_revision().unwrap();
+
+        // Count bounds and duplicate/invalid inputs.
+        assert_eq!(
+            storage
+                .trash_previewed(rev.clone(), vec![])
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        let too_many: Vec<_> = (0..101)
+            .map(|_| ClipVersion {
+                id: uuid::Uuid::new_v4().to_string(),
+                expected_revision: "0".into(),
+            })
+            .collect();
+        assert_eq!(
+            storage
+                .trash_previewed(rev.clone(), too_many)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            storage
+                .trash_previewed(
+                    rev.clone(),
+                    vec![
+                        ClipVersion {
+                            id: a.clone(),
+                            expected_revision: "0".into(),
+                        },
+                        ClipVersion {
+                            id: a.clone(),
+                            expected_revision: "0".into(),
+                        },
+                    ],
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+
+        // Stale overall revision.
+        assert_eq!(
+            storage
+                .trash_previewed(
+                    "0".into(),
+                    vec![ClipVersion {
+                        id: a.clone(),
+                        expected_revision: "0".into(),
+                    }],
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+
+        // Partial failures (pinned, stale item revision, already deleted, missing) roll back entire batch.
+        for (second, expected_code) in [
+            (
+                ClipVersion {
+                    id: pinned.clone(),
+                    expected_revision: "1".into(),
+                },
+                ErrorCode::Restricted,
+            ),
+            (
+                ClipVersion {
+                    id: b.clone(),
+                    expected_revision: "9".into(),
+                },
+                ErrorCode::Conflict,
+            ),
+            (
+                ClipVersion {
+                    id: already_deleted.clone(),
+                    expected_revision: "1".into(),
+                },
+                ErrorCode::Conflict,
+            ),
+            (
+                ClipVersion {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    expected_revision: "0".into(),
+                },
+                ErrorCode::NotFound,
+            ),
+        ] {
+            assert_eq!(
+                storage
+                    .trash_previewed(
+                        rev.clone(),
+                        vec![
+                            ClipVersion {
+                                id: a.clone(),
+                                expected_revision: "0".into(),
+                            },
+                            second,
+                        ],
+                    )
+                    .unwrap_err()
+                    .code,
+                expected_code
+            );
+            assert_eq!(storage.history_revision().unwrap(), rev);
+            assert_eq!(
+                storage.read_clip(&a).unwrap(),
+                ClipPayload::Text("first".into())
+            );
+        }
+
+        // Existing change_clip_deletions keeps partial-success semantics.
+        let partial = storage
+            .change_clip_deletions(vec![
+                ChangeClipDeletion {
+                    id: a.clone(),
+                    expected_revision: "0".into(),
+                    deleted: true,
+                },
+                ChangeClipDeletion {
+                    id: b.clone(),
+                    expected_revision: "9".into(),
+                    deleted: true,
+                },
+            ])
+            .unwrap();
+        assert_eq!(partial.completed.len(), 1);
+        assert_eq!(partial.failure.unwrap().code, ErrorCode::Conflict);
+        // Restore `a` before testing normal trash_previewed.
+        storage
+            .change_clip_deletion(ChangeClipDeletion {
+                id: a.clone(),
+                expected_revision: partial.completed[0].revision.clone(),
+                deleted: false,
+            })
+            .unwrap();
+
+        // Normal batch deletion succeeds and replicates when enrolled.
+        let mut peer = Storage::open(&directory.path().join("peer.sqlite3")).unwrap();
+        storage.enroll_replica().unwrap();
+        peer.enroll_replica().unwrap();
+        let rev = storage.history_revision().unwrap();
+        let trashed = storage
+            .trash_previewed(
+                rev.clone(),
+                vec![
+                    ClipVersion {
+                        id: a.clone(),
+                        expected_revision: "2".into(),
+                    },
+                    ClipVersion {
+                        id: b.clone(),
+                        expected_revision: "0".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(trashed, 2);
+        assert_ne!(storage.history_revision().unwrap(), rev);
+        assert_eq!(storage.read_clip(&a).unwrap_err().code, ErrorCode::NotFound);
+        assert_eq!(storage.read_clip(&b).unwrap_err().code, ErrorCode::NotFound);
+        for stamp in storage.replica_inventory().unwrap() {
+            if stamp.id.id == a || stamp.id.id == b {
+                let entry = storage.replica_entry(&stamp).unwrap().unwrap();
+                assert!(peer.apply_replica_entry(entry).unwrap());
+            }
+        }
+        let peer_trash = peer
+            .history_window(
+                HistoryQuery {
+                    query: String::new(),
+                    regex: false,
+                    kind: None,
+                    pinned_only: false,
+                    collection_id: None,
+                    offset: 0,
+                    expected_revision: None,
+                },
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(peer_trash.total, 2);
+
+        // Local MAX_TRASH_ITEMS protection: never evict existing trash; roll back full batch.
+        let mut full = Storage::open(&directory.path().join("trash_cap.sqlite3")).unwrap();
+        let keep_1 = full.create_text("keep-1".into()).unwrap();
+        let keep_2 = full.create_text("keep-2".into()).unwrap();
+        {
+            let tx = full.connection.transaction().unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,captured_at,sequence,origin,deleted,revision)
+                     VALUES(?1,'text','t',X'',NULL,NULL,0,X'01',1,?2,'capture',1,0)",
+                )
+                .unwrap();
+            for seq in 0..(MAX_TRASH_ITEMS - 1) {
+                stmt.execute(params![
+                    uuid::Uuid::new_v4().to_string(),
+                    i64::from(seq) + 10
+                ])
+                .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        let rev_before = full.history_revision().unwrap();
+        assert_eq!(
+            full.trash_previewed(
+                rev_before.clone(),
+                vec![
+                    ClipVersion {
+                        id: keep_1.clone(),
+                        expected_revision: "0".into(),
+                    },
+                    ClipVersion {
+                        id: keep_2.clone(),
+                        expected_revision: "0".into(),
+                    },
+                ],
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::LimitExceeded
+        );
+        assert_eq!(full.history_revision().unwrap(), rev_before);
+        assert_eq!(trash_count(&full.connection).unwrap(), MAX_TRASH_ITEMS - 1);
+        assert_eq!(
+            full.read_clip(&keep_1).unwrap(),
+            ClipPayload::Text("keep-1".into())
+        );
+
+        // Exactly hitting MAX_TRASH_ITEMS succeeds without eviction; one more fails.
+        assert_eq!(
+            full.trash_previewed(
+                rev_before,
+                vec![ClipVersion {
+                    id: keep_1.clone(),
+                    expected_revision: "0".into(),
+                }],
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(trash_count(&full.connection).unwrap(), MAX_TRASH_ITEMS);
+        let rev_at_cap = full.history_revision().unwrap();
+        assert_eq!(
+            full.trash_previewed(
+                rev_at_cap,
+                vec![ClipVersion {
+                    id: keep_2.clone(),
+                    expected_revision: "0".into(),
+                }],
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::LimitExceeded
+        );
+        assert_eq!(trash_count(&full.connection).unwrap(), MAX_TRASH_ITEMS);
+        assert_eq!(
+            full.read_clip(&keep_2).unwrap(),
+            ClipPayload::Text("keep-2".into())
+        );
     }
 }

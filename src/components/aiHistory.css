@@ -1,0 +1,92 @@
+.ai-matches {
+  font-size: 12px;
+  color: var(--text);
+  padding: 4px 10px 8px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel);
+  overflow-wrap: anywhere;
+}
+.ai-matches-title,
+.ai-match,
+.ai-match-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.ai-matches-title .icon-button {
+  margin-left: auto;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+}
+.ai-match-filters,
+.ai-match small {
+  color: var(--muted);
+  line-height: 1.65;
+}
+.ai-matches p {
+  margin: 4px 0;
+}
+.ai-match-list {
+  margin-top: 5px;
+  border-top: 1px solid var(--border-subtle);
+  max-height: min(30vh, 260px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.ai-match {
+  text-align: left;
+  width: 100%;
+  padding: 6px 4px;
+  border-radius: 5px;
+  color: var(--prose);
+}
+.ai-match:hover,
+.ai-match[aria-expanded='true'] {
+  background: var(--hover);
+}
+.ai-match > span {
+  flex: 1;
+  min-width: 0;
+}
+.ai-match > span > * {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.ai-match > span > span {
+  font-size: 13px;
+}
+.ai-match small {
+  font-size: 11px;
+}
+.ai-match-detail {
+  white-space: pre-wrap;
+  user-select: text;
+  -webkit-user-select: text;
+  padding: 6px 8px;
+  line-height: 1.55;
+}
+.ai-match-detail img {
+  max-width: 100%;
+  max-height: 160px;
+}
+.ai-match-actions {
+  justify-content: flex-end;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 7px;
+}
+.ai-confirm-trash {
+  color: var(--danger);
+  background: var(--danger-background);
+  border: 1px solid var(--danger-border);
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.ai-confirm-trash:hover:not(:disabled) {
+  border-color: var(--danger);
+}

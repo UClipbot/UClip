@@ -263,6 +263,7 @@ pub async fn clip_detail(
     state: State<'_, AppState>,
     id: String,
     thumbnail: bool,
+    expected_revision: Option<String>,
 ) -> Result<uclip_core::ClipDetail, AppError> {
     if window.label() == crate::hover_preview::LABEL
         && crate::hover_preview::current(window.app_handle())?.is_none_or(|value| value.id != id)
@@ -273,12 +274,11 @@ pub async fn clip_detail(
     let _permit = DETAIL_BUDGET
         .try_acquire()
         .map_err(|_| AppError::new(uclip_core::ErrorCode::Busy))?;
-    let payload = state
-        .core
-        .as_ref()
-        .map_err(Clone::clone)?
-        .read_clip(id.clone())
-        .await?;
+    let core = state.core.as_ref().map_err(Clone::clone)?;
+    let payload = match expected_revision {
+        Some(revision) => core.read_clip_version(id.clone(), revision).await?,
+        None => core.read_clip(id.clone()).await?,
+    };
     tauri::async_runtime::spawn_blocking(move || crate::clipboard::detail(id, payload, thumbnail))
         .await
         .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?
@@ -856,10 +856,19 @@ pub async fn close_window(window: tauri::WebviewWindow) -> Result<(), AppError> 
 
 #[tauri::command]
 pub async fn open_settings_window(app: tauri::AppHandle) -> Result<(), AppError> {
+    show_settings(app, false).await
+}
+
+pub(crate) async fn show_settings(app: tauri::AppHandle, ai: bool) -> Result<(), AppError> {
     // Serialize this window's construction, including simultaneous menu/shortcut requests.
     static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _opening = OPENING.lock().await;
     if let Some(window) = app.get_webview_window("settings") {
+        if ai {
+            window
+                .emit("open-ai-settings", ())
+                .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?;
+        }
         crate::desktop::ensure_visible(&window)?;
         window
             .show()
@@ -878,13 +887,17 @@ pub async fn open_settings_window(app: tauri::AppHandle) -> Result<(), AppError>
         .fit(kind, monitor.as_ref());
     let minimum = kind.minimum_size();
     let maximum = f64::from(uclip_core::AuxiliaryWindow::MAXIMUM_DIMENSION);
-    let builder =
-        crate::window_frame::builder(&app, "settings", "index.html?window=settings", false)
-            .title(crate::desktop::settings_title(&app))
-            .inner_size(f64::from(size.width), f64::from(size.height))
-            .min_inner_size(f64::from(minimum.width), f64::from(minimum.height))
-            .max_inner_size(maximum, maximum)
-            .resizable(true);
+    let page = if ai {
+        "index.html?window=settings&page=ai"
+    } else {
+        "index.html?window=settings"
+    };
+    let builder = crate::window_frame::builder(&app, "settings", page, false)
+        .title(crate::desktop::settings_title(&app))
+        .inner_size(f64::from(size.width), f64::from(size.height))
+        .min_inner_size(f64::from(minimum.width), f64::from(minimum.height))
+        .max_inner_size(maximum, maximum)
+        .resizable(true);
     let builder = if parent.is_visible().unwrap_or(false) && !parent.is_minimized().unwrap_or(true)
     {
         builder

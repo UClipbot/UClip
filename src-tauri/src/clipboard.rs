@@ -33,6 +33,7 @@ enum Request {
     Stop(Reply<()>),
 }
 enum CopyRequest {
+    Generated(String),
     History {
         ids: Vec<String>,
         history_revision: Option<String>,
@@ -371,6 +372,9 @@ impl ClipboardService {
                                 .unwrap_or_default();
                             let response = (|| {
                                 let (ids, payload, prepared, active) = match request {
+                                    CopyRequest::Generated(text) => {
+                                        (Vec::new(), ClipPayload::Text(text), None, None)
+                                    }
                                     CopyRequest::History {
                                         ids,
                                         history_revision,
@@ -688,6 +692,14 @@ impl ClipboardService {
             .await
             .map_err(|_| AppError::new(ErrorCode::Unavailable))?
             .map(Some)
+    }
+
+    // Use UClip's clipboard marker to keep a copied answer out of capture history.
+    pub async fn copy_generated(&self, text: String) -> Result<(), AppError> {
+        let (tx, rx) = oneshot::channel();
+        self.submit(Request::Copy(CopyRequest::Generated(text), None, tx))?;
+        rx.await.map_err(|_| error())??;
+        Ok(())
     }
 
     pub async fn copy(

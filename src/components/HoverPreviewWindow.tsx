@@ -26,7 +26,9 @@ export function HoverPreviewWindow() {
   const current = useRef(request);
   current.current = request;
   useWindowFrame(true);
-  const { detail, detailError } = useClipDetail(true, request?.id, `${request?.token}:${retry}`);
+  const { detail, detailError } = useClipDetail(true, request?.id, {
+    cacheKey: `${request?.token}:${retry}`,
+  });
   useEffect(() => {
     let disposed = false;
     let generation = 0;

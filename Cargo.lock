@@ -5388,6 +5388,7 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "rqrr",
+ "serde",
  "serde_json",
  "tauri",
  "tauri-build",
@@ -5413,6 +5414,7 @@ version = "0.7.2"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
+ "chrono",
  "clipboard-rs",
  "curve25519-dalek",
  "dirs 7.0.0",
@@ -5441,6 +5443,7 @@ dependencies = [
  "spake2",
  "ssh2",
  "tempfile",
+ "tokio",
  "uclip-core",
  "url",
  "uuid",

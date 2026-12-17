@@ -37,7 +37,11 @@ export type IconName =
   | 'note'
   | 'sync'
   | 'upload'
-  | 'download';
+  | 'download'
+  | 'robot'
+  | 'paperclip'
+  | 'send'
+  | 'stop';
 const paths: Record<IconName, React.ReactNode> = {
   minimize: <path d="M5 12h14" />,
   maximize: <rect x="5" y="5" width="14" height="14" rx="1" />,
@@ -196,6 +200,26 @@ const paths: Record<IconName, React.ReactNode> = {
   ),
   upload: <path d="M12 16V4m-5 5 5-5 5 5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />,
   download: <path d="M12 4v12m-5-5 5 5 5-5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />,
+  robot: (
+    <>
+      <path d="M12 3.5v3" />
+      <rect x="4.5" y="6.5" width="15" height="13" rx="3.5" />
+      <path d="M2.2 11.5v3M21.8 11.5v3" />
+      <circle cx="9.3" cy="12.2" r="1.15" fill="currentColor" stroke="none" />
+      <circle cx="14.7" cy="12.2" r="1.15" fill="currentColor" stroke="none" />
+      <path d="M9.5 16h5" />
+    </>
+  ),
+  paperclip: (
+    <path d="m21 11.5-8.5 8.5a5 5 0 0 1-7.1-7.1l9.2-9.2a3.3 3.3 0 0 1 4.7 4.7l-9.2 9.2a1.7 1.7 0 0 1-2.4-2.4l8.1-8.1" />
+  ),
+  send: (
+    <>
+      <path d="M21 3 10 14" />
+      <path d="m21 3-7 18-4-7-7-4 18-7Z" />
+    </>
+  ),
+  stop: <rect x="6" y="6" width="12" height="12" rx="2" />,
 };
 export function Icon({
   name,

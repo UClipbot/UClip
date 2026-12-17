@@ -1,3 +1,4 @@
+mod ai;
 mod autostart;
 mod auxiliary_window;
 pub mod clipboard;
@@ -39,6 +40,7 @@ static EXIT_STARTED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct AppState {
     core: Result<CoreService, AppError>,
+    ai: Option<std::sync::Arc<ai::Assistant>>,
     clipboard: Result<clipboard::ClipboardService, AppError>,
     sync: Result<sync::SyncService, AppError>,
     history_sequence: Arc<AtomicU64>,
@@ -146,6 +148,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::bootstrap,
+            ai::ai_settings,
+            ai::save_ai_settings,
+            ai::test_ai_connection,
+            ai::open_ai_settings,
+            ai::ai_generate,
+            ai::cancel_ai,
+            ai::confirm_ai_trash,
+            ai::copy_ai_result,
             commands::get_settings,
             commands::sync_status,
             commands::sync_history_usage,
@@ -309,7 +319,14 @@ pub fn run() {
                         }
                     }
                 }
+                let ai = paths::data_dir(&handle).ok();
+                let ai = tauri::async_runtime::spawn_blocking(move || {
+                    ai.map(|dir| Arc::new(ai::Assistant::open(&dir)))
+                })
+                .await
+                .unwrap_or_default();
                 handle.manage(AppState {
+                    ai,
                     core: startup,
                     clipboard,
                     sync,

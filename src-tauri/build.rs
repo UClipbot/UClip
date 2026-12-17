@@ -2,6 +2,14 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "bootstrap",
+            "ai_settings",
+            "save_ai_settings",
+            "test_ai_connection",
+            "open_ai_settings",
+            "ai_generate",
+            "cancel_ai",
+            "confirm_ai_trash",
+            "copy_ai_result",
             "get_settings",
             "sync_status",
             "sync_history_usage",

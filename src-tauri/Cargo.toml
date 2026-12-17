@@ -11,6 +11,7 @@ name = "uclip_desktop"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
+serde.workspace = true
 uclip-core = { path = "../crates/uclip-core" }
 uclip-runtime = { path = "../crates/uclip-runtime" }
 tauri = { version = "=2.12.5", features = ["tray-icon"] }

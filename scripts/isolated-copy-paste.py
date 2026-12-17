@@ -16,12 +16,14 @@ def stop(process):
         except subprocess.TimeoutExpired: process.kill(); process.wait()
 
 def main():
-    mode = next((flag for flag in ['--quick-paste-only','--multiselect-only','--filters-only','--language-only','--source-only','--settings-only','--vi-mode-only','--hover-preview-only','--desktop-defaults-only','--titlebar-only','--collections-only','--pinned-only','--manual-only','--paste-performance','--wake-only','--startup-performance'] if flag in sys.argv), None)
+    mode = next((flag for flag in ['--ai-only','--quick-paste-only','--multiselect-only','--filters-only','--language-only','--source-only','--settings-only','--vi-mode-only','--hover-preview-only','--desktop-defaults-only','--titlebar-only','--collections-only','--pinned-only','--manual-only','--paste-performance','--wake-only','--startup-performance'] if flag in sys.argv), None)
     if '--inside' in sys.argv:
         wm = subprocess.Popen(['muffin', '--sm-disable'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             time.sleep(0.8)
             test_args = [mode] if mode else ['--clipboard-fixtures','--screenshots','docs/previews/copy-paste']
+            if mode == '--ai-only':
+                test_args += ['--screenshots', 'docs/previews/ai']
             if mode in ['--collections-only','--pinned-only']:
                 test_args += ['--screenshots', 'docs/previews/collections' if mode=='--collections-only' else 'docs/previews/pinned']
             if mode in ['--titlebar-only', '--settings-only']:

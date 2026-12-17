@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod clipboard;
 pub mod clipboard_native;
 #[cfg(target_os = "linux")]

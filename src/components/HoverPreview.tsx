@@ -214,7 +214,7 @@ function FloatingContent({
   onEnter: () => void;
   onLeave: () => void;
 }) {
-  const { detail, detailError } = useClipDetail(native, clip.id, clip.revision);
+  const { detail, detailError } = useClipDetail(native, clip.id, { cacheKey: clip.revision });
   useLayoutEffect(() => {
     const panel = panelRef.current!;
     const position = () => {

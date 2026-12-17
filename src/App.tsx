@@ -1,6 +1,8 @@
 import { t, formatHistoryTime, getLocale } from './i18n';
 import { removalTarget, selectionRange } from './platform/selection';
 import {
+  lazy,
+  Suspense,
   useEffect,
   useEffectEvent,
   useMemo,
@@ -39,7 +41,7 @@ import { useHistory } from './platform/useHistory';
 import { useCollectionCounts } from './platform/useCollectionCounts';
 import { KeyboardSettings } from './components/KeyboardSettings';
 import { AboutSettings } from './components/AboutSettings';
-import { SyncSettings } from './components/SyncSettings';
+import { aiClient, aiErrorMessageKey, isAttachableClip } from './platform/ai';
 import { WindowTitlebar } from './components/WindowTitlebar';
 import { useWindowFrame, windowFrame } from './platform/windowFrame';
 import { HistoryViewport } from './components/HistoryViewport';
@@ -94,6 +96,12 @@ type AppModal =
   | 'edit'
   | 'note';
 type SelectionEntry = { clip: Clip; index: number };
+const SyncSettings = lazy(() =>
+  import('./components/SyncSettings').then(({ SyncSettings }) => ({ default: SyncSettings })),
+);
+const AiAssistantBar = lazy(() => import('./components/AiAssistantBar'));
+const AiSettings = lazy(() => import('./components/AiSettings'));
+
 const viewTitles: Record<View, string> = {
   all: 'all_history',
   pinned: 'pinned',
@@ -137,7 +145,13 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   modalRef.current = modal;
   const searchQueryRef = useRef(searchQuery);
   searchQueryRef.current = searchQuery;
-  const [settingsPage, setSettingsPage] = useState('capture');
+  const [aiOpen, setAiOpen] = useState(false);
+  const aiOpenRef = useRef(aiOpen);
+  aiOpenRef.current = aiOpen;
+  const aiPanelRef = useRef<HTMLElement>(null);
+  const [settingsPage, setSettingsPage] = useState(() =>
+    new URLSearchParams(window.location.search).get('page') === 'ai' ? 'ai' : 'capture',
+  );
   const [collectionName, setCollectionName] = useState('');
   const [editingCollection, setEditingCollection] = useState<CollectionItem | null>(null);
   const [collectionError, setCollectionError] = useState('');
@@ -180,6 +194,24 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   useEffect(() => {
     document.body.classList.toggle('settings-window', settingsWindow);
     return () => document.body.classList.remove('settings-window');
+  }, [settingsWindow]);
+  useEffect(() => {
+    if (!settingsWindow) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void aiClient
+      .onOpenSettings(() => {
+        if (!disposed) setSettingsPage('ai');
+      })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, [settingsWindow]);
   useEffect(() => {
     if (!appearance.native) return;
@@ -1121,7 +1153,70 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     }
     viewport.current?.scrollToIndex(nextIndex);
   }
+  function closeAi() {
+    clearViPrefix();
+    clearPendingTarget();
+    aiOpenRef.current = false;
+    setAiOpen(false);
+    requestAnimationFrame(() => {
+      if (searchVisible && !viMode) search.current?.focus({ preventScroll: true });
+      else list.current?.focus({ preventScroll: true });
+    });
+  }
+  function toggleAi() {
+    clearViPrefix();
+    clearPendingTarget();
+    if (aiOpenRef.current) {
+      closeAi();
+      return;
+    }
+    setPreview(null);
+    setMenu(null);
+    aiOpenRef.current = true;
+    setAiOpen(true);
+  }
+  function switchFromAiToSearch() {
+    clearViPrefix();
+    clearPendingTarget();
+    setPreview(null);
+    aiOpenRef.current = false;
+    setAiOpen(false);
+    if (searchVisible) {
+      requestAnimationFrame(() => search.current?.focus({ preventScroll: true }));
+      return;
+    }
+    explicitSearchFocusRef.current = true;
+    setSearchOverride(true);
+  }
+  function openAiSettings() {
+    clearViPrefix();
+    clearPendingTarget();
+    if (appearance.native && !settingsWindow) {
+      setMenu(null);
+      void aiClient
+        .openSettings()
+        .catch((error) => setToast({ message: aiErrorMessageKey(error) }));
+      return;
+    }
+    setSettingsPage('ai');
+    openModal('settings');
+  }
+  async function saveAiResult(text: string) {
+    if (!appearance.native || !text || live.mutating) return false;
+    try {
+      const id = await live.createText(text, nativeCollectionId);
+      setSelectedId(id);
+      return true;
+    } catch (error) {
+      setToast({ message: safeError(error).message });
+      return false;
+    }
+  }
   function toggleSearch() {
+    if (aiOpenRef.current) {
+      switchFromAiToSearch();
+      return;
+    }
     clearViPrefix();
     clearPendingTarget();
     setPreview(null);
@@ -1134,6 +1229,10 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     setSearchOverride(!searchVisible);
   }
   function openOrFocusSearch() {
+    if (aiOpenRef.current) {
+      switchFromAiToSearch();
+      return;
+    }
     clearViPrefix();
     clearPendingTarget();
     setPreview(null);
@@ -1150,7 +1249,14 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   }, [appearance.showSearchByDefault]);
   useEffect(() => {
     if (!searchVisible) setQuery('');
-    if (settingsWindow || modalRef.current || previewRef.current || menuRef.current) return;
+    if (
+      settingsWindow ||
+      modalRef.current ||
+      previewRef.current ||
+      menuRef.current ||
+      aiOpenRef.current
+    )
+      return;
     if (searchVisible) {
       if (explicitSearchFocusRef.current) {
         explicitSearchFocusRef.current = false;
@@ -1213,7 +1319,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   useEffect(() => {
     if (!viMode || settingsWindow) return;
     const focusHistoryOnWake = () => {
-      if (modalRef.current || menuRef.current || previewRef.current) return;
+      if (modalRef.current || menuRef.current || previewRef.current || aiOpenRef.current) return;
       const active = document.activeElement;
       if (isViHistoryFocusTarget(active, list.current)) {
         wasHiddenRef.current = false;
@@ -1420,7 +1526,15 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
           modifier === '⌘',
           action === 'search' || action === 'up' || action === 'down',
         );
-      if (is('settings') && !modal && !modalRef.current) {
+      const target = event.target;
+      const inAiPanel = target instanceof Node && !!aiPanelRef.current?.contains(target);
+      const inAiEditable = inAiPanel && target instanceof HTMLTextAreaElement;
+      if (
+        is('settings') &&
+        !modal &&
+        !modalRef.current &&
+        (!inAiEditable || keys.settings.primary || keys.settings.alt)
+      ) {
         clearViPrefix();
         clearPendingTarget();
         event.preventDefault();
@@ -1431,7 +1545,10 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         clearViPrefix();
         return;
       }
-      if (event.key === 'Escape' || is('dismiss')) {
+      const dismissMatched =
+        event.key === 'Escape' ||
+        (is('dismiss') && (!inAiEditable || keys.dismiss.primary || keys.dismiss.alt));
+      if (dismissMatched) {
         if (viMode && event.repeat) {
           event.preventDefault();
           return;
@@ -1441,6 +1558,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         if (preview) {
           event.preventDefault();
           closePreview();
+        } else if (aiOpenRef.current && inAiPanel) {
+          event.preventDefault();
+          closeAi();
         } else if (
           viMode &&
           event.target === search.current &&
@@ -1459,6 +1579,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         ) {
           event.preventDefault();
           clearSelection();
+        } else if (aiOpenRef.current) {
+          event.preventDefault();
+          closeAi();
         } else if (searchVisible) {
           event.preventDefault();
           toggleSearch();
@@ -1468,7 +1591,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         }
         return;
       }
-      const target = event.target;
       const inList = isViHistoryFocusTarget(target, list.current);
       const mappedAction =
         historyKeymap &&
@@ -1482,14 +1604,14 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
           : undefined;
       const isHistoryAction = (action: HistoryKeyAction) =>
         mappedAction === undefined ? is(action) : mappedAction === action;
-      if (isHistoryAction('search')) {
+      if (isHistoryAction('search') && (!inAiEditable || keys.search.primary || keys.search.alt)) {
         clearViPrefix();
         clearPendingTarget();
         event.preventDefault();
         if (!event.repeat) toggleSearch();
         return;
       }
-      if (preview || !(target instanceof HTMLElement)) {
+      if (inAiPanel || preview || !(target instanceof HTMLElement)) {
         clearViPrefix();
         return;
       }
@@ -1819,6 +1941,12 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     </div>
   );
 
+  const attachableClip =
+    selectedClips.length === 1 &&
+    isAttachableClip(selectedClips[0], selectedClips.length, view, appearance.native)
+      ? selectedClips[0]!
+      : null;
+
   const titlebar = {
     onDrag: () => void windowAction(desktop.startDrag),
     onMinimize: () => void windowAction(desktop.minimize),
@@ -1839,9 +1967,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         inert={modal || settingsWindow ? true : undefined}
         data-testid="app-ready"
       >
-        <header className="topbar" id="history-search-panel" hidden={!searchVisible}>
+        <header className="topbar" id="history-search-panel" hidden={!searchVisible || aiOpen}>
           {searchBox}
-          {searchVisible && (
+          {searchVisible && !aiOpen && (
             <div className="filter-bar">
               <div className="scope-control">
                 <Icon
@@ -1875,6 +2003,20 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
             </div>
           )}
         </header>
+        {aiOpen && (
+          <Suspense fallback={null}>
+            <AiAssistantBar
+              native={appearance.native}
+              panelRef={aiPanelRef}
+              attachableClip={attachableClip}
+              savingDisabled={live.mutating}
+              onClose={closeAi}
+              onOpenSettings={openAiSettings}
+              onSaveResult={saveAiResult}
+              onNotify={(message) => setToast({ message })}
+            />
+          </Suspense>
+        )}
         {(statusError || waylandClipboardRestricted) && (
           <div className="service-error" role="alert" data-testid="service-error">
             <Icon name="info" size={16} />
@@ -2330,14 +2472,26 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
             )}
             <button
               type="button"
-              className={`icon-button search-toggle ${filtersActive ? 'has-filters' : ''}`}
+              className={`icon-button search-toggle ${filtersActive || (aiOpen && searchVisible && !!searchQuery) ? 'has-filters' : ''}`}
               aria-label={searchToggleLabel}
               aria-controls="history-search-panel"
-              aria-expanded={searchVisible}
+              aria-expanded={searchVisible && !aiOpen}
               title={`${searchToggleLabel} (${formatKey(activeKeys.search, modifier)})`}
               onClick={toggleSearch}
             >
               <Icon name="search" size={16} />
+            </button>
+            <button
+              type="button"
+              className="icon-button ai-toggle"
+              data-testid="footer-ai"
+              aria-label={t('ai_toggle')}
+              aria-controls="ai-assistant-panel"
+              aria-expanded={aiOpen}
+              title={t('ai_assistant')}
+              onClick={toggleAi}
+            >
+              <Icon name="robot" size={16} />
             </button>
             <button
               className="icon-button"
@@ -3030,6 +3184,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   [
                     ['capture', t('capture'), 'history'],
                     ...(appearance.native ? ([['sync', t('sync_settings'), 'sync']] as const) : []),
+                    ...(appearance.native ? ([['ai', t('ai_settings'), 'robot']] as const) : []),
                     ['desktop', t('desktop'), 'monitor'],
                     ['keyboard', t('shortcuts'), 'keyboard'],
                     ['appearance', t('appearance'), 'sun'],
@@ -3383,7 +3538,19 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                         : t('the_browser_remembers_language_and_appearance_preferences'))}
                 </p>
               </section>
-              {settingsWindow && <SyncSettings active={settingsPage === 'sync'} />}
+              {settingsWindow && (
+                <Suspense fallback={null}>
+                  <SyncSettings active={settingsPage === 'sync'} />
+                </Suspense>
+              )}
+              {(settingsWindow || !appearance.native) && (
+                <Suspense fallback={null}>
+                  <AiSettings
+                    active={!settingsWindow || settingsPage === 'ai'}
+                    native={appearance.native}
+                  />
+                </Suspense>
+              )}
               {settingsWindow ? (
                 settingsPage === 'about' && (
                   <AboutSettings native version={appearance.snapshot?.appVersion} />

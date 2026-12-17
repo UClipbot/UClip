@@ -457,6 +457,14 @@ impl CoreService {
         self.history_read_only(move |conn| Storage::history_window_on(conn, request, trash, count))
             .await
     }
+    pub async fn filter_history(
+        &self,
+        filter: crate::HistoryFilter,
+        limit: u32,
+    ) -> Result<crate::HistoryPage, AppError> {
+        self.history_read_only(move |conn| Storage::filter_history_on(conn, filter, limit))
+            .await
+    }
     pub async fn history_content(
         &self,
         request: crate::HistoryQuery,
@@ -510,7 +518,7 @@ impl CoreService {
         id: String,
         revision: String,
     ) -> Result<crate::ClipPayload, AppError> {
-        self.read_only(move |conn| Storage::read_quick_paste_slot_on(conn, &id, &revision))
+        self.read_only(move |conn| Storage::read_clip_version_on(conn, &id, &revision))
             .await
     }
     pub async fn auxiliary_window_size(
@@ -549,6 +557,14 @@ impl CoreService {
     pub async fn read_clip(&self, id: String) -> Result<crate::ClipPayload, AppError> {
         self.read_clip_in_history(id, None).await
     }
+    pub async fn read_clip_version(
+        &self,
+        id: String,
+        revision: String,
+    ) -> Result<crate::ClipPayload, AppError> {
+        self.history_read_only(move |conn| Storage::read_clip_version_on(conn, &id, &revision))
+            .await
+    }
     pub async fn read_clip_in_history(
         &self,
         id: String,
@@ -585,6 +601,14 @@ impl CoreService {
         requests: Vec<crate::ChangeClipDeletion>,
     ) -> Result<crate::ClipDeletionBatch, AppError> {
         self.operation(move |s| s.change_clip_deletions(requests))
+            .await
+    }
+    pub async fn trash_previewed(
+        &self,
+        expected_revision: String,
+        clips: Vec<crate::ClipVersion>,
+    ) -> Result<u32, AppError> {
+        self.operation(move |s| s.trash_previewed(expected_revision, clips))
             .await
     }
     pub async fn purge_trash(&self, request: crate::PurgeTrash) -> Result<u32, AppError> {
@@ -809,6 +833,118 @@ mod tests {
 
         let _ = release_tx.send(());
         blocked.await.unwrap().unwrap();
+        service.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn filter_history_reads_concurrently_and_trash_previewed_notifies_on_commit() {
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let service = CoreService::open(directory.path().join("filter_trash.sqlite3"))
+            .await
+            .unwrap();
+        let mut changes = service.subscribe_history_changes();
+
+        let first = service
+            .capture_with_source(
+                crate::ClipPayload::Text("deploy log #1".into()),
+                Some("Terminal".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let second = service
+            .capture_with_source(
+                crate::ClipPayload::Text("deploy log #2".into()),
+                Some("Terminal".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let _other = service
+            .capture_with_source(
+                crate::ClipPayload::Text("keep me".into()),
+                Some("Browser".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocked = service
+            .submit_operation(move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            })
+            .unwrap();
+        entered_rx.await.unwrap();
+
+        let filtered = tokio::time::timeout(
+            Duration::from_secs(1),
+            service.filter_history(
+                crate::HistoryFilter {
+                    query: "deploy".into(),
+                    source: Some("term".into()),
+                    pinned: Some(false),
+                    ..crate::HistoryFilter::default()
+                },
+                1,
+            ),
+        )
+        .await
+        .expect("filter_history should run on history_read_only without waiting behind writer")
+        .unwrap();
+        assert_eq!(filtered.total, 2);
+        assert_eq!(filtered.items.len(), 1);
+        assert_eq!(filtered.items[0].id, second);
+
+        let _ = release_tx.send(());
+        blocked.await.unwrap().unwrap();
+
+        let _ = changes.borrow_and_update();
+        let preview = service
+            .filter_history(
+                crate::HistoryFilter {
+                    source: Some("terminal".into()),
+                    ..crate::HistoryFilter::default()
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview.total, 2);
+
+        let clips: Vec<_> = preview
+            .items
+            .iter()
+            .map(|item| crate::ClipVersion {
+                id: item.id.clone(),
+                expected_revision: item.revision.clone(),
+            })
+            .collect();
+        let trashed = service
+            .trash_previewed(preview.revision, clips)
+            .await
+            .unwrap();
+        assert_eq!(trashed, 2);
+        tokio::time::timeout(Duration::from_secs(1), changes.changed())
+            .await
+            .expect("trash_previewed commit should notify subscribers")
+            .unwrap();
+
+        let remaining = service
+            .filter_history(crate::HistoryFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(remaining.total, 1);
+        assert!(!remaining
+            .items
+            .iter()
+            .any(|item| item.id == first || item.id == second));
+
         service.shutdown().await.unwrap();
     }
 }
