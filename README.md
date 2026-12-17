@@ -61,14 +61,16 @@ UClip captures what you copy into a local SQLite library so you can search, orga
 
 ## Download & Platforms
 
-Download prebuilt preview installers from [**GitHub Releases**](https://github.com/UClipbot/UClip/releases). Every installer bundles the `uclip` CLI and is published with `SHA256SUMS.txt` for verification.
+Download prebuilt preview packages from [**GitHub Releases**](https://github.com/UClipbot/UClip/releases). Every release package bundles the `uclip` CLI and is published with `SHA256SUMS.txt` for verification.
 
-| Platform | Installer / Format | Current Status |
+| Platform | Package / Format | Current Status |
 | --- | --- | --- |
-| **Linux X11** | `.deb`, `AppImage` | Natively verified on Linux Mint 22; capture and automatic paste supported |
-| **Linux Wayland** | `.deb`, `AppImage` | Automatic capture, clipboard writes and GTK text paste tested on KWin and Sway. Manual import and copying tested on Weston. [Desktop requirements](#wayland) |
+| **Linux X11** | `.deb`, `AppImage`, `.rpm`, `.tar.gz` | Natively verified on Linux Mint 22; capture and automatic paste supported |
+| **Linux Wayland** | `.deb`, `AppImage`, `.rpm`, `.tar.gz` | Automatic capture, clipboard writes and GTK text paste tested on KWin and Sway. Manual import and copying tested on Weston. [Desktop requirements](#wayland) |
 | **Windows** | NSIS Setup (`.exe`) | Platform adapters implemented; native acceptance testing pending |
-| **macOS** | Apple Silicon & Intel (`.dmg`) | Platform adapters implemented; native acceptance testing pending |
+| **macOS** | Apple Silicon (`.dmg`) | Platform adapters implemented; native acceptance testing pending |
+
+On Linux, install the `.deb` or `.rpm` with your package manager. To run the AppImage, make it executable with `chmod +x UClip_*.AppImage` and open it. For `.tar.gz`, extract the archive, enter the extracted directory and run `./uclip-desktop`. The desktop program in the archive uses the system's GTK 3, WebKitGTK 4.1, AppIndicator, D-Bus and `glibc` libraries.
 
 > [!NOTE]
 > UClip is under active development. Moving from an existing library or Cliporax? See [Backup & Migration](#backup--migration).
@@ -144,8 +146,10 @@ Keep history synchronized across devices without a central UClip account. LAN sy
 
 ## Command Line & Headless Sync
 
-Every desktop installer includes `uclip`:
-- **Linux (`.deb`)**: Installed on your system `PATH` as `uclip`.
+Each package includes the `uclip` command.
+- The Linux `.deb` and `.rpm` packages install `uclip` on your `PATH`.
+- For AppImage, run `./UClip_*.AppImage --appimage-extract usr/bin/uclip` and use `./squashfs-root/usr/bin/uclip`.
+- For `.tar.gz`, run `./uclip` in the extracted directory or add that directory to `PATH`.
 - **Windows**: Run `uclip.exe` from the UClip installation directory.
 - **macOS**: `/Applications/UClip.app/Contents/MacOS/uclip`
 - **CLI-only from source**: `cargo install --locked --path crates/uclip-cli`
@@ -260,16 +264,16 @@ Builds UClip, installs it for your user without `sudo`, adds **UClip** to your a
 npm run package
 ```
 
-Build on the target OS: Linux produces `.deb` and `AppImage`, Windows produces an NSIS installer, and macOS produces `.app` and `.dmg`.
+Build on the target OS. Linux produces `.deb`, AppImage, `.rpm` and `.tar.gz` by default. Use `npm run package -- --bundles rpm,tar.gz,appimage` to select specific formats. Windows produces an NSIS installer. macOS produces `.app` and `.dmg`.
 
 <details>
 <summary><strong>Platform packaging notes & GitHub Actions releases</strong></summary>
 
 - **Windows**: The NSIS setup (`bundle/nsis`) reuses the system WebView2 Evergreen Runtime (downloading it during setup if missing) and links the MSVC C runtime statically.
-- **Linux**: `.deb` packages declare GTK, WebKitGTK, and tray dependencies for the package manager. `AppImage` bundles those libraries while relying on host `glibc`—build distribution packages on the oldest target distro you support (CI baseline: Ubuntu 22.04).
+- **Linux packages** use the Ubuntu 22.04 CI baseline. The package manager resolves dependencies for `.deb` and `.rpm`. AppImage bundles desktop libraries and uses the system's `glibc`. The `.tar.gz` build uses GNU tar to pack just `uclip-desktop` and `uclip` into a single directory.
 - **macOS**: App bundles use the system `WKWebView`. Tauri signs the app with an ad hoc signature by default before creating the DMG. CI verifies the app signature inside the mounted image. Downloaded builds may still trigger a Gatekeeper warning. For distribution with a Developer ID, set `APPLE_SIGNING_IDENTITY` and configure [Apple notarization](https://v2.tauri.app/distribute/sign/macos/).
 - **GitHub Actions packaging & preview releases**:
-  - From a clean, up-to-date `main`, run `npm run release -- <version> --package-only` to bump versions and build all five installers (Linux, Windows, Apple Silicon & Intel macOS) in **UClip CI**.
+  - From a clean, up-to-date `main`, run `npm run release -- <version> --package-only` to bump versions and build all six packages for Linux, Windows and macOS Apple Silicon in **UClip CI**.
   - Track progress with `npm run release:watch -- <version>` (add `--once` for a single check).
   - Run `npm run release -- <version>` to publish a verified GitHub preview release (also works to promote a `--package-only` build). See the full [release procedure](AGENTS.md).
 

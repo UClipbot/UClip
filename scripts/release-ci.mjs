@@ -1,12 +1,38 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createReadStream, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import {
+  copyFileSync,
+  createReadStream,
+  constants,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+export const RELEASE_CHECKSUM_FILE = 'SHA256SUMS.txt';
+
+export function expectedReleaseArtifacts(version) {
+  return [
+    { artifact: 'uclip-ubuntu-22.04', name: `UClip_${version}_amd64.deb` },
+    { artifact: 'uclip-ubuntu-22.04', name: `UClip_${version}_amd64.AppImage` },
+    { artifact: 'uclip-ubuntu-22.04', name: `UClip-${version}-1.x86_64.rpm` },
+    { artifact: 'uclip-ubuntu-22.04', name: `UClip_${version}_amd64.tar.gz` },
+    { artifact: 'uclip-windows-latest', name: `UClip_${version}_x64-setup.exe` },
+    { artifact: 'uclip-macos-latest', name: `UClip_${version}_aarch64.dmg` },
+  ];
+}
+
+export function expectedReleaseAssets(version) {
+  return expectedReleaseArtifacts(version).map(({ name }) => name);
+}
 
 function read(command, args) {
   return execFileSync(command, args, { cwd: root, encoding: 'utf8', timeout: 30000 }).trim();
@@ -142,6 +168,72 @@ export function unassignedAppleSiliconJob(jobs) {
   }
 }
 
+async function sha256File(path) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+export async function collectReleaseFiles(artifactsDir, outputDir, version) {
+  const packages = expectedReleaseArtifacts(version).map(({ artifact, name }) => {
+    const matches = readdirSync(join(artifactsDir, artifact), {
+      recursive: true,
+      withFileTypes: true,
+    }).filter((entry) => entry.isFile() && entry.name === name);
+    if (matches.length !== 1) {
+      throw new Error(`Expected exactly 1 ${name} in ${artifact}, found ${matches.length}.`);
+    }
+    return { name, source: join(matches[0].parentPath, name) };
+  });
+
+  // Only publish files copied from the expected platform's artifact in this run.
+  mkdirSync(outputDir);
+  for (const { name, source } of packages) {
+    copyFileSync(source, join(outputDir, name), constants.COPYFILE_EXCL);
+  }
+  const rows = [];
+  for (const name of packages.map(({ name }) => name).sort()) {
+    rows.push(`${await sha256File(join(outputDir, name))}  ${name}`);
+  }
+  writeFileSync(join(outputDir, RELEASE_CHECKSUM_FILE), `${rows.join('\n')}\n`);
+}
+
+export function validateReleaseMetadata(release, tag, expectedAssets) {
+  const names = new Set(release.assets.map((asset) => asset.name));
+  if (
+    release.isDraft ||
+    !release.isPrerelease ||
+    release.assets.length !== expectedAssets.length + 1 ||
+    names.size !== expectedAssets.length + 1 ||
+    ![...expectedAssets, RELEASE_CHECKSUM_FILE].every((name) => names.has(name))
+  ) {
+    throw new Error(
+      `Published preview ${tag} is missing expected assets or has the wrong visibility.`,
+    );
+  }
+}
+
+export async function verifyDownloadedAssets(directory, expectedAssets) {
+  const rows = readFileSync(join(directory, RELEASE_CHECKSUM_FILE), 'utf8').trim().split(/\r?\n/);
+  const hashes = new Map(
+    rows.map((line) => {
+      const match = /^([a-f0-9]{64}) [ *](.+)$/.exec(line);
+      if (!match) throw new Error(`Invalid row in ${RELEASE_CHECKSUM_FILE}.`);
+      return [match[2], match[1]];
+    }),
+  );
+  if (rows.length !== expectedAssets.length || hashes.size !== expectedAssets.length) {
+    throw new Error(`${RELEASE_CHECKSUM_FILE} must list each release package once.`);
+  }
+  for (const name of expectedAssets) {
+    const expectedHash = hashes.get(name);
+    if (!expectedHash) throw new Error(`Missing checksum entry: ${name}`);
+    if ((await sha256File(join(directory, name))) !== expectedHash) {
+      throw new Error(`Checksum mismatch: ${name}`);
+    }
+  }
+}
+
 export async function verifyRelease(repo, tag, version) {
   const release = JSON.parse(
     read('gh', [
@@ -154,25 +246,8 @@ export async function verifyRelease(repo, tag, version) {
       'url,isDraft,isPrerelease,assets',
     ]),
   );
-  const installers = [
-    `UClip_${version}_amd64.deb`,
-    `UClip_${version}_amd64.AppImage`,
-    `UClip_${version}_x64-setup.exe`,
-    `UClip_${version}_aarch64.dmg`,
-    `UClip_${version}_x64.dmg`,
-  ];
-  const checksum = 'SHA256SUMS.txt';
-  const names = new Set(release.assets.map((asset) => asset.name));
-  if (
-    release.isDraft ||
-    !release.isPrerelease ||
-    names.size !== installers.length + 1 ||
-    ![...installers, checksum].every((name) => names.has(name))
-  ) {
-    throw new Error(
-      `Published preview ${tag} is missing expected assets or has the wrong visibility.`,
-    );
-  }
+  const packages = expectedReleaseAssets(version);
+  validateReleaseMetadata(release, tag, packages);
 
   const directory = mkdtempSync(join(tmpdir(), 'uclip-release-'));
   try {
@@ -180,26 +255,11 @@ export async function verifyRelease(repo, tag, version) {
       cwd: root,
       stdio: 'inherit',
     });
-    const rows = readFileSync(join(directory, checksum), 'utf8').trim().split(/\r?\n/);
-    const hashes = new Map(
-      rows.map((line) => {
-        const match = /^([a-f0-9]{64}) [ *](.+)$/.exec(line);
-        if (!match) throw new Error(`Invalid row in ${checksum}.`);
-        return [match[2], match[1]];
-      }),
-    );
-    if (rows.length !== installers.length || hashes.size !== installers.length) {
-      throw new Error(`${checksum} must list each installer once.`);
-    }
-    for (const name of installers) {
-      const hash = createHash('sha256');
-      for await (const chunk of createReadStream(join(directory, name))) hash.update(chunk);
-      if (hash.digest('hex') !== hashes.get(name)) throw new Error(`Checksum mismatch: ${name}`);
-    }
+    await verifyDownloadedAssets(directory, packages);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
-  console.log(`Verified ${installers.length} installers: ${release.url}`);
+  console.log(`Verified ${packages.length} release packages: ${release.url}`);
   return release.url;
 }
 

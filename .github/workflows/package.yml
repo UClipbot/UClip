@@ -23,7 +23,6 @@ jobs:
           - ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Package UClip '))) && 'ubuntu-22.04' || 'ubuntu-24.04' }}
           - windows-latest
           - macos-latest
-          - macos-15-intel
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -45,24 +44,34 @@ jobs:
         run: npm run tauri:build -- --debug
       - name: Install Linux packaging dependencies
         if: env.BUILD_INSTALLERS == 'true' && runner.os == 'Linux'
-        run: sudo apt-get install -y patchelf libfuse2
+        run: sudo apt-get install -y patchelf libfuse2 libarchive-tools
       - run: npm run package
         if: env.BUILD_INSTALLERS == 'true'
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
-      - name: Verify CLI in Linux installers
+      - name: Verify desktop executable and CLI in Linux packages
         if: env.BUILD_INSTALLERS == 'true' && runner.os == 'Linux'
         shell: bash
         run: |
           bundle="$PWD/target/release/bundle"
+          version="$(node -p 'require("./package.json").version')"
+          base="UClip_${version}_amd64"
           scratch="$(mktemp -d)"
-          expected="uclip $(node -p 'require("./package.json").version')"
-          dpkg-deb -x "$bundle"/deb/*.deb "$scratch/deb"
-          [[ "$("$scratch/deb/usr/bin/uclip" --version)" == "$expected" ]]
+          trap 'rm -rf "$scratch"' EXIT
           cd "$scratch"
-          "$bundle"/appimage/*.AppImage --appimage-extract usr/bin/uclip
-          [[ "$(squashfs-root/usr/bin/uclip --version)" == "$expected" ]]
-          UCLIP_LANG=zh-CN squashfs-root/usr/bin/uclip --help | grep -F "$(printf '\347\224\250\346\263\225')"
+
+          dpkg-deb -x "$bundle/deb/$base.deb" deb
+          mkdir rpm
+          bsdtar -xf "$bundle/rpm/UClip-${version}-1.x86_64.rpm" -C rpm
+          "$bundle/appimage/$base.AppImage" --appimage-extract 'usr/bin/uclip*'
+          tar -xzf "$bundle/tar.gz/$base.tar.gz"
+
+          for bin in deb/usr/bin rpm/usr/bin squashfs-root/usr/bin "$base"; do
+            echo "Checking $bin"
+            [[ -x "$bin/uclip-desktop" ]]
+            [[ "$("$bin/uclip" --version)" == "uclip $version" ]]
+            UCLIP_LANG=zh-CN "$bin/uclip" --help | grep -F '用法'
+          done
       - name: Verify CLI in Windows installer
         if: env.BUILD_INSTALLERS == 'true' && runner.os == 'Windows'
         shell: pwsh
@@ -94,7 +103,7 @@ jobs:
           cli="$app/Contents/MacOS/uclip"
           [[ "$("$cli" --version)" == "uclip $(node -p 'require("./package.json").version')" ]]
           UCLIP_LANG=zh-CN "$cli" --help | grep -F "$(printf '\347\224\250\346\263\225')"
-      - name: Upload installers
+      - name: Upload release packages
         if: env.BUILD_INSTALLERS == 'true'
         uses: actions/upload-artifact@v4
         with:
@@ -102,6 +111,8 @@ jobs:
           path: |
             target/release/bundle/deb/*.deb
             target/release/bundle/appimage/*.AppImage
+            target/release/bundle/rpm/*.rpm
+            target/release/bundle/tar.gz/*.tar.gz
             target/release/bundle/nsis/*.exe
             target/release/bundle/dmg/*.dmg
           if-no-files-found: error
@@ -163,7 +174,7 @@ jobs:
           });
           appendFileSync(GITHUB_OUTPUT, `run=${id}\n`);
           JS
-      - name: Download installers from the verified build
+      - name: Download release packages from the verified build
         if: steps.request.outputs.published != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -172,21 +183,12 @@ jobs:
         shell: bash
         run: |
           gh run download "$PACKAGE_RUN" --dir artifacts
-          shopt -s globstar nullglob
-          version="${TAG#v}"
-          deb=(artifacts/uclip-ubuntu-22.04/**/"UClip_${version}_amd64.deb")
-          appimage=(artifacts/uclip-ubuntu-22.04/**/"UClip_${version}_amd64.AppImage")
-          windows=(artifacts/uclip-windows-latest/**/"UClip_${version}_x64-setup.exe")
-          mac_arm=(artifacts/uclip-macos-latest/**/"UClip_${version}_aarch64.dmg")
-          mac_intel=(artifacts/uclip-macos-15-intel/**/"UClip_${version}_x64.dmg")
-          [[ ${#deb[@]} = 1 && ${#appimage[@]} = 1 && ${#windows[@]} = 1 && ${#mac_arm[@]} = 1 && ${#mac_intel[@]} = 1 ]]
-          mkdir release-files
-          cp -- "${deb[@]}" "${appimage[@]}" "${windows[@]}" "${mac_arm[@]}" "${mac_intel[@]}" release-files/
-          cd release-files
-          files=(*)
-          [[ ${#files[@]} = 5 ]]
-          sha256sum -- "${files[@]}" > SHA256SUMS.txt
-      - name: Tag the verified commit and publish its installers
+          node --input-type=module <<'JS'
+          import { collectReleaseFiles } from './scripts/release-ci.mjs';
+          const version = process.env.TAG.slice(1);
+          await collectReleaseFiles('artifacts', 'release-files', version);
+          JS
+      - name: Tag the verified commit and publish its release packages
         if: steps.request.outputs.published != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -210,7 +212,7 @@ jobs:
           else
             gh release create "$tag" release-files/* --draft --prerelease --verify-tag \
               --title "UClip $tag Preview" \
-              --notes "Preview installers for Windows, macOS (Apple Silicon and Intel), and Linux. Every installer includes the uclip CLI. Verify downloads with SHA256SUMS.txt."
+              --notes "Preview packages for Windows, macOS (Apple Silicon), and Linux (.deb, AppImage, .rpm, .tar.gz). Each package includes the uclip CLI. Verify downloads with SHA256SUMS.txt."
           fi
           gh release edit "$tag" --draft=false
       - name: Verify the published preview
@@ -221,8 +223,13 @@ jobs:
         run: |
           node --input-type=module <<'JS'
           import { appendFileSync } from 'node:fs';
-          import { verifyRelease } from './scripts/release-ci.mjs';
+          import { expectedReleaseAssets, verifyRelease } from './scripts/release-ci.mjs';
           const { GITHUB_REPOSITORY, GITHUB_STEP_SUMMARY, TAG } = process.env;
-          const url = await verifyRelease(GITHUB_REPOSITORY, TAG, TAG.slice(1));
-          appendFileSync(GITHUB_STEP_SUMMARY, `Published [UClip ${TAG}](${url}). All five installers passed SHA-256 verification.\n`);
+          const version = TAG.slice(1);
+          const url = await verifyRelease(GITHUB_REPOSITORY, TAG, version);
+          const count = expectedReleaseAssets(version).length;
+          appendFileSync(
+            GITHUB_STEP_SUMMARY,
+            `Published [UClip ${TAG}](${url}). All ${count} release packages passed SHA-256 verification.\n`,
+          );
           JS

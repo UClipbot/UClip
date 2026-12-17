@@ -5,23 +5,24 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const cli = fileURLToPath(new URL('../node_modules/@tauri-apps/cli/tauri.js', import.meta.url));
+const linuxBundles = ['deb', 'appimage', 'rpm', 'tar.gz'];
 const platforms = {
-  linux: { defaults: ['deb', 'appimage'], bundles: ['deb', 'appimage', 'rpm'] },
+  linux: { defaults: linuxBundles, bundles: linuxBundles },
   win32: { defaults: ['nsis'], bundles: ['nsis', 'msi'] },
   darwin: { defaults: ['app', 'dmg'], bundles: ['app', 'dmg'] },
 };
 
 const help = `Usage: npm run package -- [options]
 
-Build desktop installers that include the uclip CLI (release by default).
-  --bundles <list>  Comma-separated formats; Linux: deb,appimage,rpm;
+Build desktop packages that include the uclip CLI (release by default).
+  --bundles <list>  Comma-separated formats; Linux: deb,appimage,rpm,tar.gz;
                     Windows: nsis,msi; macOS: app,dmg
   --target <triple> Rust target on the same OS (or universal-apple-darwin)
   --debug           Debug build with the isolated development app identifier
-  --dry-run         Print the command without building
+  --dry-run         Preview the build without running it
   --help            Show this help
 
-Defaults: Linux deb,appimage; Windows nsis; macOS app,dmg.
+Defaults: Linux deb,appimage,rpm,tar.gz; Windows nsis; macOS app,dmg.
 Windows installers download WebView2 Evergreen during setup if it is missing.
 Install dependencies with npm ci first. Cargo always uses --locked.
 Outputs: target/[<target>/]<release|debug>/bundle/ (unless Cargo overrides it).
@@ -86,8 +87,13 @@ export function packageOptions(argv, platform = process.platform, arch = process
 export function buildArguments(options, cliPath = '../target/uclip-package/uclip') {
   const args = ['build', '--ci'];
   if (options.debug) args.push('--debug', '--config', 'src-tauri/tauri.dev.conf.json');
-  args.push('--config', JSON.stringify({ bundle: { active: true, externalBin: [cliPath] } }));
-  args.push('--bundles', options.bundles.join(','));
+  const bundles = options.bundles.filter((bundle) => bundle !== 'tar.gz');
+  if (bundles.length > 0) {
+    args.push('--config', JSON.stringify({ bundle: { active: true, externalBin: [cliPath] } }));
+    args.push('--bundles', bundles.join(','));
+  } else {
+    args.push('--no-bundle');
+  }
   if (options.target) args.push('--target', options.target);
   args.push('--', '--locked');
   return args;
@@ -99,11 +105,48 @@ export function cliTargets(target) {
     : [target];
 }
 
+export function tarArchiveName(version, target) {
+  const arch = { x86_64: 'amd64', aarch64: 'arm64' }[target.split('-')[0]];
+  if (!arch) throw new Error(`Unsupported Linux archive architecture for target: ${target}`);
+  return `UClip_${version}_${arch}`;
+}
+
 function run(executable, args, options = {}) {
   const result = spawnSync(executable, args, { cwd: root, stdio: 'inherit', ...options });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`${executable} exited with status ${result.status}`);
   return result.stdout;
+}
+
+export function createTarGzArchive({ targetDirectory, options, version, target, stage }) {
+  const profile = options.debug ? 'debug' : 'release';
+  const source = join(targetDirectory, options.target ?? '', profile);
+  const name = tarArchiveName(version, target);
+  const directory = join(stage, name);
+  mkdirSync(directory);
+  for (const binary of ['uclip-desktop', 'uclip']) {
+    copyFileSync(join(source, binary), join(directory, binary));
+  }
+
+  // Keep the builder's username and umask out of the archive.
+  const archive = `${name}.tar.gz`;
+  const staged = join(stage, archive);
+  run('tar', [
+    '--owner=0',
+    '--group=0',
+    '--numeric-owner',
+    '--mode=755',
+    '-czf',
+    staged,
+    '-C',
+    stage,
+    name,
+  ]);
+  const outputDir = join(source, 'bundle', 'tar.gz');
+  mkdirSync(outputDir, { recursive: true });
+  const output = join(outputDir, archive);
+  copyFileSync(staged, output);
+  return output;
 }
 
 function stageCli(options, targetDirectory, stage, minimumMacVersion) {
@@ -129,6 +172,7 @@ function stageCli(options, targetDirectory, stage, minimumMacVersion) {
       profile,
       `uclip${extension}`,
     );
+    if (options.bundles.length === 1 && options.bundles[0] === 'tar.gz') return built;
     const staged = join(stage, `uclip-${architecture}${extension}`);
     copyFileSync(built, staged);
     return staged;
@@ -136,6 +180,7 @@ function stageCli(options, targetDirectory, stage, minimumMacVersion) {
   if (binaries.length > 1) {
     run('lipo', ['-create', ...binaries, '-output', join(stage, `uclip-${target}`)]);
   }
+  return target;
 }
 
 export function checkVersions(npmVersion, lockVersion, appVersion, rustVersion) {
@@ -155,6 +200,9 @@ function main() {
   if (options.dryRun) {
     // JSON preserves spaces and quotes on every host; this is a preview, not shell code.
     console.log(JSON.stringify([process.execPath, cli, ...buildArguments(options)], null, 2));
+    if (options.bundles.includes('tar.gz')) {
+      console.error('Then create bundle/tar.gz/ with uclip-desktop and uclip.');
+    }
     return 0;
   }
   if (!existsSync(cli)) throw new Error('Local Tauri CLI is missing. Run npm ci first.');
@@ -189,9 +237,24 @@ function main() {
   mkdirSync(stageRoot, { recursive: true });
   const stage = mkdtempSync(join(stageRoot, 'uclip-package-'));
   try {
-    stageCli(options, workspace.target_directory, stage, config.bundle.macOS.minimumSystemVersion);
+    const target = stageCli(
+      options,
+      workspace.target_directory,
+      stage,
+      config.bundle.macOS.minimumSystemVersion,
+    );
     const cliPath = relative(join(root, 'src-tauri'), join(stage, 'uclip')).split(sep).join('/');
     run(process.execPath, [cli, ...buildArguments(options, cliPath)]);
+    if (options.bundles.includes('tar.gz')) {
+      const archive = createTarGzArchive({
+        targetDirectory: workspace.target_directory,
+        options,
+        version: config.version,
+        target,
+        stage,
+      });
+      console.log(`Created ${archive}`);
+    }
   } finally {
     rmSync(stage, { recursive: true, force: true });
   }

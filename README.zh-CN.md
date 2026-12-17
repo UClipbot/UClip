@@ -61,14 +61,16 @@ UClip 将你复制过的内容保存在本机 SQLite 数据库中，让你无需
 
 ## 下载与平台支持
 
-前往 [**GitHub Releases**](https://github.com/UClipbot/UClip/releases) 下载预览版安装包。所有桌面安装包均内置 `uclip` 命令行工具，并提供 `SHA256SUMS.txt` 用于校验。
+前往 [**GitHub Releases**](https://github.com/UClipbot/UClip/releases) 下载预览版。各平台的发布包均内置 `uclip` 命令行工具，可用 `SHA256SUMS.txt` 校验下载文件。
 
-| 平台 | 安装包格式 | 当前状态 |
+| 平台 | 发布包格式 | 当前状态 |
 | --- | --- | --- |
-| **Linux X11** | `.deb`、`AppImage` | 已在 Linux Mint 22 完成原生验证，支持采集与自动回粘 |
-| **Linux Wayland** | `.deb`、`AppImage` | KWin 和 Sway 已验证自动采集、系统写回及 GTK 文本回粘。Weston 已验证前台手动导入与写回。[查看桌面要求](#wayland) |
+| **Linux X11** | `.deb`、`AppImage`、`.rpm`、`.tar.gz` | 已在 Linux Mint 22 完成原生验证，支持采集与自动回粘 |
+| **Linux Wayland** | `.deb`、`AppImage`、`.rpm`、`.tar.gz` | KWin 和 Sway 已验证自动采集、系统写回及 GTK 文本回粘。Weston 已验证前台手动导入与写回。[查看桌面要求](#wayland) |
 | **Windows** | NSIS 安装程序（`.exe`） | 已有适配代码，原生验收测试待完成 |
-| **macOS** | Apple Silicon / Intel（`.dmg`） | 已有适配代码，原生验收测试待完成 |
+| **macOS** | Apple Silicon（`.dmg`） | 已有适配代码，原生验收测试待完成 |
+
+Linux 用户可以用系统包管理器安装 `.deb` 或 `.rpm`。使用 AppImage 时，先运行 `chmod +x UClip_*.AppImage` 添加执行权限，再打开文件。使用 `.tar.gz` 时，解压后进入解压目录，运行 `./uclip-desktop`。压缩包中的桌面程序需要系统提供 GTK 3、WebKitGTK 4.1、AppIndicator、D-Bus 和兼容的 `glibc`。
 
 > [!NOTE]
 > UClip 仍在积极开发中。归档导入或从 Cliporax 迁移请参阅[备份与迁移](#备份与迁移)。
@@ -144,8 +146,10 @@ UClip 将你复制过的内容保存在本机 SQLite 数据库中，让你无需
 
 ## 命令行与无桌面同步
 
-桌面安装包均内置 `uclip` 命令：
-- **Linux（`.deb`）**：自动安装到系统 `PATH`，直接运行 `uclip`。
+各平台的发布包都包含 `uclip` 命令。
+- 安装 Linux `.deb` 或 `.rpm` 后，可直接运行 `uclip`。
+- 使用 AppImage 时，运行 `./UClip_*.AppImage --appimage-extract usr/bin/uclip`，再运行 `./squashfs-root/usr/bin/uclip`。
+- 使用 `.tar.gz` 时，在解压目录中运行 `./uclip`，也可将该目录加入 `PATH`。
 - **Windows**：从 UClip 安装目录运行 `uclip.exe`。
 - **macOS**：`/Applications/UClip.app/Contents/MacOS/uclip`
 - **仅从源码安装 CLI**：`cargo install --locked --path crates/uclip-cli`
@@ -260,16 +264,16 @@ npm run dev
 npm run package
 ```
 
-在对应目标系统上构建：Linux 生成 `.deb` 与 `AppImage`，Windows 生成 NSIS 安装程序，macOS 生成 `.app` 与 `.dmg`。
+请在目标系统上构建。Linux 默认生成 `.deb`、AppImage、`.rpm` 和 `.tar.gz`，也可用 `npm run package -- --bundles rpm,tar.gz,appimage` 指定所需格式。Windows 生成 NSIS 安装程序，macOS 生成 `.app` 和 `.dmg`。
 
 <details>
 <summary><strong>各平台打包细节与 GitHub Actions 发布</strong></summary>
 
 - **Windows**：NSIS 安装程序（`bundle/nsis`）会复用系统已有的 WebView2 Evergreen 运行时（缺少时自动联网下载安装），MSVC C 运行库采用静态链接。
-- **Linux**：`.deb` 声明 GTK、WebKitGTK 与托盘依赖由包管理器安装；`AppImage` 内置这些库但仍依赖宿主系统 `glibc`，请在计划支持的最旧发行版基线上构建（CI 基线为 Ubuntu 22.04）。
+- **Linux** 的 CI 构建基线为 Ubuntu 22.04。`.deb` 和 `.rpm` 由包管理器安装依赖。AppImage 内置桌面运行库，仍依赖系统的 `glibc`。构建 `.tar.gz` 需要 GNU tar，压缩包仅包含同一目录下的 `uclip-desktop` 和 `uclip`。
 - **macOS**：应用包使用系统自带的 `WKWebView`。Tauri 默认在生成 DMG 前为应用包做临时签名，CI 挂载镜像后会验证应用签名。下载的安装包仍可能触发系统安全提示。使用 Developer ID 分发时，请设置 `APPLE_SIGNING_IDENTITY` 并配置 [Apple 公证](https://v2.tauri.app/distribute/sign/macos/)。
 - **GitHub Actions 打包与预览发布**：
-  - 在干净且已同步的 `main` 运行 `npm run release -- <版本号> --package-only`，即可更新版本并在一次 **UClip CI** 中产出 Linux、Windows、macOS Apple Silicon 与 Intel 共五个安装包。
+  - 在干净且已同步的 `main` 运行 `npm run release -- <版本号> --package-only`，即可更新版本并在一次 **UClip CI** 中为 Linux、Windows 和 macOS Apple Silicon 构建共六个发布包。
   - 使用 `npm run release:watch -- <版本号>` 跟踪打包进度（加 `--once` 单次查询）。
   - 运行 `npm run release -- <版本号>` 发布经校验的 GitHub 预览版（也可直接提升已用 `--package-only` 打包的版本）。详见[发布流程](AGENTS.md)。
 

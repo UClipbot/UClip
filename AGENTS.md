@@ -34,11 +34,11 @@
 ## 打包与发布完成条件
 
 1. 发布脚本运行 `npm run check`，以 `Package UClip <版本号>` 为提交标题提交版本改动，并推送到 `main`。明确发起发布时，同时推送指向同一提交的 `publish/v<版本号>` 分支作为发布请求。提升已打包版本时，只推送该发布请求。
-2. `UClip CI` 对该提交运行一次检查和打包。打包矩阵覆盖 Linux、Windows、macOS Apple Silicon 和 Intel，并检查安装包内 `uclip --version`。使用 `--package-only` 时，打包验证通过即完成。
-3. `package.yml` 的发布任务按提交 SHA 等待打包通过并取回产物，再创建指向同一提交的注释标签 `v<版本号>`，发布包含五个安装包和 `SHA256SUMS.txt` 的 GitHub 预览版。发布请求推送后，本地进程退出也不影响 GitHub Actions 继续执行。
-4. 发布任务和本地发布脚本均确认 Release 已公开，下载五个安装包及清单并重新计算 SHA-256。向用户报告 Release 链接、版本和提交，以及仍未通过或未执行的验证。
+2. `UClip CI` 对该提交运行一次检查和打包。打包矩阵覆盖 Linux、Windows 和 macOS Apple Silicon，并检查安装包内 `uclip --version`。使用 `--package-only` 时，打包验证通过即完成。
+3. `package.yml` 的发布任务按提交 SHA 等待打包通过并取回产物，再创建指向同一提交的注释标签 `v<版本号>`，发布包含六个发布包和 `SHA256SUMS.txt` 的 GitHub 预览版。发布请求推送后，本地进程退出也不影响 GitHub Actions 继续执行。
+4. 发布任务和本地发布脚本均确认 Release 已公开，下载六个发布包及清单并重新计算 SHA-256。向用户报告 Release 链接、版本和提交，以及仍未通过或未执行的验证。
 
-日常 `main` 推送和 PR 运行四平台检查及 Debug 编译。版本提交和手动触发的打包在同一个矩阵中运行检查、构建及验证安装包。
+日常 `main` 推送和 PR 运行三平台检查及 Debug 编译。版本提交和手动触发的打包在同一个矩阵中运行检查、构建及验证安装包。
 
 单独检测打包结果时，运行 `npm run release:watch -- <版本号>`。脚本按远端 `main` 中的版本提交及 SHA 跟踪，也支持已有的 `package/v<版本号>` 打包记录。状态有变化才输出，打包失败时返回非零。加 `--once` 可只查询一次。
 
