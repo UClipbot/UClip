@@ -79,9 +79,14 @@ pub(super) fn run_v2(
     output: OutputKind,
 ) -> Result<ExecutionOutput, PluginError> {
     let prepared = prepare_input_v2(input)?;
-    // Decoding a folded Base64 payload and validating UTF-8 at 16 MiB
-    // needs more fuel than v1. Scale only with the actual bounded input.
-    let budget = FUEL_BUDGET.max(320 * prepared.bytes.len() as u64);
+    // Highly compressible PNGs can hold millions of pixels in a few KiB.
+    // Charge for the validated image dimensions as well as encoded bytes,
+    // never exceeding the existing maximum for a 22 MiB item.
+    let pixels = prepared.width as u64 * prepared.height as u64;
+    let budget = FUEL_BUDGET
+        .max(320 * prepared.bytes.len() as u64)
+        .max(1600 * pixels)
+        .min(320 * V2_MAX_IO_BYTES as u64);
     // An identity copy of a text record is always TXT, including text starting
     // with a file signature. Decoded files still use the content-based type.
     let mut result = execute_wasm(wasm, action, &prepared, budget, |memory, raw| {

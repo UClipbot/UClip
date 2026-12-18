@@ -12,7 +12,7 @@ export type Label = {
 };
 
 export type PluginInputKind = 'text' | 'image' | 'item';
-export type PluginActionInputKind = 'text' | 'item';
+export type PluginActionInputKind = 'text' | 'image' | 'item';
 export type PluginOutputKind = 'text' | 'image' | 'bytes';
 export type PluginResultKind = 'text' | 'image' | 'file';
 
@@ -206,7 +206,15 @@ export function clipMatchesInput(clipType: Clip['type'], input: PluginInputKind)
 }
 
 export function pluginPermissionKey(manifest: Manifest): string {
-  if (manifest.apiVersion === 2) return 'plugin_permission_item_copy';
+  if (manifest.apiVersion === 2) {
+    if (
+      manifest.actions.length > 0 &&
+      manifest.actions.every((action) => action.input === 'image')
+    ) {
+      return 'plugin_permission_image_copy';
+    }
+    return 'plugin_permission_item_copy';
+  }
   return manifest.input === 'image' ? 'plugin_permission_image' : 'plugin_permission_text';
 }
 
@@ -214,7 +222,9 @@ export function pluginActionDescriptionKey(manifest: Manifest, action: PluginAct
   if (manifest.apiVersion === 2) {
     const input = action.input ?? 'item';
     if (action.output === 'bytes') {
-      return input === 'text' ? 'plugin_action_v2_text_to_bytes' : 'plugin_action_v2_item_to_bytes';
+      if (input === 'text') return 'plugin_action_v2_text_to_bytes';
+      if (input === 'image') return 'plugin_action_v2_image_to_bytes';
+      return 'plugin_action_v2_item_to_bytes';
     }
     return input === 'text' ? 'plugin_action_v2_text_to_text' : 'plugin_action_v2_item_to_text';
   }

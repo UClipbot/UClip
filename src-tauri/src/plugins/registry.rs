@@ -122,8 +122,13 @@ impl Package {
             2 => {
                 m.input == InputKind::Item
                     && m.actions.iter().all(|a| {
-                        a.input.is_some()
-                            && matches!(a.output, OutputKind::Text | OutputKind::Bytes)
+                        matches!(
+                            (a.input, a.output),
+                            (
+                                Some(ActionInput::Item | ActionInput::Text),
+                                OutputKind::Text | OutputKind::Bytes
+                            ) | (Some(ActionInput::Image), OutputKind::Bytes)
+                        )
                     })
             }
             _ => false,
@@ -605,6 +610,26 @@ mod tests {
     }
 
     #[test]
+    fn compressed_hd_input_has_enough_fuel_to_encode_jpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::open(dir.path()).unwrap();
+        let wasm = registry.bundled["app.uclip.image"].bytes().unwrap();
+        let input = ClipPayload::Image {
+            width: 1920,
+            height: 1080,
+            rgba: [190, 75, 153, 128].repeat(1920 * 1080),
+        };
+        let result = engine::run_v2(&wasm, 0, input, OutputKind::Bytes).unwrap();
+        assert!(matches!(
+            result,
+            engine::ExecutionOutput::File {
+                extension: "jpg",
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn local_copy_respects_text_even_if_it_looks_like_a_file() {
         let dir = tempfile::tempdir().unwrap();
         let mut registry = Registry::open(dir.path()).unwrap();
@@ -653,13 +678,70 @@ mod tests {
         };
         invalid(v1.clone(), "input", "item".into());
         invalid(v1.clone(), "action.input", "text".into());
+        invalid(v1.clone(), "action.input", "image".into());
         invalid(v1.clone(), "action.input", serde_json::Value::Null);
         invalid(v1, "action.output", "bytes".into());
         invalid(v2.clone(), "apiVersion", 3.into());
         invalid(v2.clone(), "input", "text".into());
+        invalid(v2.clone(), "input", "image".into());
         invalid(v2.clone(), "missing", serde_json::Value::Null);
+        invalid(v2.clone(), "action.input", serde_json::Value::Null);
+        // `actions[0]` outputs `text`; v2 `image` input is only valid with `output = "bytes"`.
         invalid(v2.clone(), "action.input", "image".into());
-        invalid(v2, "action.output", "image".into());
+        invalid(v2.clone(), "action.output", "image".into());
+
+        let mut v2_image_to_image = v2.clone();
+        v2_image_to_image["manifest"]["actions"][0]["input"] = "image".into();
+        v2_image_to_image["manifest"]["actions"][0]["output"] = "image".into();
+        assert!(serde_json::from_value::<Package>(v2_image_to_image)
+            .map_or(true, |p| p.validate().is_err()));
+
+        let mut v2_image_to_bytes = v2;
+        v2_image_to_bytes["manifest"]["actions"][0]["input"] = "image".into();
+        v2_image_to_bytes["manifest"]["actions"][0]["output"] = "bytes".into();
+        let parsed: Package = serde_json::from_value(v2_image_to_bytes).unwrap();
+        parsed.validate().unwrap();
+        assert!(!parsed.manifest.allows_screen_shortcut());
+    }
+
+    #[test]
+    fn v2_image_input_plugin_persists_without_allowing_screen_shortcuts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::open(dir.path()).unwrap();
+        let mut doc = serde_json::to_value(&registry.bundled["app.uclip.base64"]).unwrap();
+        doc["manifest"]["id"] = "org.example.image-toolbox".into();
+        doc["manifest"]["actions"] = serde_json::json!([
+            {
+                "id": "resize",
+                "name": { "zh": "调整尺寸", "en": "Resize" },
+                "input": "image",
+                "output": "bytes"
+            }
+        ]);
+        let path = dir.path().join("image-toolbox.uclip-plugin");
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let preview = registry.inspect(&path).unwrap();
+        assert!(!preview.manifest.allows_screen_shortcut());
+        registry
+            .change(preview.id(), &preview.digest, Change::Import)
+            .unwrap();
+        registry.persist().unwrap();
+
+        let mut reopened = Registry::open(dir.path()).unwrap();
+        let entry = reopened.entry(preview.id(), &preview.digest).unwrap();
+        assert_eq!(
+            entry.package.manifest.actions[0].input,
+            Some(ActionInput::Image)
+        );
+        assert!(!entry.package.manifest.allows_screen_shortcut());
+
+        reopened
+            .installed
+            .get_mut(preview.id())
+            .unwrap()
+            .screen_shortcut = Some("Alt+Shift+I".into());
+        reopened.persist().unwrap();
+        assert_eq!(Registry::open(dir.path()).err(), Some(Error::Invalid));
     }
 
     #[test]

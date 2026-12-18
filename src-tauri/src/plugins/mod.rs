@@ -42,6 +42,7 @@ enum InputKind {
 #[serde(rename_all = "lowercase")]
 enum ActionInput {
     Text,
+    Image,
     Item,
 }
 
@@ -346,63 +347,42 @@ async fn mutate(
     .await
 }
 
-#[tauri::command]
-pub(crate) async fn run_plugin(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    host: State<'_, Host>,
-    id: String,
-    digest: String,
-    action: String,
-    clip: Option<ClipVersion>,
-) -> Result<Output, Error> {
-    let _permit = host.running.try_acquire().map_err(|_| Error::Busy)?;
-    let registry = host.snapshot()?;
-    let entry = registry.entry(&id, &digest)?;
-    if !entry.enabled {
-        return Err(Error::Disabled);
-    }
-    let package = entry.package.clone();
-    let meta = &package.manifest;
-    let api_version = meta.api_version;
-    let (index, action) = meta
-        .actions
-        .iter()
-        .enumerate()
-        .find(|(_, a)| a.id == action)
-        .ok_or(Error::Invalid)?;
-    let output_kind = action.output;
+fn action_input_kind(meta: &registry::Manifest, action: &registry::Action) -> InputKind {
     // The registry requires an action-level input for v2 and forbids it for v1.
-    let input_kind = match action.input {
+    match action.input {
         Some(ActionInput::Item) => InputKind::Item,
         Some(ActionInput::Text) => InputKind::Text,
+        Some(ActionInput::Image) => InputKind::Image,
         None => meta.input,
-    };
-    let input = if let Some(clip) = clip {
-        let core = state.core.as_ref().map_err(|_| Error::Storage)?.clone();
-        let mut grants = ExtensionGrants::default();
-        match input_kind {
-            InputKind::Text => grants.selected_text = Some(clip),
-            InputKind::Image => grants.selected_image = Some(clip),
-            InputKind::Item => grants.selected_item = Some(clip),
-        }
-        let session = ExtensionSession::open(core, VERSION, grants).map_err(|_| Error::Invalid)?;
-        match input_kind {
-            InputKind::Text => ClipPayload::Text(session.read_selected_text().await?),
-            InputKind::Image => session.read_selected_image().await?,
-            InputKind::Item => session.read_selected_item().await?,
-        }
-    } else {
-        if !meta.allows_screen_shortcut() {
-            return Err(Error::Restricted);
-        }
-        screen::capture(&app).await?
-    };
-    // Screen permissions can stay open while the user disables or updates a plugin.
-    if !host.snapshot()?.entry(&id, &digest)?.enabled {
-        return Err(Error::Disabled);
     }
-    let (cached_output, result_kind, value) = worker(move || match api_version {
+}
+
+async fn read_clip_input(
+    core: uclip_core::CoreService,
+    input_kind: InputKind,
+    clip: ClipVersion,
+) -> Result<ClipPayload, Error> {
+    let mut grants = ExtensionGrants::default();
+    match input_kind {
+        InputKind::Text => grants.selected_text = Some(clip),
+        InputKind::Image => grants.selected_image = Some(clip),
+        InputKind::Item => grants.selected_item = Some(clip),
+    }
+    let session = ExtensionSession::open(core, VERSION, grants).map_err(|_| Error::Invalid)?;
+    match input_kind {
+        InputKind::Text => Ok(ClipPayload::Text(session.read_selected_text().await?)),
+        InputKind::Image => Ok(session.read_selected_image().await?),
+        InputKind::Item => Ok(session.read_selected_item().await?),
+    }
+}
+
+fn execute_package(
+    package: &registry::Package,
+    index: usize,
+    input: ClipPayload,
+    output_kind: OutputKind,
+) -> Result<(Content, ResultKind, String), Error> {
+    match package.manifest.api_version {
         1 => {
             let payload = engine::run(&package.bytes()?, index, input, output_kind)?;
             let (kind, value) = match &payload {
@@ -445,8 +425,50 @@ pub(crate) async fn run_plugin(
             Ok((Content::Pending(output), kind, String::new()))
         }
         _ => Err(Error::Invalid),
-    })
-    .await?;
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn run_plugin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: State<'_, Host>,
+    id: String,
+    digest: String,
+    action: String,
+    clip: Option<ClipVersion>,
+) -> Result<Output, Error> {
+    let _permit = host.running.try_acquire().map_err(|_| Error::Busy)?;
+    let registry = host.snapshot()?;
+    let entry = registry.entry(&id, &digest)?;
+    if !entry.enabled {
+        return Err(Error::Disabled);
+    }
+    let package = entry.package.clone();
+    let meta = &package.manifest;
+    let (index, action) = meta
+        .actions
+        .iter()
+        .enumerate()
+        .find(|(_, a)| a.id == action)
+        .ok_or(Error::Invalid)?;
+    let output_kind = action.output;
+    let input_kind = action_input_kind(meta, action);
+    let input = if let Some(clip) = clip {
+        let core = state.core.as_ref().map_err(|_| Error::Storage)?.clone();
+        read_clip_input(core, input_kind, clip).await?
+    } else {
+        if !meta.allows_screen_shortcut() {
+            return Err(Error::Restricted);
+        }
+        screen::capture(&app).await?
+    };
+    // Screen permissions can stay open while the user disables or updates a plugin.
+    if !host.snapshot()?.entry(&id, &digest)?.enabled {
+        return Err(Error::Disabled);
+    }
+    let (cached_output, result_kind, value) =
+        worker(move || execute_package(&package, index, input, output_kind)).await?;
     let token = Uuid::new_v4().to_string();
     host.remember(
         Cached {
@@ -662,5 +684,85 @@ mod tests {
         reg.change(id, &digest, Change::Disable).unwrap();
         *host.registry.lock().unwrap() = Ok(reg);
         assert_eq!(copy(), Err(Error::Disabled));
+    }
+
+    #[test]
+    fn image_actions_use_full_color_image_grants_and_produce_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::open(dir.path()).unwrap();
+        let id = "app.uclip.image";
+        let digest = registry
+            .list()
+            .into_iter()
+            .find(|p| p.id() == id)
+            .unwrap()
+            .digest_for_test()
+            .to_owned();
+        registry.change(id, &digest, Change::Install).unwrap();
+        let package = &registry.entry(id, &digest).unwrap().package;
+        assert!(!package.manifest.allows_screen_shortcut());
+        let color = [12, 99, 165, 128];
+        // Odd dimensions exercise boundary pixels. V1 would rescale to 1280 first.
+        let original_image = ClipPayload::Image {
+            width: 1401,
+            height: 3,
+            rgba: color.repeat(1401 * 3),
+        };
+        tauri::async_runtime::block_on(async {
+            let core = uclip_core::CoreService::open(dir.path().join("clips.sqlite3"))
+                .await
+                .unwrap();
+            let text_clip = core
+                .create_clip_version(ClipPayload::Text("plain text".into()), None)
+                .await
+                .unwrap();
+            let image_clip = core
+                .create_clip_version(original_image.clone(), None)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                read_clip_input(core.clone(), InputKind::Image, text_clip).await,
+                Err(Error::Restricted)
+            );
+            let read = read_clip_input(core, InputKind::Image, image_clip)
+                .await
+                .unwrap();
+            assert_eq!(read, original_image);
+
+            for (index, action) in package.manifest.actions.iter().enumerate() {
+                assert_eq!(
+                    action_input_kind(&package.manifest, action),
+                    InputKind::Image
+                );
+                let (content, kind, value) =
+                    execute_package(package, index, read.clone(), action.output).unwrap();
+                assert_eq!(kind, ResultKind::File);
+                assert!(value.is_empty());
+                let Content::Pending(ExecutionOutput::File { extension, bytes }) = content else {
+                    panic!("file expected")
+                };
+                match action.id.as_str() {
+                    "half" => {
+                        assert_eq!(extension, "png");
+                        let image = image::load_from_memory(&bytes).unwrap().to_rgba8();
+                        assert_eq!(image.dimensions(), (701, 2));
+                        assert_eq!(image.get_pixel(700, 1).0, color);
+                    }
+                    "pdf" => assert_eq!(extension, "pdf"),
+                    "jpeg" | "compress" => {
+                        assert_eq!(extension, "jpg");
+                        let image = image::load_from_memory(&bytes).unwrap().to_rgb8();
+                        assert_eq!(image.dimensions(), (1401, 3));
+                        for (value, expected) in
+                            image.get_pixel(0, 0).0.into_iter().zip([133, 177, 210])
+                        {
+                            assert!(value.abs_diff(expected) < 6);
+                        }
+                    }
+                    _ => panic!("unexpected image action"),
+                }
+            }
+        });
     }
 }

@@ -164,6 +164,43 @@ const base64Plugin: PluginInfo = {
   screenAvailable: false,
 };
 
+const imageToolboxPlugin: PluginInfo = {
+  manifest: {
+    apiVersion: 2,
+    id: 'app.uclip.image-toolbox',
+    version: '1.0.0',
+    author: 'UClip',
+    name: { zh: '图片工具箱', en: 'Image Toolbox' },
+    description: {
+      zh: '本地转换、缩放和压缩图片',
+      en: 'Convert, resize, and compress images locally',
+    },
+    input: 'item',
+    actions: [
+      {
+        id: 'to-jpg',
+        name: { zh: '转为 JPG 文件', en: 'Convert to JPG file' },
+        input: 'image',
+        output: 'bytes',
+      },
+      {
+        id: 'resize-half',
+        name: { zh: '缩放到 50%', en: 'Resize to 50%' },
+        input: 'image',
+        output: 'bytes',
+      },
+    ],
+  },
+  digest: 'd'.repeat(64),
+  installed: true,
+  enabled: true,
+  bundled: true,
+  update: null,
+  itemShortcut: { code: 'KeyI', primary: true, alt: false, shift: true },
+  screenShortcut: null,
+  screenAvailable: false,
+};
+
 const textClip: Clip = {
   id: 'clip-text-1',
   revision: 'rev-1',
@@ -537,6 +574,124 @@ describe('clip filtering and in-window item shortcut matching', () => {
       expect(translate('en', key)).not.toBe(key);
       expect(translate('zh-CN', key)).not.toBe(key);
     }
+  });
+
+  test('filters v2 image-input actions only for images, forbids screen capture, and resolves bilingual labels', () => {
+    const all = [qrScanner, clipEncode, base64Plugin, imageToolboxPlugin];
+    const fileClip: Clip = { ...textClip, id: 'clip-file-1', type: 'file' };
+    const mixedV2Plugin: PluginInfo = {
+      ...base64Plugin,
+      manifest: {
+        ...base64Plugin.manifest,
+        id: 'org.example.mixed-v2',
+        actions: [
+          {
+            id: 'any',
+            name: { zh: '通用', en: 'Any' },
+            input: 'item',
+            output: 'text',
+          },
+          {
+            id: 'text-only',
+            name: { zh: '仅文本', en: 'Text only' },
+            input: 'text',
+            output: 'bytes',
+          },
+          {
+            id: 'image-only',
+            name: { zh: '仅图片', en: 'Image only' },
+            input: 'image',
+            output: 'bytes',
+          },
+        ],
+      },
+    };
+    const textOnlyV2Manifest = {
+      ...base64Plugin.manifest,
+      id: 'app.uclip.table',
+      actions: [
+        {
+          id: 'to-csv',
+          name: { zh: '转为 CSV', en: 'Convert to CSV' },
+          input: 'text' as const,
+          output: 'text' as const,
+        },
+      ],
+    };
+
+    expect(isDirectCopyPlugin(imageToolboxPlugin)).toBe(true);
+    expect(supportsScreenShortcut(imageToolboxPlugin)).toBe(false);
+    expect(enabledScreenPlugins(all).map((p) => p.manifest.id)).toEqual(['app.uclip.qr-scanner']);
+
+    // Image-only v2 plugin is hidden on text/file/deleted/unversioned clips and shown on images.
+    expect(enabledActionsForClip(imageToolboxPlugin, textClip)).toEqual([]);
+    expect(enabledActionsForClip(imageToolboxPlugin, fileClip)).toEqual([]);
+    expect(enabledActionsForClip(imageToolboxPlugin, { ...imageClip, deleted: true })).toEqual([]);
+    expect(
+      enabledActionsForClip(imageToolboxPlugin, { ...imageClip, revision: undefined }),
+    ).toEqual([]);
+    expect(enabledActionsForClip(imageToolboxPlugin, imageClip).map((a) => a.id)).toEqual([
+      'to-jpg',
+      'resize-half',
+    ]);
+    expect(enabledPluginsForClip(all, textClip).map((p) => p.manifest.id)).toEqual([
+      'app.uclip.clip-item-encode',
+      'app.uclip.base64',
+    ]);
+    expect(enabledPluginsForClip(all, imageClip).map((p) => p.manifest.id)).toEqual([
+      'app.uclip.qr-scanner',
+      'app.uclip.base64',
+      'app.uclip.image-toolbox',
+    ]);
+    expect(
+      enabledPluginActionsForClip(all, imageClip)
+        .filter(({ plugin }) => plugin.manifest.id === imageToolboxPlugin.manifest.id)
+        .map(({ action, isPrimary }) => `${action.id}:${isPrimary}`),
+    ).toEqual(['to-jpg:true', 'resize-half:false']);
+
+    // Mixed v2 plugin filters each action by its declared input.
+    expect(enabledActionsForClip(mixedV2Plugin, textClip).map((a) => a.id)).toEqual([
+      'any',
+      'text-only',
+    ]);
+    expect(enabledActionsForClip(mixedV2Plugin, imageClip).map((a) => a.id)).toEqual([
+      'any',
+      'image-only',
+    ]);
+
+    // Primary action input check matches image only and rejects text/file.
+    const primary = primaryPluginAction(imageToolboxPlugin)!;
+    const primaryInput = actionInputFor(imageToolboxPlugin, primary);
+    expect(primaryInput).toBe('image');
+    expect(clipMatchesInput('image', primaryInput)).toBe(true);
+    expect(clipMatchesInput('text', primaryInput)).toBe(false);
+    expect(clipMatchesInput('file', primaryInput)).toBe(false);
+    expect(pluginSelectClipMessageKey(primaryInput)).toBe('plugin_select_single_image_clip');
+
+    // Permission and action description keys differentiate v2 image-only from item/text and v1.
+    expect(pluginPermissionKey(clipEncode.manifest)).toBe('plugin_permission_text');
+    expect(pluginPermissionKey(qrScanner.manifest)).toBe('plugin_permission_image');
+    expect(pluginPermissionKey(base64Plugin.manifest)).toBe('plugin_permission_item_copy');
+    expect(pluginPermissionKey(textOnlyV2Manifest)).toBe('plugin_permission_item_copy');
+    expect(pluginPermissionKey(mixedV2Plugin.manifest)).toBe('plugin_permission_item_copy');
+    expect(pluginPermissionKey(imageToolboxPlugin.manifest)).toBe('plugin_permission_image_copy');
+    expect(
+      pluginActionDescriptionKey(
+        imageToolboxPlugin.manifest,
+        imageToolboxPlugin.manifest.actions[0]!,
+      ),
+    ).toBe('plugin_action_v2_image_to_bytes');
+
+    for (const key of [
+      'plugin_permission_image_copy',
+      'plugin_action_v2_image_to_bytes',
+      'plugin_select_single_image_clip',
+    ]) {
+      expect(translate('en', key)).not.toBe(key);
+      expect(translate('zh-CN', key)).not.toBe(key);
+    }
+    expect(translate('en', 'plugin_permission_image_copy').toLowerCase()).not.toContain('screen');
+    expect(translate('zh-CN', 'plugin_permission_image_copy')).not.toContain('屏幕');
   });
 
   test('matches enabled installed plugin item shortcut in main window', () => {
