@@ -137,9 +137,16 @@ Open **Settings → Plugin Market** on the desktop to install, disable, or unins
 - **Copy as File** puts text or a color image on the clipboard as a pasteable TXT or PNG file.
 - **Text Cleanup** rejoins paragraphs or removes excess spaces, blank lines and duplicate lines.
 - **Table Converter** converts Excel clipboard text, CSV, Markdown tables and flat JSON object arrays.
+- **JSON Toolkit** formats, minifies, quotes, unquotes and validates JSON. Formatting preserves key order and numeric literals.
+- **URL Toolkit** extracts links, strips known tracking keys, encodes and decodes URL components and parses ordered query pairs.
+- **Timestamp Converter** converts Unix seconds and milliseconds, UTC and Beijing time. Up to ten digits means seconds. Longer integers mean milliseconds. Dates without offsets use UTC+08:00.
+- **Case Converter** converts identifiers to camelCase, PascalCase, snake_case, kebab-case or CONSTANT_CASE.
+- **Text Extractor** finds emails, mainland Chinese mobile numbers, IPs, links or numbers in source order.
 
-For these three plugins choose local processing or AI in the menu on a text item. Local operations work offline. The AI option sends the complete text (up to 64 KiB) to your configured service for review before copying. For a TXT file, AI tidies the layout. Image actions and plugin shortcuts always run locally.
+For these eight tools choose local processing or AI in the menu on a text item. Local operations work offline. The AI option sends the complete text (up to 64 KiB) to your configured service for review before copying. For a TXT file, AI tidies the layout. Plugin shortcuts always run locally.
 
+- **Privacy Redactor** masks common phones, ID numbers, email addresses and credentials locally. Check the preview before copying it or sending it for AI review. Rules can miss sensitive information.
+- **Image Toolkit** compresses images to JPEG, halves dimensions to transparent PNG, converts to high-quality JPEG or makes a one-page PDF. JPEG and PDF flatten transparency onto white. Limit of 4,194,304 pixels and 16 MiB of PNG data. AI receives only dimensions, whether transparency is present and your stated goal. Confirm the suggested preset to generate the file locally.
 - **Base64 Codec** encodes text or a PNG as Base64, Base64URL or a data URL. Decoding copies text, an image or a file immediately. You can also request text or a file explicitly. Raw UTF-8, PNG and decoded data are limited to 16 MiB. Encoded text including headers and line breaks can occupy up to 22 MiB. Use the notification to preview, copy as a file or save the original bytes. Dismissing it leaves the clipboard intact. Results stay out of history.
 - **Clip Item Encode** generates a QR code from one selected text record. Choose **Generate QR Code** from its menu. Oversized text triggers an error without truncation.
 - **QR Scanner** reads an image record from its menu. To scan the display under the pointer, open **More → Screen · Scan QR Code**. UClip briefly hides its main window. Wayland uses the system screenshot dialog. Keep one QR code in view.
