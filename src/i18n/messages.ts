@@ -1,5 +1,9 @@
 // Stable English message IDs; keep user content out of this catalog.
 export const english = {
+  redact_warning: 'Local preview. Rules may miss sensitive data. Review before copying or sending.',
+  redact_disclosure: 'AI review sends only the preview above to {0} using {1}.',
+  redact_copy: 'Copy local preview',
+  redact_review: 'Review preview with AI',
   translate: 'Translate',
   translate_item: 'Translate text…',
   translation_save: 'Save translation settings',
@@ -853,6 +857,10 @@ export const english = {
 } as const;
 
 export const chinese: Record<keyof typeof english, string> = {
+  redact_warning: '本地脱敏预览。规则可能遗漏敏感信息，请在复制或发送前核对。',
+  redact_disclosure: 'AI 复查仅将上面的预览发送给 {0} 的 {1} 模型。',
+  redact_copy: '复制本地结果',
+  redact_review: '发送预览给 AI 复查',
   translate: '翻译',
   translate_item: '翻译此条文本…',
   translation_save: '保存翻译设置',

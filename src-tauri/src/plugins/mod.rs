@@ -132,6 +132,22 @@ impl Host {
             .is_ok_and(|registry| registry.allows_transform(id, digest, action))
     }
 
+    /// Redeem only the local redaction result the user just reviewed.
+    pub(crate) fn redacted_text(&self, token: &str, digest: &str) -> Option<String> {
+        let last = self.last.lock().ok()?;
+        let cached = last.as_ref()?;
+        if cached.token != token || cached.created.elapsed() >= RESULT_TTL {
+            return None;
+        }
+        if cached.plugin != "app.uclip.redact" || cached.digest != digest {
+            return None;
+        }
+        match &cached.output {
+            Content::Legacy(ClipPayload::Text(text)) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
     pub(crate) async fn copy_transformed_file(
         &self,
         text: String,

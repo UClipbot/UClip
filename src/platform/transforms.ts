@@ -18,6 +18,7 @@ const tools = new Set([
   'app.uclip.naming',
   'app.uclip.url',
   'app.uclip.extract',
+  'app.uclip.redact',
 ]);
 
 export function hasTransformChoice(plugin: PluginInfo, type: string) {
@@ -30,17 +31,23 @@ export function hasTransformChoice(plugin: PluginInfo, type: string) {
   );
 }
 
-export function transformSource(input: TransformInput, target: Target, action: string) {
+export function transformSource(
+  input: TransformInput,
+  target: Target,
+  action: string,
+  previewToken?: string,
+) {
   if (input.kind === 'selection') return { kind: input.kind, text: input.text, target };
   if (input.kind === 'item') return { kind: input.kind, clip: input.clip, target };
   const { plugin, clip } = input;
   if (!hasTransformChoice(plugin, 'text') || !plugin.manifest.actions.some((a) => a.id === action))
     throw 'changed';
-  return {
-    kind: input.kind,
-    clip,
-    plugin: { id: plugin.manifest.id, digest: plugin.digest, action },
-  };
+  const ref = { id: plugin.manifest.id, digest: plugin.digest, action };
+  if (ref.id === 'app.uclip.redact') {
+    if (!previewToken) throw 'changed';
+    return { kind: 'redacted', token: previewToken, plugin: ref };
+  }
+  return { kind: input.kind, clip, plugin: ref };
 }
 
 export type TranslationSettings = {

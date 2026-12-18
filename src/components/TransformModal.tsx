@@ -8,6 +8,9 @@ import {
   type AiSettingsSnapshot,
 } from '../platform/ai';
 import {
+  pluginClient,
+  pluginErrorMessageKey,
+  type PluginRunResult,
   localizedPluginLabel,
   pluginActionLabel,
   type PluginAction,
@@ -38,6 +41,9 @@ export function TransformModal({
 }) {
   const plugin = input.kind === 'plugin' ? input.plugin : null;
   const file = plugin?.manifest.id === 'app.uclip.copy-file';
+  const redact = plugin?.manifest.id === 'app.uclip.redact';
+  const [preview, setPreview] = useState<PluginRunResult>();
+  const [previewError, setPreviewError] = useState('');
   const [target, setTarget] = useState<Target>('auto');
   const [action, setAction] = useState(plugin?.manifest.actions[0]);
   const [settings, setSettings] = useState<AiSettingsSnapshot>();
@@ -71,7 +77,7 @@ export function TransformModal({
       const text = await transformClient.run(
         id,
         snapshot.revision,
-        transformSource(input, target, action?.id ?? ''),
+        transformSource(input, target, action?.id ?? '', preview?.token),
       );
       if (request.current === id) setResult(text);
     } catch (failure) {
@@ -121,6 +127,50 @@ export function TransformModal({
       if (id) void aiClient.cancel(id).catch(() => {});
     };
   }, []);
+  useEffect(() => {
+    if (!redact || input.kind !== 'plugin') return;
+    let active = true;
+    let token: string | undefined;
+    const dismiss = (token: string) =>
+      void pluginClient.result({ token, operation: 'dismiss' }).catch(() => {});
+    // Let the initial StrictMode effect clean up before acquiring the plugin worker.
+    void Promise.resolve().then(async () => {
+      if (!active) return;
+      try {
+        const result = await pluginClient.run({
+          id: input.plugin.manifest.id,
+          digest: input.plugin.digest,
+          action: 'mask',
+          clip: input.clip,
+        });
+        if (!active) {
+          dismiss(result.token);
+          return;
+        }
+        token = result.token;
+        setPreview(result);
+      } catch (failure) {
+        if (active) setPreviewError(pluginErrorMessageKey(failure));
+      }
+    });
+    return () => {
+      active = false;
+      if (token) dismiss(token);
+    };
+  }, [redact, input]);
+  async function copyMasked() {
+    if (!preview || copying) return;
+    setCopying(true);
+    setError('');
+    try {
+      await pluginClient.result({ token: preview.token, operation: 'copy' });
+      setCopied(true);
+    } catch (failure) {
+      setError(pluginErrorMessageKey(failure));
+    } finally {
+      setCopying(false);
+    }
+  }
   async function copy() {
     if (!request.current || copying) return;
     setCopying(true);
@@ -178,8 +228,14 @@ export function TransformModal({
             </label>
           )
         )}
-        <div className="transform-source" dir="auto">
-          {source}
+        {redact && <span className="transform-help">{t('redact_warning')}</span>}
+        {previewError && (
+          <span role="alert" className="destructive">
+            {t(previewError)}
+          </span>
+        )}
+        <div className="transform-source" data-testid="transform-source" dir="auto">
+          {redact ? (preview?.value ?? (previewError ? '' : t('plugin_running'))) : source}
         </div>
         {result && (
           <div className="transform-output" dir="auto" data-testid="transform-output">
@@ -210,7 +266,7 @@ export function TransformModal({
               </p>
             ) : (
               <p>
-                {t('transform_disclosure', {
+                {t(redact ? 'redact_disclosure' : 'transform_disclosure', {
                   0: formatAiEndpoint(settings.baseUrl),
                   1: settings.model,
                 })}
@@ -225,7 +281,17 @@ export function TransformModal({
             </button>
           ) : (
             <>
-              {input.kind === 'plugin' && action && (
+              {redact && !result && (
+                <button
+                  className="primary-button"
+                  data-testid="transform-local"
+                  disabled={!preview || copying}
+                  onClick={() => void copyMasked()}
+                >
+                  {t('redact_copy')}
+                </button>
+              )}
+              {!redact && input.kind === 'plugin' && action && (
                 <button
                   type="button"
                   data-testid="transform-local"
@@ -246,11 +312,19 @@ export function TransformModal({
                   type="button"
                   data-testid="transform-ai"
                   className={plugin || result ? 'secondary-button' : 'primary-button'}
-                  disabled={!settings || copying}
+                  disabled={!settings || copying || (redact && !preview)}
                   onClick={() => settings && void run(settings)}
                 >
                   <Icon name="robot" size={15} />
-                  {t(result ? 'transform_again' : plugin ? 'transform_ai' : 'translate')}
+                  {t(
+                    result
+                      ? 'transform_again'
+                      : redact
+                        ? 'redact_review'
+                        : plugin
+                          ? 'transform_ai'
+                          : 'translate',
+                  )}
                 </button>
               )}
               {result && (

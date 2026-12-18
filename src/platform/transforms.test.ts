@@ -53,3 +53,14 @@ test('each shared text action sends identifiers and revision, never a clipped pr
   }
   expect(hasTransformChoice(installed('base64'), 'text')).toBe(false);
 });
+
+test('privacy review uses only a preview token and cannot use the original record', () => {
+  const plugin = installed('redact');
+  const input = { kind: 'plugin' as const, plugin, clip, excerpt: 'private' };
+  expect(() => transformSource(input, 'auto', 'mask')).toThrow();
+  expect(transformSource(input, 'auto', 'mask', 'safe-preview')).toEqual({
+    kind: 'redacted',
+    token: 'safe-preview',
+    plugin: { id: plugin.manifest.id, digest: plugin.digest, action: 'mask' },
+  });
+});

@@ -22,6 +22,7 @@ pub(crate) struct Transform {
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 enum Source {
     Selection { text: String, target: Target },
+    Redacted { token: String, plugin: Action },
     Item { clip: ClipVersion, target: Target },
     Plugin { clip: ClipVersion, plugin: Action },
 }
@@ -130,6 +131,16 @@ pub(crate) async fn ai_transform(
     let ai = assistant(&state)?;
     let (prompt, plugin, clip, selection) = match source {
         Source::Selection { text, target } => (target.instruction(), None, None, Some(text)),
+        Source::Redacted { token, plugin } => {
+            if plugin.id != "app.uclip.redact" || plugin.action != "mask" {
+                return Err(AiError::Config);
+            }
+            plugin.check(&host)?;
+            let preview = host
+                .redacted_text(&token, &plugin.digest)
+                .ok_or(AiError::Changed)?;
+            ("Review this locally masked text for remaining names, addresses, credentials, IDs, contact details and other personal information. Replace those values with neutral placeholders. Preserve existing masks, labels and formatting. Never infer missing values.".to_owned(), Some(plugin), None, Some(preview))
+        }
         Source::Item { clip, target } => (target.instruction(), None, Some(clip), None),
         Source::Plugin { clip, plugin } => {
             (plugin.prompt()?.to_owned(), Some(plugin), Some(clip), None)
