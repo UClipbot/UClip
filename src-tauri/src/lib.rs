@@ -16,6 +16,7 @@ mod paste;
 mod paths;
 mod pinned_image;
 mod platform;
+mod plugins;
 mod quick_paste;
 #[cfg(target_os = "linux")]
 mod status_notifier;
@@ -156,6 +157,12 @@ pub fn run() {
             ai::cancel_ai,
             ai::confirm_ai_trash,
             ai::copy_ai_result,
+            plugins::plugins_list,
+            plugins::run_plugin,
+            plugins::plugin_result,
+            plugins::inspect_plugin,
+            plugins::change_plugin,
+            plugins::plugin_shortcuts,
             commands::get_settings,
             commands::sync_status,
             commands::sync_history_usage,
@@ -325,6 +332,13 @@ pub fn run() {
                 })
                 .await
                 .unwrap_or_default();
+                let plugins_dir = paths::data_dir(&handle).ok();
+                let plugins = tauri::async_runtime::spawn_blocking(move || {
+                    plugins::Host::open(plugins_dir.as_deref())
+                })
+                .await
+                .unwrap_or_else(|_| plugins::Host::open(None));
+                handle.manage(plugins);
                 handle.manage(AppState {
                     ai,
                     core: startup,
@@ -405,6 +419,7 @@ pub fn run() {
                         .show()
                         .and_then(|_| window.set_focus())
                         .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?;
+                    plugins::shortcuts::restore(&handle).await;
                     Ok::<(), AppError>(())
                 }
                 .await;

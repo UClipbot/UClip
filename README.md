@@ -120,6 +120,17 @@ Click the robot beside Search in the bottom toolbar. Type in the search area and
 
 AI is off by default. Normal capture and search do not call a model. Check that you trust the configured service before sending prompts or attaching text.
 
+### Plugin Market
+
+Open **Settings → Plugin Market** on the desktop to install, disable, or uninstall plugins. UClip includes an offline catalog and accepts local `.uclip-plugin` packages. Check the author, input scope, and actions before installing a package from a trusted source. Plugins run locally in a WebAssembly sandbox without network or history browsing access.
+
+- **Clip Item Encode** generates a QR code from one selected text record. Choose **Generate QR Code** from its menu. Oversized text triggers an error without truncation.
+- **QR Scanner** reads an image record from its menu. To scan the display under the pointer, open **More → Screen · Scan QR Code**. UClip briefly hides its main window. Wayland uses the system screenshot dialog. Keep one QR code in view.
+
+Copy the result or save it as a new record. URLs appear as plain text. Each plugin card lets you record or clear a shortcut for a single selected record in the main list. Image plugins also support a global screen shortcut. Shortcuts start unassigned. Disabling a plugin releases its shortcuts until you enable it again.
+
+The sibling project `../uclip-plugin-market` contains the plugin sources and build scripts. To refresh the catalog, run `npm run build && npm test` there and copy `market/index.json` to `src-tauri/plugin-market/index.json` here before rebuilding the desktop app. The app builds independently from the checked-in snapshot.
+
 ## Encrypted Sync
 
 Keep history synchronized across devices without a central UClip account. LAN sync and remote storage run independently and can be combined.

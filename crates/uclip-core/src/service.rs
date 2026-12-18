@@ -162,7 +162,7 @@ impl CoreService {
         Self::read_on(&self.reader, &self.read_admission, operation).await
     }
 
-    async fn history_read_only<T: Send + 'static>(
+    pub(crate) async fn history_read_only<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&rusqlite::Connection) -> Result<T, AppError> + Send + 'static,
     ) -> Result<T, AppError> {

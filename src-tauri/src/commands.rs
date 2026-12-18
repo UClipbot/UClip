@@ -568,7 +568,15 @@ pub async fn set_hardware_acceleration(
     }
 }
 
-struct DesktopMutation<'a>(&'a std::sync::atomic::AtomicBool);
+pub(crate) struct DesktopMutation<'a>(&'a std::sync::atomic::AtomicBool);
+impl<'a> DesktopMutation<'a> {
+    pub(crate) fn reserve(flag: &'a std::sync::atomic::AtomicBool) -> Result<Self, AppError> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| AppError::new(uclip_core::ErrorCode::Busy))?;
+        Ok(Self(flag))
+    }
+}
+
 impl Drop for DesktopMutation<'_> {
     fn drop(&mut self) {
         self.0.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -589,18 +597,10 @@ pub async fn update_quick_paste_settings(
     request: uclip_core::UpdateQuickPastePreferences,
 ) -> Result<uclip_core::QuickPasteSettings, AppError> {
     use crate::{desktop, quick_paste};
-    use std::sync::atomic::Ordering;
     use uclip_core::ErrorCode;
 
     let desktop = app.state::<desktop::DesktopState>();
-    if desktop
-        .updating
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err(AppError::new(ErrorCode::Busy));
-    }
-    let _reservation = DesktopMutation(&desktop.updating);
+    let _reservation = DesktopMutation::reserve(&desktop.updating)?;
     let core = state.core.as_ref().map_err(Clone::clone)?;
     let existing = quick_paste::settings(&app)?;
     if existing.preferences.revision != request.expected_revision {
@@ -631,7 +631,9 @@ pub async fn update_quick_paste_settings(
             .preferences()
             .ok_or_else(|| AppError::new(ErrorCode::Unavailable))?
             .shortcut;
-        if next == desktop::parse_shortcut(&main)? {
+        if next == desktop::parse_shortcut(&main)?
+            || crate::plugins::shortcuts::reserved(&app, next)
+        {
             return Err(AppError::new(ErrorCode::ShortcutConflict));
         }
     }
@@ -675,21 +677,16 @@ pub async fn update_desktop_preferences(
     use uclip_core::ErrorCode;
     use {std::sync::atomic::Ordering, tauri::Manager};
     let desktop = app.state::<crate::desktop::DesktopState>();
-    if desktop
-        .updating
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err(AppError::new(ErrorCode::Busy));
-    }
-    let _reservation = DesktopMutation(&desktop.updating);
+    let _reservation = DesktopMutation::reserve(&desktop.updating)?;
     let core = state.core.as_ref().map_err(Clone::clone)?;
     let previous = core.desktop_preferences().await?;
     if previous.revision != request.expected_revision {
         return Err(AppError::new(ErrorCode::Conflict));
     }
     let next_shortcut = crate::desktop::parse_shortcut(&request.shortcut)?;
-    if app.state::<crate::quick_paste::QuickPasteState>().binding() == Some(next_shortcut) {
+    if app.state::<crate::quick_paste::QuickPasteState>().binding() == Some(next_shortcut)
+        || crate::plugins::shortcuts::reserved(&app, next_shortcut)
+    {
         return Err(AppError::new(ErrorCode::ShortcutConflict));
     }
     let old_shortcut = crate::desktop::parse_shortcut(&previous.shortcut)?;
@@ -1077,6 +1074,11 @@ pub async fn update_key_bindings(
     state: State<'_, AppState>,
     request: uclip_core::UpdateKeyBindings,
 ) -> Result<uclip_core::KeyboardSnapshot, AppError> {
+    let desktop = app.state::<crate::desktop::DesktopState>();
+    let _reservation = DesktopMutation::reserve(&desktop.updating)?;
+    if crate::plugins::shortcuts::window_conflict(&app, &request.bindings) {
+        return Err(AppError::new(uclip_core::ErrorCode::ShortcutConflict));
+    }
     let saved = state
         .core
         .as_ref()

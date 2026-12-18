@@ -208,19 +208,32 @@ pub fn forward_shortcut_to_recorder(app: &tauri::AppHandle, shortcut: &Shortcut)
     true
 }
 
-pub fn bind_shortcut(
+pub(crate) enum Binding {
+    Main,
+    Quick,
+    Plugin(String),
+}
+
+pub(crate) fn bind_shortcut(
     app: &tauri::AppHandle,
     shortcut: Shortcut,
-    quick: bool,
+    binding: Binding,
     handler: fn(&tauri::AppHandle, &Shortcut, ShortcutState),
 ) -> Result<(), AppError> {
     #[cfg(target_os = "linux")]
     if wayland() {
         let handle = app.clone();
         let owner = app.clone();
+        let (id, label) = match &binding {
+            Binding::Main => ("main".to_owned(), "UClip"),
+            Binding::Quick => ("quick_paste".to_owned(), "UClip Quick Paste"),
+            Binding::Plugin(id) => (format!("plugin_{id}"), "UClip · Screen"),
+        };
         let closed = move || {
             let state = owner.state::<DesktopState>();
-            if quick {
+            if let Binding::Plugin(ref id) = binding {
+                crate::plugins::shortcuts::lost(&owner, id, shortcut);
+            } else if matches!(binding, Binding::Quick) {
                 crate::quick_paste::binding_lost(&owner, shortcut);
             } else if state
                 .preferences()
@@ -239,7 +252,8 @@ pub fn bind_shortcut(
             &app.config().identifier,
             closed,
             shortcut,
-            quick,
+            id,
+            label,
             move |pressed| {
                 handler(
                     &handle,
@@ -261,7 +275,9 @@ pub fn bind_shortcut(
         return Ok(());
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = quick;
+    if let Binding::Plugin(id) = binding {
+        let _ = id;
+    }
     app.global_shortcut()
         .on_shortcut(shortcut, move |app, shortcut, event| {
             handler(app, shortcut, event.state)
@@ -287,23 +303,28 @@ pub fn unbind_shortcut(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(),
 }
 
 pub fn register_shortcut(app: &tauri::AppHandle, value: &str) -> Result<(), AppError> {
-    bind_shortcut(app, parse_shortcut(value)?, false, |app, pressed, event| {
-        let current = app
-            .state::<DesktopState>()
-            .preferences()
-            .and_then(|p| parse_shortcut(&p.shortcut).ok());
-        if current != Some(*pressed) {
-            return;
-        }
-        if event == ShortcutState::Pressed && !forward_shortcut_to_recorder(app, pressed) {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                if crate::quick_paste::show_main(app).await.is_err() {
-                    eprintln!("desktop_focus_failed");
-                }
-            });
-        }
-    })
+    bind_shortcut(
+        app,
+        parse_shortcut(value)?,
+        Binding::Main,
+        |app, pressed, event| {
+            let current = app
+                .state::<DesktopState>()
+                .preferences()
+                .and_then(|p| parse_shortcut(&p.shortcut).ok());
+            if current != Some(*pressed) {
+                return;
+            }
+            if event == ShortcutState::Pressed && !forward_shortcut_to_recorder(app, pressed) {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if crate::quick_paste::show_main(app).await.is_err() {
+                        eprintln!("desktop_focus_failed");
+                    }
+                });
+            }
+        },
+    )
 }
 
 pub fn show(app: &tauri::AppHandle, toggle: bool) -> Result<(), AppError> {

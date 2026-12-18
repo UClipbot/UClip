@@ -41,7 +41,27 @@ import { useHistory } from './platform/useHistory';
 import { useCollectionCounts } from './platform/useCollectionCounts';
 import { KeyboardSettings } from './components/KeyboardSettings';
 import { AboutSettings } from './components/AboutSettings';
+import {
+  PluginResultModal,
+  type PluginRunRequest,
+  type PluginSessionState,
+} from './components/PluginResultModal';
 import { aiClient, aiErrorMessageKey, isAttachableClip } from './platform/ai';
+import { formatGlobalShortcut } from './platform/globalShortcut';
+import {
+  enabledPluginsForClip,
+  enabledScreenPlugins,
+  localizedPluginLabel,
+  matchPluginItemShortcut,
+  pluginActionLabel,
+  pluginClient,
+  pluginErrorMessageKey,
+  primaryPluginAction,
+  type PluginAction,
+  type PluginInfo,
+  type PluginRunClip,
+} from './platform/plugins';
+import { usePlugins } from './platform/usePlugins';
 import { WindowTitlebar } from './components/WindowTitlebar';
 import { useWindowFrame, windowFrame } from './platform/windowFrame';
 import { HistoryViewport } from './components/HistoryViewport';
@@ -94,13 +114,15 @@ type AppModal =
   | 'transfer'
   | 'delete-collection'
   | 'edit'
-  | 'note';
+  | 'note'
+  | 'plugin';
 type SelectionEntry = { clip: Clip; index: number };
 const SyncSettings = lazy(() =>
   import('./components/SyncSettings').then(({ SyncSettings }) => ({ default: SyncSettings })),
 );
 const AiAssistantBar = lazy(() => import('./components/AiAssistantBar'));
 const AiSettings = lazy(() => import('./components/AiSettings'));
+const PluginSettings = lazy(() => import('./components/PluginSettings'));
 
 const viewTitles: Record<View, string> = {
   all: 'all_history',
@@ -149,9 +171,10 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const aiOpenRef = useRef(aiOpen);
   aiOpenRef.current = aiOpen;
   const aiPanelRef = useRef<HTMLElement>(null);
-  const [settingsPage, setSettingsPage] = useState(() =>
-    new URLSearchParams(window.location.search).get('page') === 'ai' ? 'ai' : 'capture',
-  );
+  const [settingsPage, setSettingsPage] = useState(() => {
+    const page = new URLSearchParams(window.location.search).get('page');
+    return page === 'ai' || page === 'plugins' ? page : 'capture';
+  });
   const [collectionName, setCollectionName] = useState('');
   const [editingCollection, setEditingCollection] = useState<CollectionItem | null>(null);
   const [collectionError, setCollectionError] = useState('');
@@ -173,9 +196,23 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const [trashPurgeError, setTrashPurgeError] = useState('');
   const [toast, setToast] = useState<Toast | null>(null);
   const [remoteFileBusy, setRemoteFileBusy] = useState(false);
+  const remoteFileBusyRef = useRef(remoteFileBusy);
+  remoteFileBusyRef.current = remoteFileBusy;
+  const [pluginSession, setPluginSession] = useState<PluginSessionState | null>(null);
+  const pluginSessionRef = useRef<PluginSessionState | null>(null);
+  pluginSessionRef.current = pluginSession;
+  const [pluginResultBusy, setPluginResultBusy] = useState(false);
+  const [pluginResultSaved, setPluginResultSaved] = useState(false);
+  const [pluginResultFeedback, setPluginResultFeedback] = useState<{
+    kind: 'ok' | 'error';
+    message: string;
+  } | null>(null);
+  const pluginRunGenRef = useRef(0);
+  const pluginDismissedToken = useRef<string | undefined>(undefined);
   const os = appearance.snapshot?.platform.os;
   const settingsWindow =
     appearance.native && new URLSearchParams(window.location.search).get('window') === 'settings';
+  const pluginsState = usePlugins(appearance.native && !settingsWindow);
   const desktop = useDesktop(
     appearance.native,
     !!(modal || menu || preview || remoteFileBusy),
@@ -624,6 +661,11 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       ]
     : Object.entries(viewTitles).map(([value, label]) => ({ value, label: t(label) }));
   const menuClip = menu?.clipId ? result.items.find((clip) => clip.id === menu.clipId) : undefined;
+  const menuClipPlugins =
+    appearance.native && selectedClips.length <= 1
+      ? enabledPluginsForClip(pluginsState.plugins, menuClip)
+      : [];
+  const screenPlugins = appearance.native ? enabledScreenPlugins(pluginsState.plugins) : [];
   const menuCollection = menu?.collectionId
     ? live.collections.find((collection) => collection.id === menu.collectionId)
     : undefined;
@@ -862,10 +904,30 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     setMenu(null);
     action();
   }
+  function dismissPluginToken(token: string | undefined) {
+    if (!token || pluginDismissedToken.current === token) return;
+    pluginDismissedToken.current = token;
+    void pluginClient.result({ token, operation: 'dismiss' }).catch(() => {});
+  }
+  function clearPluginSession() {
+    pluginRunGenRef.current++;
+    const activeSession = pluginSessionRef.current;
+    if (activeSession?.status === 'success') {
+      dismissPluginToken(activeSession.result.token);
+    }
+    pluginSessionRef.current = null;
+    setPluginSession(null);
+    setPluginResultBusy(false);
+    setPluginResultSaved(false);
+    setPluginResultFeedback(null);
+  }
   function closeModal() {
     if (settingsWindow) {
       void windowAction(desktop.close);
       return;
+    }
+    if (modalRef.current === 'plugin') {
+      clearPluginSession();
     }
     modalRef.current = null;
     setModal(null);
@@ -879,6 +941,152 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       });
     });
   }
+  function startPluginRun(plugin: PluginInfo, action: PluginAction, clip: PluginRunClip | null) {
+    if (!appearance.native || settingsWindow) return;
+    const previous = pluginSessionRef.current;
+    if (previous?.status === 'success') {
+      dismissPluginToken(previous.result.token);
+    }
+    const generation = ++pluginRunGenRef.current;
+    const request: PluginRunRequest = { plugin, action, clip };
+    const runningSession: PluginSessionState = { status: 'running', request };
+    pluginSessionRef.current = runningSession;
+    setPluginSession(runningSession);
+    setPluginResultBusy(false);
+    setPluginResultSaved(false);
+    setPluginResultFeedback(null);
+    if (modalRef.current !== 'plugin') {
+      openModal('plugin');
+    }
+    void pluginClient
+      .run({
+        id: plugin.manifest.id,
+        digest: plugin.digest,
+        action: action.id,
+        clip,
+      })
+      .then((runResult) => {
+        if (generation !== pluginRunGenRef.current || modalRef.current !== 'plugin') {
+          dismissPluginToken(runResult.token);
+          return;
+        }
+        const next: PluginSessionState = { status: 'success', request, result: runResult };
+        pluginSessionRef.current = next;
+        setPluginSession(next);
+      })
+      .catch((failure) => {
+        if (generation !== pluginRunGenRef.current || modalRef.current !== 'plugin') return;
+        const next: PluginSessionState = {
+          status: 'error',
+          request,
+          errorKey: pluginErrorMessageKey(failure),
+        };
+        pluginSessionRef.current = next;
+        setPluginSession(next);
+      });
+  }
+  function retryPluginRun() {
+    const current = pluginSessionRef.current;
+    if (!current || current.status === 'running') return;
+    // Keep the reviewed package, action and record revision pinned across retries.
+    const { plugin, action, clip } = current.request;
+    startPluginRun(plugin, action, clip);
+  }
+  async function handlePluginResult(token: string, operation: 'copy' | 'save') {
+    if (pluginResultBusy) return;
+    setPluginResultBusy(true);
+    setPluginResultFeedback(null);
+    try {
+      await pluginClient.result({ token, operation });
+      if (pluginSessionRef.current?.status !== 'success') return;
+      if (pluginSessionRef.current.result.token !== token) return;
+      if (operation === 'save') {
+        setPluginResultSaved(true);
+        setPluginResultFeedback({ kind: 'ok', message: 'plugin_result_saved' });
+      } else {
+        setPluginResultFeedback({ kind: 'ok', message: 'plugin_result_copied' });
+      }
+    } catch (failure) {
+      const active = pluginSessionRef.current;
+      if (active?.status === 'success' && active.result.token === token) {
+        setPluginResultFeedback({ kind: 'error', message: pluginErrorMessageKey(failure) });
+      }
+    } finally {
+      const active = pluginSessionRef.current;
+      if (active?.status === 'success' && active.result.token === token) setPluginResultBusy(false);
+    }
+  }
+  const handlePluginScreen = useEffectEvent((payload: { id: string; digest: string }) => {
+    if (!appearance.native || settingsWindow) return;
+    if (
+      modalRef.current ||
+      menuRef.current ||
+      previewRef.current ||
+      batchLock.current ||
+      remoteFileBusyRef.current
+    ) {
+      setToast({ message: t('plugin_screen_blocked') });
+      return;
+    }
+    void (async () => {
+      let currentPlugins = pluginsState.pluginsRef.current;
+      let plugin = currentPlugins.find((item) => item.manifest.id === payload.id);
+      if (!plugin?.enabled || plugin.digest !== payload.digest) {
+        currentPlugins = await pluginsState.refresh();
+        plugin = currentPlugins.find((item) => item.manifest.id === payload.id);
+      }
+      if (
+        modalRef.current ||
+        menuRef.current ||
+        previewRef.current ||
+        batchLock.current ||
+        remoteFileBusyRef.current
+      ) {
+        setToast({ message: t('plugin_screen_blocked') });
+        return;
+      }
+      if (
+        !plugin ||
+        plugin.digest !== payload.digest ||
+        !plugin.installed ||
+        !plugin.enabled ||
+        plugin.manifest.input !== 'image'
+      ) {
+        setToast({ message: t('plugin_error_disabled') });
+        return;
+      }
+      const action = primaryPluginAction(plugin);
+      if (!action) return;
+      startPluginRun(plugin, action, null);
+    })();
+  });
+  useEffect(() => {
+    if (!appearance.native || settingsWindow) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void pluginClient
+      .onScreen((payload) => {
+        if (!disposed) handlePluginScreen(payload);
+      })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [appearance.native, settingsWindow]);
+  useEffect(() => {
+    return () => {
+      pluginRunGenRef.current++;
+      const activeSession = pluginSessionRef.current;
+      if (activeSession?.status === 'success') {
+        dismissPluginToken(activeSession.result.token);
+      }
+    };
+  }, []);
   function openModal(next: AppModal) {
     clearViPrefix();
     clearPendingTarget();
@@ -1726,6 +1934,57 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         if (pendingTargetRef.current) return;
         if (!event.repeat && ready && selectedClips.length === 1) openPreview(selectedClips[0]!);
         return;
+      }
+      if (
+        appearance.native &&
+        inList &&
+        !aiOpenRef.current &&
+        window.getSelection()?.isCollapsed !== false
+      ) {
+        const matchedPlugin = matchPluginItemShortcut(
+          event,
+          pluginsState.pluginsRef.current,
+          modifier === '⌘',
+        );
+        if (matchedPlugin) {
+          clearViPrefix();
+          event.preventDefault();
+          if (
+            event.repeat ||
+            pendingTargetRef.current ||
+            !ready ||
+            live.pending ||
+            live.mutating ||
+            batchLock.current
+          ) {
+            return;
+          }
+          const singleClip =
+            view !== 'trash' && selectedClips.length === 1 ? selectedClips[0] : undefined;
+          const expectedType = matchedPlugin.manifest.input;
+          const action = primaryPluginAction(matchedPlugin);
+          if (
+            !singleClip ||
+            singleClip.deleted ||
+            !singleClip.revision ||
+            singleClip.type !== expectedType ||
+            !action
+          ) {
+            setToast({
+              message: t(
+                expectedType === 'image'
+                  ? 'plugin_select_single_image_clip'
+                  : 'plugin_select_single_text_clip',
+              ),
+            });
+            return;
+          }
+          startPluginRun(matchedPlugin, action, {
+            id: singleClip.id,
+            expectedRevision: singleClip.revision,
+          });
+          return;
+        }
       }
       if (!viMode) return;
       if (
@@ -2609,6 +2868,39 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                     <Icon name="pin" size={15} />
                     {menuClip.pinned ? t('unpin') : t('pin')}
                   </button>
+                  {appearance.native && !menuClip.deleted && menuClipPlugins.length > 0 && (
+                    <>
+                      <div className="menu-separator" />
+                      {menuClipPlugins.flatMap((plugin) =>
+                        plugin.manifest.actions.map((action, actionIndex) => (
+                          <button
+                            key={`${plugin.manifest.id}:${action.id}`}
+                            role="menuitem"
+                            data-testid={`clip-plugin-action-${plugin.manifest.id}-${action.id}`}
+                            disabled={!ready || live.mutating}
+                            title={localizedPluginLabel(plugin.manifest.name, appearance.locale)}
+                            onClick={() =>
+                              menuAction(() => {
+                                if (!menuClip.revision) return;
+                                startPluginRun(plugin, action, {
+                                  id: menuClip.id,
+                                  expectedRevision: menuClip.revision,
+                                });
+                              })
+                            }
+                          >
+                            <Icon name="puzzle" size={15} />
+                            <span>{pluginActionLabel(plugin, action, appearance.locale)}</span>
+                            {actionIndex === 0 && plugin.itemShortcut && (
+                              <span className="menu-shortcut">
+                                {formatKey(plugin.itemShortcut, modifier)}
+                              </span>
+                            )}
+                          </button>
+                        )),
+                      )}
+                    </>
+                  )}
                   {!appearance.native && !menuClip.deleted && (
                     <>
                       <div className="menu-separator" />
@@ -2770,6 +3062,36 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                 <Icon name="sort" size={15} />
                 {oldest ? t('show_newest_first') : t('show_oldest_first')}
               </button>
+              {appearance.native && screenPlugins.length > 0 && (
+                <>
+                  <div className="menu-separator" />
+                  {screenPlugins.map((plugin) => {
+                    const action = primaryPluginAction(plugin);
+                    if (!action) return null;
+                    return (
+                      <button
+                        key={plugin.manifest.id}
+                        role="menuitem"
+                        data-testid={`more-plugin-screen-${plugin.manifest.id}`}
+                        title={localizedPluginLabel(plugin.manifest.name, appearance.locale)}
+                        onClick={() => menuAction(() => startPluginRun(plugin, action, null))}
+                      >
+                        <Icon name="puzzle" size={15} />
+                        <span>
+                          {t('plugin_screen_action_0', {
+                            0: pluginActionLabel(plugin, action, appearance.locale),
+                          })}
+                        </span>
+                        {plugin.screenShortcut && (
+                          <span className="menu-shortcut">
+                            {formatGlobalShortcut(plugin.screenShortcut, os ?? '')}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </>
+              )}
               <div className="menu-separator" />
               <button
                 role="menuitem"
@@ -3185,6 +3507,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                     ['capture', t('capture'), 'history'],
                     ...(appearance.native ? ([['sync', t('sync_settings'), 'sync']] as const) : []),
                     ...(appearance.native ? ([['ai', t('ai_settings'), 'robot']] as const) : []),
+                    ...(appearance.native
+                      ? ([['plugins', t('plugin_market'), 'puzzle']] as const)
+                      : []),
                     ['desktop', t('desktop'), 'monitor'],
                     ['keyboard', t('shortcuts'), 'keyboard'],
                     ['appearance', t('appearance'), 'sun'],
@@ -3551,6 +3876,18 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   />
                 </Suspense>
               )}
+              {settingsWindow && (
+                <Suspense fallback={null}>
+                  <PluginSettings
+                    active={settingsPage === 'plugins'}
+                    os={os ?? ''}
+                    primary={modifier}
+                    windowKeys={activeKeys}
+                    mainShortcut={desktop.status?.preferences.shortcut ?? null}
+                    quickPasteShortcut={quickPaste.snapshot?.preferences.shortcut ?? null}
+                  />
+                </Suspense>
+              )}
               {settingsWindow ? (
                 settingsPage === 'about' && (
                   <AboutSettings native version={appearance.snapshot?.appVersion} />
@@ -3679,6 +4016,41 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               </div>
             </div>
           )}
+          {appearance.native &&
+            pluginsState.plugins.some(
+              (plugin) =>
+                plugin.installed &&
+                plugin.enabled &&
+                (plugin.itemShortcut ||
+                  (plugin.manifest.input === 'image' && plugin.screenShortcut)),
+            ) && (
+              <div className="shortcut-list">
+                {pluginsState.plugins.flatMap((plugin) => {
+                  if (!plugin.installed || !plugin.enabled) return [];
+                  const action = primaryPluginAction(plugin);
+                  if (!action) return [];
+                  const actionLabel = pluginActionLabel(plugin, action, appearance.locale);
+                  const rows = [];
+                  if (plugin.itemShortcut) {
+                    rows.push(
+                      <div key={`${plugin.manifest.id}:item`}>
+                        <span>{actionLabel}</span>
+                        <kbd>{formatKey(plugin.itemShortcut, modifier)}</kbd>
+                      </div>,
+                    );
+                  }
+                  if (plugin.manifest.input === 'image' && plugin.screenShortcut) {
+                    rows.push(
+                      <div key={`${plugin.manifest.id}:screen`}>
+                        <span>{t('plugin_screen_action_0', { 0: actionLabel })}</span>
+                        <kbd>{formatGlobalShortcut(plugin.screenShortcut, os ?? '')}</kbd>
+                      </div>,
+                    );
+                  }
+                  return rows;
+                })}
+              </div>
+            )}
           <p className="settings-feedback">
             {t('these_shortcuts_apply_only_in_the_current_window')}
             {appearance.native
@@ -3686,6 +4058,18 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               : t('the_browser_can_only_copy_sample_text')}
           </p>
         </Modal>
+      )}
+      {modal === 'plugin' && pluginSession && (
+        <PluginResultModal
+          session={pluginSession}
+          busy={pluginResultBusy}
+          saved={pluginResultSaved}
+          feedback={pluginResultFeedback}
+          onCopy={(token) => void handlePluginResult(token, 'copy')}
+          onSave={(token) => void handlePluginResult(token, 'save')}
+          onRetry={retryPluginRun}
+          onClose={closeModal}
+        />
       )}
     </>
   );

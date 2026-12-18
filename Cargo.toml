@@ -26,3 +26,7 @@ debug = 0
 
 [profile.test]
 debug = 0
+
+# A screen scan interprets millions of Wasm instructions even in a debug build.
+[profile.dev.package.wasmi]
+opt-level = 2

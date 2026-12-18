@@ -41,7 +41,8 @@ export type IconName =
   | 'robot'
   | 'paperclip'
   | 'send'
-  | 'stop';
+  | 'stop'
+  | 'puzzle';
 const paths: Record<IconName, React.ReactNode> = {
   minimize: <path d="M5 12h14" />,
   maximize: <rect x="5" y="5" width="14" height="14" rx="1" />,
@@ -220,6 +221,9 @@ const paths: Record<IconName, React.ReactNode> = {
     </>
   ),
   stop: <rect x="6" y="6" width="12" height="12" rx="2" />,
+  puzzle: (
+    <path d="M14.5 4.5a2 2 0 1 1 3 1.73V9a1 1 0 0 0 1 1h1.5a1 1 0 0 1 1 1v3.2a2 2 0 1 1 0 3.6V20a1 1 0 0 1-1 1h-3.2a2 2 0 1 0-3.6 0H10a1 1 0 0 1-1-1v-2.2a2 2 0 1 1 0-3.6V11a1 1 0 0 1 1-1h2.5a1 1 0 0 0 1-1V6.23a2 2 0 0 1 1-1.73Z" />
+  ),
 };
 export function Icon({
   name,

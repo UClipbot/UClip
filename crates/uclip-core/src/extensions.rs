@@ -18,6 +18,7 @@ pub struct UnsupportedVersion {
 #[derive(Default)]
 pub struct ExtensionGrants {
     pub selected_text: Option<ClipVersion>,
+    pub selected_image: Option<ClipVersion>,
     pub create_text: bool,
     pub observe_history: bool,
 }
@@ -41,18 +42,30 @@ impl ExtensionSession {
 
     pub async fn read_selected_text(&self) -> Result<String, AppError> {
         let clip = self.grants.selected_text.clone().ok_or_else(restricted)?;
+        match self.read_selected(clip).await? {
+            ClipPayload::Text(text) => Ok(text),
+            _ => Err(restricted()),
+        }
+    }
+
+    pub async fn read_selected_image(&self) -> Result<ClipPayload, AppError> {
+        let clip = self.grants.selected_image.clone().ok_or_else(restricted)?;
+        match self.read_selected(clip).await? {
+            image @ ClipPayload::Image { .. } => Ok(image),
+            _ => Err(restricted()),
+        }
+    }
+
+    async fn read_selected(&self, clip: ClipVersion) -> Result<ClipPayload, AppError> {
         self.core
-            .operation(move |storage| {
-                let snapshot = storage.connection.unchecked_transaction()?;
+            .history_read_only(move |connection| {
+                let snapshot = connection.unchecked_transaction()?;
                 let revision = mutation_revision(&clip.expected_revision)?;
                 let payload = Storage::read_active_clip(&snapshot, &clip.id, Some(revision))?;
                 if !allowed_by_capture_policy(&payload, &read_capture_policy(&snapshot)?)? {
                     return Err(restricted());
                 }
-                match payload {
-                    ClipPayload::Text(text) => Ok(text),
-                    _ => Err(restricted()),
-                }
+                Ok(payload)
             })
             .await
     }
@@ -103,6 +116,63 @@ fn restricted() -> AppError {
 mod tests {
     use super::*;
     use crate::UpdateCapturePolicy;
+
+    #[tokio::test]
+    async fn images_require_matching_grant_kind_and_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreService::open(dir.path().join("images.sqlite3"))
+            .await
+            .unwrap();
+        let image = core
+            .create_clip_version(
+                ClipPayload::Image {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![1, 2, 3, 255],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let make = |clip| {
+            ExtensionSession::open(
+                core.clone(),
+                VERSION,
+                ExtensionGrants {
+                    selected_image: Some(clip),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let reader = make(image.clone());
+        assert!(matches!(
+            reader.read_selected_image().await.unwrap(),
+            ClipPayload::Image {
+                width: 1,
+                height: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            reader.read_selected_text().await.unwrap_err().code,
+            ErrorCode::Restricted
+        );
+        let text = core
+            .create_clip_version(ClipPayload::Text("item".into()), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            make(text).read_selected_image().await.unwrap_err().code,
+            ErrorCode::Restricted
+        );
+        core.mark_used(image.id).await.unwrap();
+        assert_eq!(
+            reader.read_selected_image().await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        core.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn host_grants_are_scoped_to_a_session_and_a_record_version() {

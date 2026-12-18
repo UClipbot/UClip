@@ -1,0 +1,539 @@
+//! Local plugin packages and explicit device grants. Never turn a manifest ID into a path.
+use super::{engine, Kind, PluginError as Error};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use uclip_core::KeyChord;
+
+const CATALOG: &[u8] = include_bytes!("../../plugin-market/index.json");
+const MAX_STATE: usize = 16 * 1024 * 1024;
+const MAX_MODULE: usize = 1024 * 1024;
+const MAX_PACKAGES: usize = 32;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Label {
+    zh: String,
+    en: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Action {
+    pub id: String,
+    name: Label,
+    pub output: Kind,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Manifest {
+    api_version: u32,
+    pub id: String,
+    version: String,
+    author: String,
+    name: Label,
+    description: Label,
+    pub input: Kind,
+    pub actions: Vec<Action>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Package {
+    pub manifest: Manifest,
+    sha256: String,
+    wasm: String,
+}
+
+fn valid_id(id: &str) -> bool {
+    (1..=96).contains(&id.len())
+        && id.split('.').all(|part| {
+            part.starts_with(|c: char| c.is_ascii_lowercase())
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+}
+
+fn valid_text(text: &str, max: usize) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= max
+        && !text.chars().any(|c| {
+            c.is_control() || matches!(c,'\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
+impl Label {
+    fn valid(&self, max: usize) -> bool {
+        valid_text(&self.zh, max) && valid_text(&self.en, max)
+    }
+}
+
+impl Package {
+    pub fn bytes(&self) -> Result<Vec<u8>, Error> {
+        let bytes = STANDARD.decode(&self.wasm).map_err(|_| Error::Invalid)?;
+        if bytes.len() > MAX_MODULE {
+            return Err(Error::Limit);
+        }
+        if self.sha256 != format!("{:x}", Sha256::digest(&bytes)) {
+            return Err(Error::Invalid);
+        }
+        Ok(bytes)
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        let m = &self.manifest;
+        let mut ids = BTreeSet::new();
+        if m.api_version != 1
+            || !valid_id(&m.id)
+            || !m.id.contains('.')
+            || m.version.len() > 40
+            || semver::Version::parse(&m.version).is_err()
+            || !valid_text(&m.author, 120)
+            || !m.name.valid(160)
+            || !m.description.valid(800)
+            || !(1..=12).contains(&m.actions.len())
+            || !m
+                .actions
+                .iter()
+                .all(|a| valid_id(&a.id) && a.name.valid(120) && ids.insert(&a.id))
+        {
+            return Err(Error::Invalid);
+        }
+        self.bytes()?;
+        Ok(())
+    }
+
+    // The user reviews the manifest as well as the executable. Bind both to the request.
+    pub fn digest(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update(serde_json::to_vec(&self.manifest).expect("manifest contains only JSON data"));
+        hash.update(self.sha256.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    schema: u32,
+    packages: Vec<Package>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Installation {
+    pub package: Arc<Package>,
+    #[serde(default)]
+    bundled: bool,
+    pub enabled: bool,
+    pub item_shortcut: Option<KeyChord>,
+    pub screen_shortcut: Option<String>,
+}
+
+impl Installation {
+    fn install(package: Arc<Package>, bundled: bool) -> Result<Self, Error> {
+        engine::validate(&package.bytes()?)?;
+        Ok(Self {
+            package,
+            bundled,
+            enabled: true,
+            item_shortcut: None,
+            screen_shortcut: None,
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PluginInfo {
+    manifest: Manifest,
+    digest: String,
+    installed: bool,
+    enabled: bool,
+    bundled: bool,
+    update: Option<Manifest>,
+    item_shortcut: Option<KeyChord>,
+    screen_shortcut: Option<String>,
+    pub(super) screen_available: bool,
+}
+
+impl PluginInfo {
+    fn from_package(package: &Package, bundled: bool) -> Self {
+        Self {
+            manifest: package.manifest.clone(),
+            digest: package.digest(),
+            installed: false,
+            enabled: false,
+            bundled,
+            update: None,
+            item_shortcut: None,
+            screen_shortcut: None,
+            screen_available: false,
+        }
+    }
+
+    pub(super) fn id(&self) -> &str {
+        &self.manifest.id
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Change {
+    Install,
+    Update,
+    Import,
+    Enable,
+    Disable,
+    Uninstall,
+}
+
+type Entries = BTreeMap<String, Installation>;
+
+#[derive(Clone)]
+pub(super) struct Registry {
+    path: PathBuf,
+    bundled: BTreeMap<String, Arc<Package>>,
+    pub installed: Entries,
+    pending: Option<Arc<Package>>,
+}
+
+fn read(path: &Path, max: usize) -> Result<Vec<u8>, Error> {
+    let meta = fs::symlink_metadata(path).map_err(|_| Error::Storage)?;
+    if !meta.is_file() {
+        return Err(Error::Invalid);
+    }
+    let mut data = Vec::new();
+    File::open(path)
+        .and_then(|f| f.take(max as u64 + 1).read_to_end(&mut data))
+        .map_err(|_| Error::Storage)?;
+    if data.len() > max {
+        return Err(Error::Limit);
+    }
+    Ok(data)
+}
+
+impl Registry {
+    pub fn open(dir: &Path) -> Result<Self, Error> {
+        let path = dir.join("plugins.json");
+        let catalog: Catalog = serde_json::from_slice(CATALOG).map_err(|_| Error::Invalid)?;
+        if catalog.schema != 1 || catalog.packages.len() > MAX_PACKAGES {
+            return Err(Error::Invalid);
+        }
+        let mut bundled = BTreeMap::new();
+        for package in catalog.packages {
+            package.validate()?;
+            let id = package.manifest.id.clone();
+            if bundled.insert(id, Arc::new(package)).is_some() {
+                return Err(Error::Invalid);
+            }
+        }
+        let mut installed: Entries = if path.try_exists().map_err(|_| Error::Storage)? {
+            serde_json::from_slice(&read(&path, MAX_STATE)?).map_err(|_| Error::Storage)?
+        } else {
+            Entries::new()
+        };
+        if installed.len() > MAX_PACKAGES {
+            return Err(Error::Limit);
+        }
+        for (id, entry) in &mut installed {
+            entry.package.validate()?;
+            // A future catalog can introduce an ID already used by a local package.
+            // Only recover missing provenance when the entire reviewed package matches.
+            if let Some(official) = bundled.get(id) {
+                entry.bundled |= entry.package.digest() == official.digest();
+            }
+            if *id != entry.package.manifest.id
+                || entry.screen_shortcut.is_some() && entry.package.manifest.input != Kind::Image
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(Self {
+            path,
+            bundled,
+            installed,
+            pending: None,
+        })
+    }
+
+    pub fn list(&self) -> Vec<PluginInfo> {
+        let mut all = self.bundled.clone();
+        all.extend(
+            self.installed
+                .iter()
+                .map(|(id, installed)| (id.clone(), installed.package.clone())),
+        );
+        all.into_iter()
+            .map(|(id, package)| {
+                let mut info = PluginInfo::from_package(&package, true);
+                if let Some(installed) = self.installed.get(&id) {
+                    info.bundled = installed.bundled;
+                    info.installed = true;
+                    info.enabled = installed.enabled;
+                    info.item_shortcut.clone_from(&installed.item_shortcut);
+                    info.screen_shortcut.clone_from(&installed.screen_shortcut);
+                    if let Some(next) = self.update(&id) {
+                        info.update = Some(next.manifest.clone());
+                    }
+                }
+                info
+            })
+            .collect()
+    }
+
+    fn update(&self, id: &str) -> Option<&Arc<Package>> {
+        let installed = self.installed.get(id)?;
+        if !installed.bundled {
+            return None;
+        }
+        let current = &installed.package;
+        let next = self.bundled.get(id)?;
+        (semver::Version::parse(&next.manifest.version).ok()?
+            > semver::Version::parse(&current.manifest.version).ok()?)
+        .then_some(next)
+    }
+
+    pub fn inspect(&mut self, path: &Path) -> Result<PluginInfo, Error> {
+        self.pending = None;
+        let package: Package =
+            serde_json::from_slice(&read(path, 2 * MAX_MODULE)?).map_err(|_| Error::Invalid)?;
+        package.validate()?;
+        let id = &package.manifest.id;
+        if self.bundled.contains_key(id) || self.installed.contains_key(id) {
+            return Err(Error::Conflict);
+        }
+        engine::validate(&package.bytes()?)?;
+        let info = PluginInfo::from_package(&package, false);
+        self.pending = Some(Arc::new(package));
+        Ok(info)
+    }
+
+    pub fn entry(&self, id: &str, digest: &str) -> Result<&Installation, Error> {
+        self.installed
+            .get(id)
+            .filter(|e| e.package.digest() == digest)
+            .ok_or(Error::Changed)
+    }
+
+    pub fn change(&mut self, id: &str, digest: &str, op: Change) -> Result<(), Error> {
+        let installed = match op {
+            Change::Install | Change::Import => {
+                if self.installed.len() >= MAX_PACKAGES {
+                    return Err(Error::Limit);
+                }
+                if self.installed.contains_key(id) {
+                    return Err(Error::Changed);
+                }
+                let package = match op {
+                    Change::Import => self.pending.take(),
+                    _ => self.bundled.get(id).cloned(),
+                }
+                .filter(|p| p.manifest.id == id && p.digest() == digest)
+                .ok_or(Error::Changed)?;
+                Installation::install(package, matches!(op, Change::Install))?
+            }
+            Change::Update => {
+                let current = self.entry(id, digest)?;
+                let next = self.update(id).ok_or(Error::Changed)?;
+                let mut updated = Installation::install(next.clone(), true)?;
+                updated.enabled = current.enabled;
+                if current.package.manifest.input == next.manifest.input
+                    && current.package.manifest.actions[0].id == next.manifest.actions[0].id
+                {
+                    updated.item_shortcut.clone_from(&current.item_shortcut);
+                    updated.screen_shortcut.clone_from(&current.screen_shortcut);
+                }
+                updated
+            }
+            Change::Uninstall => {
+                self.entry(id, digest)?;
+                self.installed.remove(id);
+                return Ok(());
+            }
+            Change::Enable | Change::Disable => {
+                let mut entry = self.entry(id, digest)?.clone();
+                entry.enabled = matches!(op, Change::Enable);
+                entry
+            }
+        };
+        self.installed.insert(id.to_owned(), installed);
+        Ok(())
+    }
+
+    pub fn persist(&self) -> Result<(), Error> {
+        let data = serde_json::to_vec(&self.installed).map_err(|_| Error::Storage)?;
+        if data.len() > MAX_STATE {
+            return Err(Error::Limit);
+        }
+        let dir = self.path.parent().ok_or(Error::Storage)?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|_| Error::Storage)?;
+        temp.write_all(&data)
+            .and_then(|_| temp.as_file().sync_all())
+            .map_err(|_| Error::Storage)?;
+        temp.persist(&self.path).map_err(|_| Error::Storage)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uclip_core::ClipPayload;
+
+    const ENCODER: &str = "app.uclip.clip-item-encode";
+    const SCANNER: &str = "app.uclip.qr-scanner";
+
+    #[test]
+    fn bundled_plugins_round_trip_in_host_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::open(dir.path()).unwrap();
+        for info in registry.list() {
+            assert!(!info.installed);
+            assert_eq!(
+                registry.change(info.id(), "other", Change::Install),
+                Err(Error::Changed)
+            );
+            registry
+                .change(info.id(), &info.digest, Change::Install)
+                .unwrap();
+        }
+        let scan = registry.installed.get_mut(SCANNER).unwrap();
+        scan.screen_shortcut = Some("Alt+Shift+S".into());
+        let digest = scan.package.digest();
+        registry.persist().unwrap();
+        let mut registry = Registry::open(dir.path()).unwrap();
+        assert_eq!(
+            registry
+                .entry(SCANNER, &digest)
+                .unwrap()
+                .screen_shortcut
+                .as_deref(),
+            Some("Alt+Shift+S")
+        );
+        let text = "选中的文本\n世界 🌍  ";
+        let encoder = registry.installed[ENCODER].package.bytes().unwrap();
+        let scanner = registry.installed[SCANNER].package.bytes().unwrap();
+        let qr = engine::run(&encoder, 0, ClipPayload::Text(text.into()), Kind::Image).unwrap();
+        let result = engine::run(&scanner, 0, qr, Kind::Text).unwrap();
+        assert!(matches!(result,ClipPayload::Text(s) if s==text));
+        registry.change(SCANNER, &digest, Change::Disable).unwrap();
+        assert!(!registry.entry(SCANNER, &digest).unwrap().enabled);
+        registry.change(SCANNER, &digest, Change::Enable).unwrap();
+        assert!(registry.entry(SCANNER, &digest).unwrap().enabled);
+        registry
+            .change(SCANNER, &digest, Change::Uninstall)
+            .unwrap();
+        registry.persist().unwrap();
+        assert!(!Registry::open(dir.path())
+            .unwrap()
+            .installed
+            .contains_key(SCANNER));
+    }
+
+    #[test]
+    fn update_requires_the_current_digest_and_preserves_compatible_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::open(dir.path()).unwrap();
+        let digest = registry.bundled[SCANNER].digest();
+        registry.change(SCANNER, &digest, Change::Install).unwrap();
+        let entry = registry.installed.get_mut(SCANNER).unwrap();
+        entry.enabled = false;
+        entry.screen_shortcut = Some("Alt+Shift+R".into());
+        let newer = |version: &str, action: &str, registry: &mut Registry| {
+            let mut data = serde_json::to_value(&registry.bundled[SCANNER]).unwrap();
+            data["manifest"]["version"] = version.into();
+            data["manifest"]["actions"][0]["id"] = action.into();
+            registry
+                .bundled
+                .insert(SCANNER.into(), serde_json::from_value(data).unwrap());
+        };
+        newer("1.2.0", "scan", &mut registry);
+        assert!(registry
+            .list()
+            .iter()
+            .any(|i| i.id() == SCANNER && i.update.is_some()));
+        registry.change(SCANNER, &digest, Change::Update).unwrap();
+        assert!(matches!(
+            registry.entry(SCANNER, &digest),
+            Err(Error::Changed)
+        ));
+        let entry = &registry.installed[SCANNER];
+        assert!(!entry.enabled);
+        assert_eq!(entry.screen_shortcut.as_deref(), Some("Alt+Shift+R"));
+        let digest = entry.package.digest();
+        newer("2.0.0", "different", &mut registry);
+        registry.change(SCANNER, &digest, Change::Update).unwrap();
+        assert!(registry.installed[SCANNER].screen_shortcut.is_none());
+    }
+
+    #[test]
+    fn a_new_catalog_id_does_not_relabel_or_upgrade_a_local_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::open(dir.path()).unwrap();
+        let mut doc = serde_json::to_value(registry.bundled.remove(ENCODER).unwrap()).unwrap();
+        doc["manifest"]["version"] = "0.1.0".into();
+        let path = dir.path().join("local.uclip-plugin");
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let local = registry.inspect(&path).unwrap();
+        registry
+            .change(ENCODER, &local.digest, Change::Import)
+            .unwrap();
+        registry.persist().unwrap();
+
+        let mut registry = Registry::open(dir.path()).unwrap();
+        let info = registry
+            .list()
+            .into_iter()
+            .find(|i| i.id() == ENCODER)
+            .unwrap();
+        assert!(info.installed && !info.bundled && info.update.is_none());
+        assert_eq!(
+            registry.change(ENCODER, &local.digest, Change::Update),
+            Err(Error::Changed)
+        );
+        registry
+            .change(ENCODER, &local.digest, Change::Uninstall)
+            .unwrap();
+        assert!(registry
+            .list()
+            .iter()
+            .any(|i| i.id() == ENCODER && i.bundled && !i.installed));
+    }
+
+    #[test]
+    fn import_pins_reviewed_bytes_and_rejects_collisions_and_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::open(dir.path()).unwrap();
+        let path = dir.path().join("plugin.uclip-plugin");
+        let mut doc = serde_json::to_value(&registry.bundled[ENCODER]).unwrap();
+        let write =
+            |p: &serde_json::Value| fs::write(&path, serde_json::to_vec(p).unwrap()).unwrap();
+        write(&doc);
+        assert!(matches!(registry.inspect(&path), Err(Error::Conflict)));
+        doc["manifest"]["id"] = "org.example.plugin".into();
+        write(&doc);
+        let preview = registry.inspect(&path).unwrap();
+        doc["sha256"] = "fake".into();
+        write(&doc);
+        registry
+            .change(preview.id(), &preview.digest, Change::Import)
+            .unwrap();
+        assert!(
+            registry
+                .entry(preview.id(), &preview.digest)
+                .unwrap()
+                .enabled
+        );
+        assert!(matches!(registry.inspect(&path), Err(Error::Invalid)));
+    }
+}

@@ -118,30 +118,35 @@ impl QuickPasteState {
 }
 
 pub fn register(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppError> {
-    desktop::bind_shortcut(app, shortcut, true, |app, shortcut, event| {
-        let state = app.state::<QuickPasteState>();
-        if state.binding() != Some(*shortcut) {
-            return;
-        }
-        if event == ShortcutState::Released {
-            state.pressed.store(false, Ordering::Release);
-            return;
-        }
-        if state.pressed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        if desktop::forward_shortcut_to_recorder(app, shortcut) {
-            return;
-        }
-        let app = app.clone();
-        let shortcut = *shortcut;
-        tauri::async_runtime::spawn(async move {
-            if let Err(error) = activate(&app, Some(shortcut)).await {
-                eprintln!("quick_paste_activation_failed: {:?}", error.code);
-                report(&app, &error);
+    desktop::bind_shortcut(
+        app,
+        shortcut,
+        desktop::Binding::Quick,
+        |app, shortcut, event| {
+            let state = app.state::<QuickPasteState>();
+            if state.binding() != Some(*shortcut) {
+                return;
             }
-        });
-    })
+            if event == ShortcutState::Released {
+                state.pressed.store(false, Ordering::Release);
+                return;
+            }
+            if state.pressed.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            if desktop::forward_shortcut_to_recorder(app, shortcut) {
+                return;
+            }
+            let app = app.clone();
+            let shortcut = *shortcut;
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = activate(&app, Some(shortcut)).await {
+                    eprintln!("quick_paste_activation_failed: {:?}", error.code);
+                    report(&app, &error);
+                }
+            });
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]

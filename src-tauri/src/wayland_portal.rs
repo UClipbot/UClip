@@ -128,21 +128,17 @@ impl Drop for Session {
     }
 }
 
-/// Registers one global shortcut (`quick_paste` or `main`) through the portal.
+/// Registers one named global shortcut through the portal.
 /// `callback(true)` fires on press and `callback(false)` on release.
 pub fn bind(
     app_id: &str,
     closed: impl Fn() + Send + Sync + 'static,
     shortcut: Shortcut,
-    quick: bool,
+    id: String,
+    description: &str,
     callback: impl Fn(bool) + Send + Sync + 'static,
 ) -> Result<Session, AppError> {
     let trigger = trigger(shortcut.mods, shortcut.key)?;
-    let (id, description) = if quick {
-        ("quick_paste", "UClip Quick Paste")
-    } else {
-        ("main", "UClip")
-    };
     let conn = connect(app_id)?;
     let session = Session::open(conn.clone(), &token("shortcuts"))?;
 
@@ -156,12 +152,13 @@ pub fn bind(
     session.subscribe(SESSION, "Closed", &session.handle, move |_| notify());
     let handle = session.handle.clone();
     let notify = lost.clone();
+    let watched_id = id.clone();
     session.subscribe(SHORTCUTS, "ShortcutsChanged", PORTAL_PATH, move |params| {
         if params.n_children() == 2
             && params.child_value(0).str() == Some(&handle)
             && !parse_shortcuts(&params.child_value(1))
                 .iter()
-                .any(|(key, desc)| key == id && !desc.is_empty())
+                .any(|(key, desc)| key == &watched_id && !desc.is_empty())
         {
             notify();
         }
@@ -184,11 +181,12 @@ pub fn bind(
     for (member, pressed) in [("Activated", true), ("Deactivated", false)] {
         let (handle, callback) = (session.handle.clone(), callback.clone());
         let active = session.alive.clone();
+        let id = id.clone();
         session.subscribe(SHORTCUTS, member, PORTAL_PATH, move |params| {
             if active.load(Ordering::SeqCst)
                 && params.n_children() >= 2
                 && params.child_value(0).str() == Some(handle.as_str())
-                && params.child_value(1).str() == Some(id)
+                && params.child_value(1).str() == Some(id.as_str())
             {
                 callback(pressed);
             }
@@ -219,12 +217,25 @@ pub fn bind(
     let bound = reply
         .shortcuts
         .iter()
-        .any(|(bound_id, desc)| bound_id == id && !desc.is_empty());
+        .any(|(bound_id, desc)| bound_id == &id && !desc.is_empty());
     if bound && session.alive() {
         Ok(session)
     } else {
         Err(AppError::new(ErrorCode::Restricted))
     }
+}
+
+pub fn screenshot(app_id: &str) -> Result<std::path::PathBuf, AppError> {
+    let conn = connect(app_id)?;
+    let reply = request(
+        &conn,
+        "org.freedesktop.portal.Screenshot",
+        "Screenshot",
+        tuple(["".to_variant(), dict(&[("interactive", true.to_variant())])]),
+        PROMPT_TIMEOUT,
+    )?;
+    let uri = url::Url::parse(&reply.uri.ok_or_else(|| restricted(()))?).map_err(restricted)?;
+    uri.to_file_path().map_err(restricted)
 }
 
 fn connect(app_id: &str) -> Result<gio::DBusConnection, AppError> {
@@ -380,6 +391,7 @@ struct Reply {
     session: Option<String>,
     /// `(shortcut id, trigger_description)`
     shortcuts: Vec<(String, String)>,
+    uri: Option<String>,
 }
 
 /// Parses `(u a{sv})`; returns `None` unless the response code is success.
@@ -395,7 +407,14 @@ fn parse_reply(params: &glib::Variant) -> Option<Reply> {
         .lookup_value("shortcuts", None)
         .map(|list| parse_shortcuts(&list))
         .unwrap_or_default();
-    Some(Reply { session, shortcuts })
+    let uri = results
+        .lookup_value("uri", None)
+        .and_then(|v| v.str().map(str::to_owned));
+    Some(Reply {
+        session,
+        shortcuts,
+        uri,
+    })
 }
 
 fn parse_shortcuts(list: &glib::Variant) -> Vec<(String, String)> {
@@ -560,6 +579,7 @@ mod tests {
             parse_reply(&ok),
             Some(Reply {
                 session: Some("/a/b".into()),
+                uri: None,
                 shortcuts: vec![("main".into(), "Ctrl+V".into())],
             })
         );
