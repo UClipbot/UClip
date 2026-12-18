@@ -15,11 +15,15 @@ use uclip_core::{
     ErrorCode, UpdateCapturePolicy,
 };
 
+#[cfg(target_os = "linux")]
+use crate::clipboard_foreground::write_linux as write;
 use tokio::sync::oneshot;
 pub use uclip_runtime::clipboard::normalize_files;
 #[cfg(target_os = "linux")]
 use uclip_runtime::clipboard::sensitive;
-use uclip_runtime::clipboard::{write, Captured, Context as ClipboardContext, MARKER};
+#[cfg(not(target_os = "linux"))]
+use uclip_runtime::clipboard::write;
+use uclip_runtime::clipboard::{Captured, Context as ClipboardContext, MARKER};
 type Reply<T> = oneshot::Sender<Result<T, AppError>>;
 enum Request {
     Policy(UpdateCapturePolicy, Reply<CapturePolicy>),
@@ -34,6 +38,7 @@ enum Request {
 }
 enum CopyRequest {
     Generated(ClipPayload),
+    PluginFile(crate::plugins::PluginTempFile),
     History {
         ids: Vec<String>,
         history_revision: Option<String>,
@@ -371,9 +376,15 @@ impl ClipboardService {
                                 .map(crate::sync::StagedFiles::replacements)
                                 .unwrap_or_default();
                             let response = (|| {
+                                let mut plugin_file = None;
                                 let (ids, payload, prepared, active) = match request {
                                     CopyRequest::Generated(payload) => {
                                         (Vec::new(), payload, None, None)
+                                    }
+                                    CopyRequest::PluginFile(file) => {
+                                        let path = file.path_string()?;
+                                        plugin_file = Some(file);
+                                        (Vec::new(), ClipPayload::Files(vec![path]), None, None)
                                     }
                                     CopyRequest::History {
                                         ids,
@@ -451,6 +462,9 @@ impl ClipboardService {
                                 write(&context, payload, MARKER, &marker)?;
                                 if let Some(staged) = &mut staged {
                                     staged.preserve();
+                                }
+                                if let Some(file) = &mut plugin_file {
+                                    file.preserve();
                                 }
                                 #[cfg(target_os = "linux")]
                                 let selection_owner = if active.is_some()
@@ -706,6 +720,18 @@ impl ClipboardService {
         }
         let (tx, rx) = oneshot::channel();
         self.submit(Request::Copy(CopyRequest::Generated(output), None, tx))?;
+        rx.await.map_err(|_| error())??;
+        Ok(())
+    }
+
+    pub(crate) async fn copy_plugin_file(
+        &self,
+        file: crate::plugins::PluginTempFile,
+    ) -> Result<(), AppError> {
+        let path = file.path_string()?;
+        ClipPayload::Files(vec![path]).validate()?;
+        let (tx, rx) = oneshot::channel();
+        self.submit(Request::Copy(CopyRequest::PluginFile(file), None, tx))?;
         rx.await.map_err(|_| error())??;
         Ok(())
     }

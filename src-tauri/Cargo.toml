@@ -27,6 +27,7 @@ url = "2"
 clipboard-rs = "=0.3.5"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
 base64 = "=0.23.1"
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 qrcode = { version = "=0.14.1", default-features = false, features = ["image"] }
 rqrr = "=0.10.1"
 rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal"] }

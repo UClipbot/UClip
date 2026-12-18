@@ -11,13 +11,17 @@ import { formatKey } from '../platform/keyboard';
 import {
   PLUGIN_RECORDING_TOKEN_START,
   findScreenShortcutConflict,
+  isDirectCopyPlugin,
   localizedPluginLabel,
+  pluginActionDescriptionKey,
   pluginActionLabel,
   pluginClient,
   pluginErrorMessageKey,
+  pluginPermissionKey,
   recordPluginItemShortcut,
   sanitizePluginLabel,
   shortDigest,
+  supportsScreenShortcut,
   validatePluginItemShortcut,
   type PluginChangeOperation,
   type PluginInfo,
@@ -328,8 +332,8 @@ export default function PluginSettings({
     }
   }
 
-  function permissionLabel(input: PluginInfo['manifest']['input']) {
-    return t(input === 'image' ? 'plugin_permission_image' : 'plugin_permission_text');
+  function permissionLabel(manifest: PluginInfo['manifest']) {
+    return t(pluginPermissionKey(manifest));
   }
 
   return (
@@ -397,14 +401,14 @@ export default function PluginSettings({
               </dd>
             </div>
             <div>
-              <dt>{permissionLabel(inspected.manifest.input)}</dt>
+              <dt>{permissionLabel(inspected.manifest)}</dt>
               <dd>
                 {t('plugin_actions_label')}:{' '}
                 {inspected.manifest.actions
                   .map(
                     (action) =>
                       `${pluginActionLabel(inspected, action, locale)} (${t(
-                        action.output === 'image' ? 'plugin_output_image' : 'plugin_output_text',
+                        pluginActionDescriptionKey(inspected.manifest, action),
                       )})`,
                   )
                   .join(' / ')}
@@ -571,14 +575,14 @@ export default function PluginSettings({
 
               <div className="plugin-meta-row">
                 <span>{t('plugin_author_0', { 0: author })}</span>
-                <span>{permissionLabel(plugin.manifest.input)}</span>
+                <span>{permissionLabel(plugin.manifest)}</span>
                 <span>
                   {t('plugin_actions_label')}:{' '}
                   {plugin.manifest.actions
                     .map(
                       (action) =>
                         `${pluginActionLabel(plugin, action, locale)} (${t(
-                          action.output === 'image' ? 'plugin_output_image' : 'plugin_output_text',
+                          pluginActionDescriptionKey(plugin.manifest, action),
                         )})`,
                     )
                     .join(' / ')}
@@ -593,11 +597,15 @@ export default function PluginSettings({
                   <div className="plugin-shortcut-row">
                     <div className="plugin-shortcut-label">
                       <label htmlFor={`plugin-item-key-${id}`}>{t('plugin_item_shortcut')}</label>
-                      {itemArmed && (
+                      {itemArmed ? (
                         <span className="plugin-shortcut-hint">
                           {t('plugin_item_shortcut_hint')}
                         </span>
-                      )}
+                      ) : isDirectCopyPlugin(plugin) ? (
+                        <span className="plugin-shortcut-hint">
+                          {t('plugin_item_shortcut_copy_hint')}
+                        </span>
+                      ) : null}
                     </div>
                     <div className="plugin-shortcut-controls">
                       <button
@@ -708,7 +716,7 @@ export default function PluginSettings({
                     </div>
                   </div>
 
-                  {plugin.manifest.input === 'image' && (
+                  {supportsScreenShortcut(plugin) && (
                     <div className="plugin-shortcut-row">
                       <div className="plugin-shortcut-label">
                         <label htmlFor={`plugin-screen-key-${id}`}>
@@ -834,7 +842,7 @@ export default function PluginSettings({
                   )}
 
                   {plugin.enabled &&
-                    plugin.manifest.input === 'image' &&
+                    supportsScreenShortcut(plugin) &&
                     plugin.screenShortcut &&
                     !plugin.screenAvailable &&
                     feedback?.message !== 'plugin_screen_shortcut_unavailable' && (

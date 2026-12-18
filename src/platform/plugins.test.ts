@@ -1,6 +1,9 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { PluginCopyOverlay, type PluginCopyBannerState } from '../components/PluginCopyOverlay';
 import type { Clip } from '../demo/clips';
-import { translate } from '../i18n';
+import { setLocale, translate } from '../i18n';
 import { DEFAULT_KEYS } from './keyboard';
 
 const mocks = vi.hoisted(() => ({
@@ -19,22 +22,45 @@ vi.mock('@tauri-apps/api/event', () => ({
 }));
 
 import {
+  PLUGIN_COPY_AUTO_CLOSE_MS,
+  PLUGIN_COPY_TOKEN_TTL_MS,
   PLUGIN_ERROR_CODES,
   PLUGIN_RECORDING_TOKEN_START,
+  actionInputFor,
+  clipMatchesInput,
+  enabledActionsForClip,
+  enabledPluginActionsForClip,
   enabledPluginsForClip,
   enabledScreenPlugins,
   findScreenShortcutConflict,
+  formatPluginByteSize,
+  isDirectCopyPlugin,
+  isPluginCopyReceipt,
+  isPluginStillActive,
   isSafePngDataUrl,
   localizedPluginLabel,
   matchPluginItemShortcut,
   parsePluginErrorCode,
+  pluginActionDescriptionKey,
   pluginActionLabel,
   pluginClient,
+  pluginCopiedToastKey,
+  pluginCopyAvailableOperations,
+  pluginCopyBannerTitleKey,
+  pluginCopySummaryParts,
   pluginErrorMessageKey,
+  pluginPermissionKey,
+  pluginSelectClipMessageKey,
+  primaryPluginAction,
   recordPluginItemShortcut,
   sanitizePluginLabel,
+  sanitizeReceiptFileName,
   shortDigest,
+  shouldPausePluginCopyAutoClose,
+  supportsScreenShortcut,
+  validatePluginCopyPreview,
   validatePluginItemShortcut,
+  type PluginCopyReceipt,
   type PluginInfo,
 } from './plugins';
 
@@ -76,6 +102,64 @@ const clipEncode: PluginInfo = {
   bundled: true,
   update: null,
   itemShortcut: { code: 'KeyE', primary: true, alt: false, shift: true },
+  screenShortcut: null,
+  screenAvailable: false,
+};
+
+const base64Plugin: PluginInfo = {
+  manifest: {
+    apiVersion: 2,
+    id: 'app.uclip.base64',
+    version: '1.1.0',
+    author: 'UClip',
+    name: { zh: 'Base64 编解码', en: 'Base64' },
+    description: { zh: '单条记录 Base64 编解码', en: 'Encode or decode a single clip in Base64' },
+    input: 'item',
+    actions: [
+      {
+        id: 'encode',
+        name: { zh: '编码为 Base64', en: 'Encode as Base64' },
+        input: 'item',
+        output: 'text',
+      },
+      {
+        id: 'decode',
+        name: { zh: 'Base64 解码', en: 'Decode Base64' },
+        input: 'text',
+        output: 'bytes',
+      },
+      {
+        id: 'decode-file',
+        name: { zh: 'Base64 解码为文件', en: 'Decode Base64 as file' },
+        input: 'text',
+        output: 'bytes',
+      },
+      {
+        id: 'encode-url',
+        name: { zh: '编码为 Base64URL', en: 'Encode as Base64URL' },
+        input: 'item',
+        output: 'text',
+      },
+      {
+        id: 'encode-data-url',
+        name: { zh: '编码为 Data URL', en: 'Encode as data URL' },
+        input: 'item',
+        output: 'text',
+      },
+      {
+        id: 'decode-text',
+        name: { zh: 'Base64 解码为文本', en: 'Decode Base64 as text' },
+        input: 'text',
+        output: 'text',
+      },
+    ],
+  },
+  digest: 'c'.repeat(64),
+  installed: true,
+  enabled: true,
+  bundled: true,
+  update: null,
+  itemShortcut: { code: 'KeyB', primary: true, alt: false, shift: true },
   screenShortcut: null,
   screenAvailable: false,
 };
@@ -343,6 +427,118 @@ describe('clip filtering and in-window item shortcut matching', () => {
     expect(enabledScreenPlugins(all).map((p) => p.manifest.id)).toEqual(['app.uclip.qr-scanner']);
   });
 
+  test('filters v2 actions per action input, excludes screen shortcuts, and resolves bilingual copy keys', () => {
+    const all = [qrScanner, clipEncode, base64Plugin];
+    const fileClip: Clip = { ...textClip, id: 'clip-file-1', type: 'file' };
+
+    expect(isDirectCopyPlugin(base64Plugin)).toBe(true);
+    expect(isDirectCopyPlugin(qrScanner)).toBe(false);
+    expect(supportsScreenShortcut(base64Plugin)).toBe(false);
+    expect(supportsScreenShortcut(qrScanner)).toBe(true);
+    expect(enabledScreenPlugins(all).map((p) => p.manifest.id)).toEqual(['app.uclip.qr-scanner']);
+
+    // Text clip sees all 6 Base64 actions + clipEncode.
+    expect(enabledActionsForClip(base64Plugin, textClip).map((a) => a.id)).toEqual([
+      'encode',
+      'decode',
+      'decode-file',
+      'encode-url',
+      'encode-data-url',
+      'decode-text',
+    ]);
+    expect(
+      enabledPluginActionsForClip(all, textClip).map(
+        ({ plugin, action, isPrimary }) => `${plugin.manifest.id}:${action.id}:${isPrimary}`,
+      ),
+    ).toEqual([
+      'app.uclip.clip-item-encode:qr:true',
+      'app.uclip.base64:encode:true',
+      'app.uclip.base64:decode:false',
+      'app.uclip.base64:decode-file:false',
+      'app.uclip.base64:encode-url:false',
+      'app.uclip.base64:encode-data-url:false',
+      'app.uclip.base64:decode-text:false',
+    ]);
+
+    // Image clips support the three encoders and the QR scanner.
+    expect(enabledActionsForClip(base64Plugin, imageClip).map((a) => a.id)).toEqual([
+      'encode',
+      'encode-url',
+      'encode-data-url',
+    ]);
+    expect(
+      enabledPluginActionsForClip(all, imageClip).map(
+        ({ plugin, action, isPrimary }) => `${plugin.manifest.id}:${action.id}:${isPrimary}`,
+      ),
+    ).toEqual([
+      'app.uclip.qr-scanner:scan:true',
+      'app.uclip.base64:encode:true',
+      'app.uclip.base64:encode-url:false',
+      'app.uclip.base64:encode-data-url:false',
+    ]);
+
+    // File clip and deleted/unversioned clips see no v2 actions.
+    expect(enabledActionsForClip(base64Plugin, fileClip)).toEqual([]);
+    expect(enabledActionsForClip(base64Plugin, { ...textClip, deleted: true })).toEqual([]);
+    expect(enabledActionsForClip(base64Plugin, { ...textClip, revision: undefined })).toEqual([]);
+
+    // Single-record shortcut input check matches both text and image for action 0 (`item`), rejects file.
+    const primary = primaryPluginAction(base64Plugin)!;
+    const primaryInput = actionInputFor(base64Plugin, primary);
+    expect(primaryInput).toBe('item');
+    expect(clipMatchesInput('text', primaryInput)).toBe(true);
+    expect(clipMatchesInput('image', primaryInput)).toBe(true);
+    expect(clipMatchesInput('file', primaryInput)).toBe(false);
+    expect(
+      matchPluginItemShortcut(
+        {
+          code: 'KeyB',
+          ctrlKey: true,
+          metaKey: false,
+          altKey: false,
+          shiftKey: true,
+          isComposing: false,
+          repeat: false,
+        },
+        all,
+        false,
+      )?.manifest.id,
+    ).toBe('app.uclip.base64');
+
+    // Every new bilingual i18n key resolves in both locales.
+    const keys = [
+      pluginPermissionKey(base64Plugin.manifest),
+      pluginSelectClipMessageKey('item'),
+      pluginCopiedToastKey('text'),
+      pluginCopiedToastKey('image'),
+      pluginCopiedToastKey('file'),
+      'plugin_item_shortcut_copy_hint',
+      'plugin_menu_copy_hint',
+      'plugin_menu_copy_shortcut_0',
+      'plugin_menu_copy_title_0',
+      'plugin_running_copy',
+      ...base64Plugin.manifest.actions.map((action) =>
+        pluginActionDescriptionKey(base64Plugin.manifest, action),
+      ),
+      pluginActionDescriptionKey(base64Plugin.manifest, {
+        id: 't2t',
+        name: { zh: 't', en: 't' },
+        input: 'text',
+        output: 'text',
+      }),
+      pluginActionDescriptionKey(base64Plugin.manifest, {
+        id: 'i2b',
+        name: { zh: 'i', en: 'i' },
+        input: 'item',
+        output: 'bytes',
+      }),
+    ];
+    for (const key of keys) {
+      expect(translate('en', key)).not.toBe(key);
+      expect(translate('zh-CN', key)).not.toBe(key);
+    }
+  });
+
   test('matches enabled installed plugin item shortcut in main window', () => {
     const plugins = [qrScanner, { ...clipEncode, enabled: false }];
     expect(
@@ -494,5 +690,347 @@ describe('plugin IPC client contract and demo safety', () => {
     await pluginClient.onScreen(screen);
     expect(mocks.listen).toHaveBeenCalledWith('plugin-screen', expect.any(Function));
     expect(screen).toHaveBeenCalledWith({ id: 'app.uclip.qr-scanner', digest: 'abc' });
+  });
+
+  test('extends plugin_result IPC for v2 copy receipt and follow-up operations without new commands', async () => {
+    mocks.isTauri.mockReturnValue(true);
+
+    const textReceipt: PluginCopyReceipt = {
+      token: 'receipt-tok-1',
+      kind: 'text',
+      size: 1229,
+      width: null,
+      height: null,
+      fileName: null,
+      canCopyText: true,
+    };
+    const fileReceipt: PluginCopyReceipt = {
+      token: 'receipt-tok-1',
+      kind: 'file',
+      size: 1229,
+      width: null,
+      height: null,
+      fileName: 'decoded_20261218_104521.txt',
+      canCopyText: true,
+    };
+
+    for (const [token, operation, reply] of [
+      ['v1-tok', 'copy', null],
+      ['v2-run-tok', 'copy', textReceipt],
+      [textReceipt.token, 'preview', 'hello plain text'],
+      [textReceipt.token, 'copyFile', fileReceipt],
+      [fileReceipt.token, 'openFolder', null],
+      [fileReceipt.token, 'copyText', textReceipt],
+      [textReceipt.token, 'saveAs', false],
+      [textReceipt.token, 'saveAs', true],
+      [textReceipt.token, 'dismiss', null],
+    ] as const) {
+      mocks.invoke.mockResolvedValueOnce(reply);
+      expect(await pluginClient.result({ token, operation })).toEqual(reply);
+      expect(mocks.invoke).toHaveBeenLastCalledWith('plugin_result', { token, operation });
+    }
+
+    mocks.isTauri.mockReturnValue(false);
+    for (const operation of ['preview', 'copyFile', 'copyText', 'openFolder', 'saveAs'] as const) {
+      await expect(pluginClient.result({ token: 'tok', operation })).rejects.toBe('disabled');
+    }
+  });
+});
+
+describe('v2 copy receipt helpers, preview safety, and overlay rendering', () => {
+  test('validates PluginCopyReceipt shapes and sanitizes untrusted file names', () => {
+    expect(
+      isPluginCopyReceipt({
+        token: 'tok-1',
+        kind: 'text',
+        size: 120,
+        width: null,
+        height: null,
+        fileName: null,
+        canCopyText: true,
+      }),
+    ).toBe(true);
+    expect(
+      isPluginCopyReceipt({
+        token: 'tok-2',
+        kind: 'image',
+        size: 4096,
+        width: 1920,
+        height: 1080,
+        fileName: null,
+        canCopyText: false,
+      }),
+    ).toBe(true);
+    expect(isPluginCopyReceipt(null)).toBe(false);
+    expect(isPluginCopyReceipt({ token: '', kind: 'text', size: 1 })).toBe(false);
+    expect(
+      isPluginCopyReceipt({
+        token: 'tok-3',
+        kind: 'file',
+        size: -1,
+        width: null,
+        height: null,
+        fileName: 'a.pdf',
+        canCopyText: false,
+      }),
+    ).toBe(false);
+    expect(
+      isPluginCopyReceipt({
+        token: 'tok-4',
+        kind: 'image',
+        size: 10,
+        width: 0,
+        height: 10,
+        fileName: null,
+        canCopyText: false,
+      }),
+    ).toBe(false);
+
+    expect(sanitizeReceiptFileName('decoded_20261218_104521.pdf')).toBe(
+      'decoded_20261218_104521.pdf',
+    );
+    expect(sanitizeReceiptFileName('../../secret/evil\u202e\n.pdf')).toBe('evil .pdf');
+    expect(sanitizeReceiptFileName('C:\\temp\\..\\report.txt')).toBe('report.txt');
+    expect(sanitizeReceiptFileName('..')).toBe('');
+    expect(sanitizeReceiptFileName(null)).toBe('');
+  });
+
+  test('formats byte sizes, summary metadata, action matrix, pause rules, and plugin active checks', () => {
+    expect(PLUGIN_COPY_AUTO_CLOSE_MS).toBe(7_000);
+    expect(PLUGIN_COPY_TOKEN_TTL_MS).toBe(120_000);
+
+    expect(formatPluginByteSize(0, 'en')).toBe('0 B');
+    expect(formatPluginByteSize(512, 'en')).toBe('512 B');
+    expect(formatPluginByteSize(1229, 'en')).toBe('1.2 KB');
+    expect(formatPluginByteSize(328 * 1024, 'en')).toBe('328 KB');
+    expect(formatPluginByteSize(1.5 * 1024 * 1024, 'en')).toBe('1.5 MB');
+
+    expect(
+      pluginCopySummaryParts(
+        {
+          token: 't1',
+          kind: 'text',
+          size: 1229,
+          width: null,
+          height: null,
+          fileName: null,
+          canCopyText: true,
+        },
+        'en',
+      ),
+    ).toEqual(['1.2 KB']);
+    expect(
+      pluginCopySummaryParts(
+        {
+          token: 't2',
+          kind: 'image',
+          size: 128 * 1024,
+          width: 1920,
+          height: 1080,
+          fileName: null,
+          canCopyText: false,
+        },
+        'en',
+      ),
+    ).toEqual(['1920 × 1080', '128 KB']);
+
+    expect(pluginCopyAvailableOperations({ kind: 'text', canCopyText: true })).toEqual([
+      'preview',
+      'copyFile',
+      'saveAs',
+    ]);
+    expect(pluginCopyAvailableOperations({ kind: 'image', canCopyText: false })).toEqual([
+      'preview',
+      'copyFile',
+      'saveAs',
+    ]);
+    expect(pluginCopyAvailableOperations({ kind: 'file', canCopyText: false })).toEqual([
+      'openFolder',
+      'saveAs',
+    ]);
+    expect(pluginCopyAvailableOperations({ kind: 'file', canCopyText: true })).toEqual([
+      'openFolder',
+      'copyText',
+      'saveAs',
+    ]);
+
+    const idle = { hovered: false, focused: false, busy: false, previewOpen: false };
+    expect(shouldPausePluginCopyAutoClose(idle)).toBe(false);
+    for (const reason of Object.keys(idle)) {
+      expect(shouldPausePluginCopyAutoClose({ ...idle, [reason]: true })).toBe(true);
+    }
+
+    expect(isPluginStillActive([base64Plugin], base64Plugin.manifest.id, base64Plugin.digest)).toBe(
+      true,
+    );
+    expect(
+      isPluginStillActive(
+        [{ ...base64Plugin, enabled: false }],
+        base64Plugin.manifest.id,
+        base64Plugin.digest,
+      ),
+    ).toBe(false);
+    expect(
+      isPluginStillActive(
+        [{ ...base64Plugin, digest: 'd'.repeat(64) }],
+        base64Plugin.manifest.id,
+        base64Plugin.digest,
+      ),
+    ).toBe(false);
+    expect(isPluginStillActive([], base64Plugin.manifest.id, base64Plugin.digest)).toBe(false);
+  });
+
+  test('validates active preview payloads and enforces isSafePngDataUrl for images', () => {
+    expect(validatePluginCopyPreview('text', 'https://example.com\nline 2')).toEqual({
+      ok: true,
+      value: 'https://example.com\nline 2',
+    });
+    expect(validatePluginCopyPreview('text', null)).toEqual({
+      ok: false,
+      errorKey: 'plugin_error_failed',
+    });
+    expect(validatePluginCopyPreview('image', 'data:image/png;base64,iVBORw0KGgo=')).toEqual({
+      ok: true,
+      value: 'data:image/png;base64,iVBORw0KGgo=',
+    });
+    expect(validatePluginCopyPreview('image', 'data:image/svg+xml;base64,PHN2Zz4=')).toEqual({
+      ok: false,
+      errorKey: 'plugin_error_failed',
+    });
+    expect(validatePluginCopyPreview('image', 'javascript:alert(1)')).toEqual({
+      ok: false,
+      errorKey: 'plugin_error_failed',
+    });
+  });
+
+  test('resolves all new v2 copy overlay bilingual i18n keys', () => {
+    const keys = [
+      pluginCopyBannerTitleKey('text'),
+      pluginCopyBannerTitleKey('image'),
+      pluginCopyBannerTitleKey('file'),
+      'plugin_copy_banner_region',
+      'plugin_copy_action_preview',
+      'plugin_copy_action_copy_file',
+      'plugin_copy_action_copy_text',
+      'plugin_copy_action_open_folder',
+      'plugin_copy_action_save_as',
+      'plugin_copy_preview_title_0',
+      'plugin_copy_partial_preview',
+      'plugin_copy_opened_folder',
+      'plugin_copy_saved_as',
+      'plugin_copy_expired',
+    ];
+    for (const key of keys) {
+      expect(translate('en', key)).not.toBe(key);
+      expect(translate('zh-CN', key)).not.toBe(key);
+    }
+  });
+
+  test('renders v2 floating overlay per receipt kind without fetching or showing body/thumbnail by default', () => {
+    setLocale('en');
+    const makeBanner = (
+      receipt: PluginCopyReceipt,
+      feedback: PluginCopyBannerState['feedback'] = null,
+    ): PluginCopyBannerState => ({
+      pluginId: base64Plugin.manifest.id,
+      pluginDigest: base64Plugin.digest,
+      pluginName: base64Plugin.manifest.name,
+      actionName: base64Plugin.manifest.actions[1]!.name,
+      actionId: 'decode',
+      receipt,
+      createdAt: 1_700_000_000_000,
+      busy: false,
+      feedback,
+      revision: 0,
+    });
+
+    const renderBanner = (banner: PluginCopyBannerState) =>
+      renderToStaticMarkup(
+        createElement(PluginCopyOverlay, {
+          banner,
+          preview: null,
+          onOperation: () => {},
+          onDismiss: () => {},
+          onClosePreview: () => {},
+        }),
+      );
+
+    const textHtml = renderBanner(
+      makeBanner({
+        token: 'tok-text',
+        kind: 'text',
+        size: 1229,
+        width: null,
+        height: null,
+        fileName: null,
+        canCopyText: true,
+      }),
+    );
+    expect(textHtml).toContain('data-testid="plugin-copy-banner"');
+    expect(textHtml).toContain('Text copied · 1.2 KB');
+    expect(textHtml).toContain('data-testid="plugin-copy-preview"');
+    expect(textHtml).toContain('data-testid="plugin-copy-as-file"');
+    expect(textHtml).toContain('data-testid="plugin-copy-save-as"');
+    expect(textHtml).toContain('data-testid="plugin-copy-close"');
+    expect(textHtml).not.toContain('data-testid="plugin-copy-open-folder"');
+    expect(textHtml).not.toContain('data-testid="plugin-copy-as-text"');
+    expect(textHtml).not.toContain('data-testid="plugin-copy-preview-modal"');
+    expect(textHtml).not.toContain('<img');
+
+    const imageHtml = renderBanner(
+      makeBanner({
+        token: 'tok-img',
+        kind: 'image',
+        size: 128 * 1024,
+        width: 1920,
+        height: 1080,
+        fileName: null,
+        canCopyText: false,
+      }),
+    );
+    expect(imageHtml).toContain('Image copied · 1920 × 1080 · 128 KB');
+    expect(imageHtml).toContain('data-testid="plugin-copy-preview"');
+    expect(imageHtml).toContain('data-testid="plugin-copy-as-file"');
+    expect(imageHtml).toContain('data-testid="plugin-copy-save-as"');
+    expect(imageHtml).not.toContain('<img');
+
+    const binaryFileHtml = renderBanner(
+      makeBanner({
+        token: 'tok-pdf',
+        kind: 'file',
+        size: 328 * 1024,
+        width: null,
+        height: null,
+        fileName: '../decoded_20261218_104521.pdf',
+        canCopyText: false,
+      }),
+    );
+    expect(binaryFileHtml).toContain('File copied · 328 KB');
+    expect(binaryFileHtml).toContain('data-testid="plugin-copy-filename"');
+    expect(binaryFileHtml).toContain('decoded_20261218_104521.pdf');
+    expect(binaryFileHtml).not.toContain('../');
+    expect(binaryFileHtml).toContain('data-testid="plugin-copy-open-folder"');
+    expect(binaryFileHtml).toContain('data-testid="plugin-copy-save-as"');
+    expect(binaryFileHtml).toContain('data-testid="plugin-copy-close"');
+    expect(binaryFileHtml).not.toContain('data-testid="plugin-copy-as-text"');
+    expect(binaryFileHtml).not.toContain('data-testid="plugin-copy-preview"');
+
+    const textFileHtml = renderBanner(
+      makeBanner(
+        {
+          token: 'tok-txt-file',
+          kind: 'file',
+          size: 64,
+          width: null,
+          height: null,
+          fileName: 'decoded.txt',
+          canCopyText: true,
+        },
+        { kind: 'error', message: 'plugin_error_storage' },
+      ),
+    );
+    expect(textFileHtml).toContain('data-testid="plugin-copy-as-text"');
+    expect(textFileHtml).toContain('data-testid="plugin-copy-feedback"');
+    expect(textFileHtml).toContain('role="alert"');
   });
 });

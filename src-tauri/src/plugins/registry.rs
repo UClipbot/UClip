@@ -1,5 +1,5 @@
 //! Local plugin packages and explicit device grants. Never turn a manifest ID into a path.
-use super::{engine, Kind, PluginError as Error};
+use super::{engine, ActionInput, InputKind, OutputKind, PluginError as Error};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,20 +29,39 @@ struct Label {
 pub(super) struct Action {
     pub id: String,
     name: Label,
-    pub output: Kind,
+    #[serde(
+        default,
+        deserialize_with = "action_input",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub input: Option<ActionInput>,
+    pub output: OutputKind,
+}
+
+// Missing in v1, required in v2. Explicit null is invalid in either version.
+fn action_input<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ActionInput>, D::Error> {
+    ActionInput::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Manifest {
-    api_version: u32,
+    pub api_version: u32,
     pub id: String,
     version: String,
     author: String,
     name: Label,
     description: Label,
-    pub input: Kind,
+    pub input: InputKind,
     pub actions: Vec<Action>,
+}
+
+impl Manifest {
+    pub(super) fn allows_screen_shortcut(&self) -> bool {
+        self.api_version == 1 && self.input == InputKind::Image
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,7 +111,24 @@ impl Package {
     fn validate(&self) -> Result<(), Error> {
         let m = &self.manifest;
         let mut ids = BTreeSet::new();
-        if m.api_version != 1
+        let version_valid = match m.api_version {
+            1 => {
+                matches!(m.input, InputKind::Text | InputKind::Image)
+                    && m.actions.iter().all(|a| {
+                        a.input.is_none()
+                            && matches!(a.output, OutputKind::Text | OutputKind::Image)
+                    })
+            }
+            2 => {
+                m.input == InputKind::Item
+                    && m.actions.iter().all(|a| {
+                        a.input.is_some()
+                            && matches!(a.output, OutputKind::Text | OutputKind::Bytes)
+                    })
+            }
+            _ => false,
+        };
+        if !version_valid
             || !valid_id(&m.id)
             || !m.id.contains('.')
             || m.version.len() > 40
@@ -184,6 +220,11 @@ impl PluginInfo {
     pub(super) fn id(&self) -> &str {
         &self.manifest.id
     }
+
+    #[cfg(test)]
+    pub(super) fn digest_for_test(&self) -> &str {
+        &self.digest
+    }
 }
 
 #[derive(Deserialize)]
@@ -253,7 +294,8 @@ impl Registry {
                 entry.bundled |= entry.package.digest() == official.digest();
             }
             if *id != entry.package.manifest.id
-                || entry.screen_shortcut.is_some() && entry.package.manifest.input != Kind::Image
+                || entry.screen_shortcut.is_some()
+                    && !entry.package.manifest.allows_screen_shortcut()
             {
                 return Err(Error::Invalid);
             }
@@ -347,8 +389,10 @@ impl Registry {
                 let next = self.update(id).ok_or(Error::Changed)?;
                 let mut updated = Installation::install(next.clone(), true)?;
                 updated.enabled = current.enabled;
-                if current.package.manifest.input == next.manifest.input
+                if current.package.manifest.api_version == next.manifest.api_version
+                    && current.package.manifest.input == next.manifest.input
                     && current.package.manifest.actions[0].id == next.manifest.actions[0].id
+                    && current.package.manifest.actions[0].input == next.manifest.actions[0].input
                 {
                     updated.item_shortcut.clone_from(&current.item_shortcut);
                     updated.screen_shortcut.clone_from(&current.screen_shortcut);
@@ -423,8 +467,14 @@ mod tests {
         let text = "选中的文本\n世界 🌍  ";
         let encoder = registry.installed[ENCODER].package.bytes().unwrap();
         let scanner = registry.installed[SCANNER].package.bytes().unwrap();
-        let qr = engine::run(&encoder, 0, ClipPayload::Text(text.into()), Kind::Image).unwrap();
-        let result = engine::run(&scanner, 0, qr, Kind::Text).unwrap();
+        let qr = engine::run(
+            &encoder,
+            0,
+            ClipPayload::Text(text.into()),
+            OutputKind::Image,
+        )
+        .unwrap();
+        let result = engine::run(&scanner, 0, qr, OutputKind::Text).unwrap();
         assert!(matches!(result,ClipPayload::Text(s) if s==text));
         registry.change(SCANNER, &digest, Change::Disable).unwrap();
         assert!(!registry.entry(SCANNER, &digest).unwrap().enabled);
@@ -535,5 +585,130 @@ mod tests {
                 .enabled
         );
         assert!(matches!(registry.inspect(&path), Err(Error::Invalid)));
+    }
+
+    #[test]
+    fn validate_action_inputs_and_outputs_by_api_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::open(dir.path()).unwrap();
+        let v1 = serde_json::to_value(&registry.bundled[ENCODER]).unwrap();
+        assert!(v1["manifest"]["actions"][0].get("input").is_none());
+        let v2 = serde_json::to_value(&registry.bundled["app.uclip.base64"]).unwrap();
+        let invalid = |mut package: serde_json::Value, field: &str, value: serde_json::Value| {
+            let manifest = &mut package["manifest"];
+            match field {
+                "apiVersion" | "input" => manifest[field] = value,
+                "missing" => {
+                    manifest["actions"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("input");
+                }
+                _ => manifest["actions"][0][field.strip_prefix("action.").unwrap()] = value,
+            }
+            assert!(
+                serde_json::from_value::<Package>(package).map_or(true, |p| p.validate().is_err())
+            );
+        };
+        invalid(v1.clone(), "input", "item".into());
+        invalid(v1.clone(), "action.input", "text".into());
+        invalid(v1.clone(), "action.input", serde_json::Value::Null);
+        invalid(v1, "action.output", "bytes".into());
+        invalid(v2.clone(), "apiVersion", 3.into());
+        invalid(v2.clone(), "input", "text".into());
+        invalid(v2.clone(), "missing", serde_json::Value::Null);
+        invalid(v2.clone(), "action.input", "image".into());
+        invalid(v2, "action.output", "image".into());
+    }
+
+    #[test]
+    fn base64_round_trips_color_and_text_and_cannot_register_screen_shortcuts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::open(dir.path()).unwrap();
+        let id = "app.uclip.base64";
+        let digest = registry.bundled[id].digest();
+        registry.change(id, &digest, Change::Install).unwrap();
+        registry.persist().unwrap();
+        let mut reopened = Registry::open(dir.path()).unwrap();
+        let plugin = &reopened.entry(id, &digest).unwrap().package;
+        assert!(!plugin.manifest.allows_screen_shortcut());
+        let wasm = plugin.bytes().unwrap();
+        let run = |index: usize, input| {
+            engine::run_v2(&wasm, index, input, plugin.manifest.actions[index].output).unwrap()
+        };
+        use engine::ExecutionOutput::{File, Image, Text};
+        for input in [
+            ClipPayload::Text(" 你好 🌍\n".into()),
+            ClipPayload::Image {
+                width: 2,
+                height: 1,
+                rgba: vec![220, 40, 20, 255, 10, 90, 240, 128],
+            },
+        ] {
+            for index in [0, 3, 4] {
+                let Text(encoded) = run(index, input.clone()) else {
+                    panic!("expected encoded text")
+                };
+                match run(1, ClipPayload::Text(encoded.clone())) {
+                    Text(text) => {
+                        assert_eq!(ClipPayload::Text(text.clone()), input);
+                        assert_eq!(run(5, ClipPayload::Text(encoded)), Text(text));
+                    }
+                    Image { payload, bytes } => {
+                        assert_eq!(payload, input);
+                        assert_eq!(
+                            run(2, ClipPayload::Text(encoded)),
+                            File {
+                                bytes,
+                                extension: "png"
+                            }
+                        );
+                    }
+                    File { .. } => panic!("unexpected file"),
+                }
+            }
+        }
+        assert_eq!(
+            run(2, ClipPayload::Text("YWJj".into())),
+            File {
+                bytes: b"abc".to_vec(),
+                extension: "txt"
+            }
+        );
+        reopened.installed.get_mut(id).unwrap().screen_shortcut = Some("Alt+Shift+B".into());
+        reopened.persist().unwrap();
+        assert_eq!(Registry::open(dir.path()).err(), Some(Error::Invalid));
+    }
+
+    #[test]
+    fn base64_maximum_round_trip_uses_the_real_wasmi_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::open(dir.path()).unwrap();
+        let wasm = registry.bundled["app.uclip.base64"].bytes().unwrap();
+        let source = "中文".repeat(16 * 1024 * 1024 / 6) + "abcd";
+        assert_eq!(source.len(), 16 * 1024 * 1024);
+        let engine::ExecutionOutput::Text(encoded) = engine::run_v2(
+            &wasm,
+            4,
+            ClipPayload::Text(source.clone()),
+            OutputKind::Text,
+        )
+        .unwrap() else {
+            panic!("expected data URL")
+        };
+        let folded = encoded.replacen(
+            ',',
+            &format!(
+                ",{}",
+                " ".repeat(uclip_core::MAX_TEXT_BYTES - encoded.len())
+            ),
+            1,
+        );
+        let engine::ExecutionOutput::Text(decoded) =
+            engine::run_v2(&wasm, 5, ClipPayload::Text(folded), OutputKind::Text).unwrap()
+        else {
+            panic!("expected decoded text")
+        };
+        assert!(decoded == source);
     }
 }

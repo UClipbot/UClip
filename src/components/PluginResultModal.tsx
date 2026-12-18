@@ -1,5 +1,6 @@
 import { getLocale, t } from '../i18n';
 import {
+  isDirectCopyPlugin,
   isSafePngDataUrl,
   localizedPluginLabel,
   pluginActionLabel,
@@ -46,20 +47,28 @@ export function PluginResultModal({
   const actionTitle = pluginActionLabel(plugin, action, locale);
   const title = clip === null ? t('plugin_screen_action_0', { 0: actionTitle }) : actionTitle;
   const description = localizedPluginLabel(plugin.manifest.name, locale);
+  const directCopy = isDirectCopyPlugin(plugin);
   const safeImage =
     session.status === 'success' &&
     session.result.kind === 'image' &&
     isSafePngDataUrl(session.result.value);
   const invalidImage =
     session.status === 'success' && session.result.kind === 'image' && !safeImage;
-  const canUseResult = session.status === 'success' && !invalidImage;
+  const canUseResult =
+    session.status === 'success' && !directCopy && session.result.kind !== 'file' && !invalidImage;
 
   return (
     <Modal title={title} description={description} onClose={onClose}>
       <div className="plugin-result" data-testid="plugin-result-modal">
         {session.status === 'running' && (
           <p className="plugin-result-loading" role="status" data-testid="plugin-result-loading">
-            {t(clip === null ? 'plugin_running_screen' : 'plugin_running')}
+            {t(
+              clip === null
+                ? 'plugin_running_screen'
+                : directCopy
+                  ? 'plugin_running_copy'
+                  : 'plugin_running',
+            )}
           </p>
         )}
 

@@ -165,7 +165,7 @@ pub async fn open_project_page(app: tauri::AppHandle, page: String) -> Result<()
     with_system_opener(app, move || platform::open_system_target(url.as_ref())).await
 }
 
-async fn with_system_opener(
+pub(crate) async fn with_system_opener(
     app: tauri::AppHandle,
     open: impl FnOnce() -> Result<(), AppError> + Send + 'static,
 ) -> Result<(), AppError> {

@@ -1,17 +1,23 @@
 //! Desktop plugin boundary. Only UClip owns input selection and output side effects.
+mod copied;
 mod engine;
 mod registry;
 mod screen;
 pub(crate) mod shortcuts;
+mod temp_files;
+
+pub(crate) use temp_files::PluginTempFile;
 
 use crate::{desktop, AppState};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use copied::{Copied, Receipt};
+use engine::ExecutionOutput;
 use registry::{Change, PluginInfo, Registry};
 use serde::{Deserialize, Serialize};
 use std::{
     io::Cursor,
-    path::Path,
-    sync::Mutex,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -21,11 +27,38 @@ use uclip_core::{
 };
 use uuid::Uuid;
 
+const COPY_TTL: Duration = Duration::from_secs(120);
+const RESULT_TTL: Duration = Duration::from_secs(300);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Kind {
+enum InputKind {
     Text,
     Image,
+    Item,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ActionInput {
+    Text,
+    Item,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum OutputKind {
+    Text,
+    Image,
+    Bytes,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ResultKind {
+    Text,
+    Image,
+    File,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -64,31 +97,45 @@ impl From<uclip_core::AppError> for PluginError {
 #[derive(Serialize)]
 pub(crate) struct Output {
     token: String,
-    kind: Kind,
+    kind: ResultKind,
     value: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Content {
+    Legacy(ClipPayload),
+    Pending(ExecutionOutput),
+    Copied(Copied),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Cached {
     token: String,
     plugin: String,
     digest: String,
-    payload: ClipPayload,
+    output: Content,
     created: Instant,
 }
 
 pub(crate) struct Host {
     registry: Mutex<Result<Registry, Error>>,
     bindings: Mutex<shortcuts::Bindings>,
-    last: Mutex<Option<Cached>>,
+    last: Arc<Mutex<Option<Cached>>>,
+    temp_root: Option<PathBuf>,
     running: tokio::sync::Semaphore,
 }
 
 impl Host {
     pub fn open(dir: Option<&Path>) -> Self {
+        let temp_root = dir.map(|d| d.join("plugin-files"));
+        if let Some(root) = &temp_root {
+            temp_files::clean(root);
+        }
         Self {
             registry: Mutex::new(dir.ok_or(Error::Storage).and_then(Registry::open)),
             bindings: Mutex::default(),
-            last: Mutex::default(),
+            last: Arc::default(),
+            temp_root,
             running: tokio::sync::Semaphore::new(1),
         }
     }
@@ -104,6 +151,74 @@ impl Host {
             info.screen_available = live.contains_key(info.id());
         }
         Ok(list)
+    }
+
+    fn resolve_result(
+        &self,
+        token: &str,
+        operation: ResultOperation,
+    ) -> Result<Option<Cached>, Error> {
+        let mut last = self.last.lock().map_err(|_| Error::Storage)?;
+        last.take_if(|entry| {
+            let ttl = if matches!(entry.output, Content::Copied(_)) {
+                COPY_TTL
+            } else {
+                RESULT_TTL
+            };
+            entry.created.elapsed() >= ttl
+        });
+        let cached = last
+            .as_ref()
+            .filter(|r| r.token == token)
+            .ok_or(Error::Changed)?;
+        use ResultOperation::*;
+        match (&cached.output, operation) {
+            (_, Dismiss) => {
+                *last = None;
+                return Ok(None);
+            }
+            (Content::Legacy(ClipPayload::Text(_) | ClipPayload::Image { .. }), Copy | Save)
+            | (Content::Pending(_), Copy)
+            | (Content::Copied(_), Preview | CopyFile | CopyText | OpenFolder | SaveAs) => {}
+            _ => return Err(Error::Restricted),
+        }
+        if !self
+            .snapshot()?
+            .entry(&cached.plugin, &cached.digest)?
+            .enabled
+        {
+            return Err(Error::Disabled);
+        }
+        // Claim a direct copy before any asynchronous I/O. Its token cannot
+        // be reused for another copy, preview, save or conversion.
+        if matches!(cached.output, Content::Pending(_)) {
+            return Ok(last.take());
+        }
+        Ok(Some(cached.clone()))
+    }
+
+    fn remember(&self, cached: Cached, ttl: Duration) -> Result<(), Error> {
+        let mut last = self.last.lock().map_err(|_| Error::Storage)?;
+        if !self
+            .snapshot()?
+            .entry(&cached.plugin, &cached.digest)?
+            .enabled
+        {
+            return Err(Error::Disabled);
+        }
+        let token = cached.token.clone();
+        *last = Some(cached);
+        // Release the buffer even if the WebView disappears without a dismissal.
+        let slot = Arc::downgrade(&self.last);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            if let Some(slot) = slot.upgrade() {
+                if let Ok(mut entry) = slot.lock() {
+                    entry.take_if(|value| value.token == token);
+                }
+            }
+        });
+        Ok(())
     }
 }
 
@@ -160,7 +275,7 @@ pub(crate) async fn plugin_shortcuts(
 ) -> Result<Vec<PluginInfo>, Error> {
     mutate(app, id, move |next, id| {
         let entry = next.entry(id, &digest)?;
-        if screen_shortcut.is_some() && entry.package.manifest.input != Kind::Image {
+        if screen_shortcut.is_some() && !entry.package.manifest.allows_screen_shortcut() {
             return Err(Error::Restricted);
         }
         let entry = next.installed.get_mut(id).ok_or(Error::Changed)?;
@@ -226,27 +341,36 @@ pub(crate) async fn run_plugin(
     }
     let package = entry.package.clone();
     let meta = &package.manifest;
+    let api_version = meta.api_version;
     let (index, action) = meta
         .actions
         .iter()
         .enumerate()
         .find(|(_, a)| a.id == action)
         .ok_or(Error::Invalid)?;
-    let kind = action.output;
+    let output_kind = action.output;
+    // The registry requires an action-level input for v2 and forbids it for v1.
+    let input_kind = match action.input {
+        Some(ActionInput::Item) => InputKind::Item,
+        Some(ActionInput::Text) => InputKind::Text,
+        None => meta.input,
+    };
     let input = if let Some(clip) = clip {
         let core = state.core.as_ref().map_err(|_| Error::Storage)?.clone();
         let mut grants = ExtensionGrants::default();
-        match meta.input {
-            Kind::Text => grants.selected_text = Some(clip),
-            Kind::Image => grants.selected_image = Some(clip),
+        match input_kind {
+            InputKind::Text => grants.selected_text = Some(clip),
+            InputKind::Image => grants.selected_image = Some(clip),
+            InputKind::Item => grants.selected_item = Some(clip),
         }
         let session = ExtensionSession::open(core, VERSION, grants).map_err(|_| Error::Invalid)?;
-        match meta.input {
-            Kind::Text => ClipPayload::Text(session.read_selected_text().await?),
-            Kind::Image => session.read_selected_image().await?,
+        match input_kind {
+            InputKind::Text => ClipPayload::Text(session.read_selected_text().await?),
+            InputKind::Image => session.read_selected_image().await?,
+            InputKind::Item => session.read_selected_item().await?,
         }
     } else {
-        if meta.input != Kind::Image {
+        if !meta.allows_screen_shortcut() {
             return Err(Error::Restricted);
         }
         screen::capture(&app).await?
@@ -255,102 +379,265 @@ pub(crate) async fn run_plugin(
     if !host.snapshot()?.entry(&id, &digest)?.enabled {
         return Err(Error::Disabled);
     }
-    let (payload, value) = worker(move || {
-        let payload = engine::run(&package.bytes()?, index, input, kind)?;
-        let value = match &payload {
-            ClipPayload::Text(text) => text.clone(),
-            ClipPayload::Image {
-                width,
-                height,
-                rgba,
-            } => {
-                let mut png = Cursor::new(Vec::new());
-                image::write_buffer_with_format(
-                    &mut png,
+    let (cached_output, result_kind, value) = worker(move || match api_version {
+        1 => {
+            let payload = engine::run(&package.bytes()?, index, input, output_kind)?;
+            let (kind, value) = match &payload {
+                ClipPayload::Text(text) => (ResultKind::Text, text.clone()),
+                ClipPayload::Image {
+                    width,
+                    height,
                     rgba,
-                    *width,
-                    *height,
-                    image::ColorType::Rgba8,
-                    image::ImageFormat::Png,
-                )
-                .map_err(|_| Error::Failed)?;
-                format!(
-                    "data:image/png;base64,{}",
-                    STANDARD.encode(png.into_inner())
-                )
-            }
-            ClipPayload::Files(_) => return Err(Error::Invalid),
-        };
-        Ok((payload, value))
+                } => {
+                    let mut png = Cursor::new(Vec::new());
+                    image::write_buffer_with_format(
+                        &mut png,
+                        rgba,
+                        *width,
+                        *height,
+                        image::ColorType::Rgba8,
+                        image::ImageFormat::Png,
+                    )
+                    .map_err(|_| Error::Failed)?;
+                    (
+                        ResultKind::Image,
+                        format!(
+                            "data:image/png;base64,{}",
+                            STANDARD.encode(png.into_inner())
+                        ),
+                    )
+                }
+                ClipPayload::Files(_) => return Err(Error::Invalid),
+            };
+            Ok((Content::Legacy(payload), kind, value))
+        }
+        2 => {
+            let output = engine::run_v2(&package.bytes()?, index, input, output_kind)?;
+            let kind = match &output {
+                ExecutionOutput::Text(_) => ResultKind::Text,
+                ExecutionOutput::Image { .. } => ResultKind::Image,
+                ExecutionOutput::File { .. } => ResultKind::File,
+            };
+            // Copy actions only send a token, never the content or a native path.
+            Ok((Content::Pending(output), kind, String::new()))
+        }
+        _ => Err(Error::Invalid),
     })
     .await?;
-    let mut last = host.last.lock().map_err(|_| Error::Storage)?;
-    if !host.snapshot()?.entry(&id, &digest)?.enabled {
-        return Err(Error::Disabled);
-    }
     let token = Uuid::new_v4().to_string();
-    *last = Some(Cached {
-        token: token.clone(),
-        plugin: id,
-        digest,
-        payload,
-        created: Instant::now(),
-    });
-    Ok(Output { token, kind, value })
+    host.remember(
+        Cached {
+            token: token.clone(),
+            plugin: id,
+            digest,
+            output: cached_output,
+            created: Instant::now(),
+        },
+        RESULT_TTL,
+    )?;
+    Ok(Output {
+        token,
+        kind: result_kind,
+        value,
+    })
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) enum ResultOperation {
     Copy,
     Save,
     Dismiss,
+    Preview,
+    CopyFile,
+    CopyText,
+    OpenFolder,
+    SaveAs,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ResultReply {
+    Done,
+    Copied(Receipt),
+    Preview(String),
+    Saved(bool),
 }
 
 #[tauri::command]
 pub(crate) async fn plugin_result(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     host: State<'_, Host>,
     token: String,
     operation: ResultOperation,
-) -> Result<(), Error> {
-    let payload = {
-        let mut last = host.last.lock().map_err(|_| Error::Storage)?;
-        last.take_if(|entry| entry.created.elapsed() > Duration::from_secs(300));
-        let cached = last
-            .as_ref()
-            .filter(|r| r.token == token)
-            .ok_or(Error::Changed)?;
-        if matches!(operation, ResultOperation::Dismiss) {
-            *last = None;
-            return Ok(());
+) -> Result<ResultReply, Error> {
+    use ResultOperation::*;
+    // Serialize writes with runs. Dismissal can still revoke a preview or an
+    // outstanding Save As dialog without waiting for it to finish.
+    if matches!(operation, Dismiss) {
+        host.resolve_result(&token, operation)?;
+        return Ok(ResultReply::Done);
+    }
+    let _permit = host.running.try_acquire().map_err(|_| Error::Busy)?;
+    let cached = host
+        .resolve_result(&token, operation)?
+        .ok_or(Error::Changed)?;
+    let clipboard = || state.clipboard.as_ref().map_err(|_| Error::Clipboard);
+    match (cached.output, operation) {
+        (Content::Legacy(payload), Copy) => {
+            clipboard()?
+                .copy_output(payload)
+                .await
+                .map_err(|_| Error::Clipboard)?;
         }
-        if !host
-            .snapshot()?
-            .entry(&cached.plugin, &cached.digest)?
-            .enabled
-        {
-            return Err(Error::Disabled);
-        }
-        cached.payload.clone()
-    };
-    match operation {
-        ResultOperation::Copy => state
-            .clipboard
-            .as_ref()
-            .map_err(|_| Error::Clipboard)?
-            .copy_output(payload)
-            .await
-            .map_err(|_| Error::Clipboard),
-        ResultOperation::Save => {
+        (Content::Legacy(payload), Save) => {
             state
                 .core
                 .as_ref()
                 .map_err(|_| Error::Storage)?
                 .create_clip_version(payload, None)
                 .await?;
-            Ok(())
         }
-        ResultOperation::Dismiss => unreachable!(),
+        (Content::Pending(output), Copy) => {
+            let result = Copied::publish(output, clipboard()?, host.temp_root.clone()).await?;
+            let token = Uuid::new_v4().to_string();
+            let receipt = result.receipt(token.clone());
+            host.remember(
+                Cached {
+                    token,
+                    output: Content::Copied(result),
+                    created: Instant::now(),
+                    ..cached
+                },
+                COPY_TTL,
+            )?;
+            return Ok(ResultReply::Copied(receipt));
+        }
+        (Content::Copied(result), Preview) => {
+            let value = worker(move || result.preview()).await?;
+            host.resolve_result(&token, operation)?;
+            return Ok(ResultReply::Preview(value));
+        }
+        (Content::Copied(result), CopyFile | CopyText) => {
+            let next = if matches!(operation, CopyFile) {
+                result
+                    .copy_file(clipboard()?, host.temp_root.clone())
+                    .await?
+            } else {
+                result.copy_text(clipboard()?).await?
+            };
+            let receipt = next.receipt(token.clone());
+            let mut last = host.last.lock().map_err(|_| Error::Storage)?;
+            let current = last
+                .as_mut()
+                .filter(|entry| entry.token == token)
+                .ok_or(Error::Changed)?;
+            current.output = Content::Copied(next);
+            return Ok(ResultReply::Copied(receipt));
+        }
+        (Content::Copied(result), OpenFolder) => {
+            let directory = result.directory()?;
+            crate::commands::with_system_opener(window.app_handle().clone(), move || {
+                crate::platform::open_directory(&directory)
+            })
+            .await?;
+        }
+        (Content::Copied(result), SaveAs) => {
+            let name = result.suggested_name()?;
+            drop(result);
+            let target = worker(move || {
+                Ok(rfd::FileDialog::new()
+                    .set_parent(&window)
+                    .set_file_name(name)
+                    .save_file())
+            })
+            .await?;
+            let Some(target) = target else {
+                return Ok(ResultReply::Saved(false));
+            };
+            // The user may leave the dialog open through expiry or disable
+            // the plugin in Settings. Revalidate before writing any bytes.
+            let Some(Cached {
+                output: Content::Copied(result),
+                ..
+            }) = host.resolve_result(&token, operation)?
+            else {
+                return Err(Error::Changed);
+            };
+            let root = host.temp_root.clone().ok_or(Error::Storage)?;
+            worker(move || temp_files::save_as(&root, &target, result.bytes())).await?;
+            return Ok(ResultReply::Saved(true));
+        }
+        _ => return Err(Error::Restricted),
+    }
+    Ok(ResultReply::Done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_tokens_enforce_dismiss_expiry_disabled_and_no_temp_file_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::open(Some(dir.path()));
+        let mut reg = host.snapshot().unwrap();
+        let id = "app.uclip.clip-item-encode";
+        let digest = reg
+            .list()
+            .into_iter()
+            .find(|p| p.id() == id)
+            .unwrap()
+            .digest_for_test()
+            .to_owned();
+        reg.change(id, &digest, Change::Install).unwrap();
+        *host.registry.lock().unwrap() = Ok(reg);
+
+        let issue = |created| {
+            *host.last.lock().unwrap() = Some(Cached {
+                token: "test".into(),
+                plugin: id.into(),
+                digest: digest.clone(),
+                output: Content::Pending(ExecutionOutput::File {
+                    bytes: b"%PDF-1.7".to_vec(),
+                    extension: "pdf",
+                }),
+                created,
+            });
+        };
+        let copy = || host.resolve_result("test", ResultOperation::Copy);
+        issue(Instant::now());
+        assert_eq!(
+            host.resolve_result("test", ResultOperation::Save),
+            Err(Error::Restricted)
+        );
+        assert!(matches!(
+            copy(),
+            Ok(Some(Cached {
+                output: Content::Pending(ExecutionOutput::File {
+                    extension: "pdf",
+                    ..
+                }),
+                ..
+            }))
+        ));
+        assert_eq!(copy(), Err(Error::Changed));
+
+        issue(Instant::now());
+        assert_eq!(
+            host.resolve_result("test", ResultOperation::Dismiss),
+            Ok(None)
+        );
+        assert_eq!(copy(), Err(Error::Changed));
+
+        issue(Instant::now() - RESULT_TTL - Duration::from_secs(1));
+        assert_eq!(copy(), Err(Error::Changed));
+
+        issue(Instant::now());
+        let mut reg = host.snapshot().unwrap();
+        reg.change(id, &digest, Change::Disable).unwrap();
+        *host.registry.lock().unwrap() = Ok(reg);
+        assert_eq!(copy(), Err(Error::Disabled));
     }
 }

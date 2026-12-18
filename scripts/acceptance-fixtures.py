@@ -11,7 +11,7 @@ import zlib
 def create(directory):
     directory.mkdir(parents=True, exist_ok=False)
     text = '  中文 Clipboard 🦀\n第一行\n\nSECOND line\t尾部空白  '
-    values = {'unicode.txt': text, 'large.txt': 'x' * (1024 * 1024), 'oversize.txt': 'x' * (4 * 1024 * 1024 + 1)}
+    values = {'unicode.txt': text, 'large.txt': 'x' * (1024 * 1024), 'oversize.txt': 'x' * (22 * 1024 * 1024 + 1)}
     for name, value in values.items():
         (directory / name).write_text(value, encoding='utf-8')
     folder = directory / '文件夹 空格 # %'

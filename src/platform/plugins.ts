@@ -11,17 +11,20 @@ export type Label = {
   en: string;
 };
 
-export type PluginInputKind = 'text' | 'image';
-export type PluginOutputKind = 'text' | 'image';
+export type PluginInputKind = 'text' | 'image' | 'item';
+export type PluginActionInputKind = 'text' | 'item';
+export type PluginOutputKind = 'text' | 'image' | 'bytes';
+export type PluginResultKind = 'text' | 'image' | 'file';
 
 export type PluginAction = {
   id: string;
   name: Label;
+  input?: PluginActionInputKind;
   output: PluginOutputKind;
 };
 
 export type Manifest = {
-  apiVersion: 1;
+  apiVersion: 1 | 2;
   id: string;
   version: string;
   author: string;
@@ -53,11 +56,38 @@ export type PluginRunClip = {
 
 export type PluginRunResult = {
   token: string;
-  kind: 'text' | 'image';
+  kind: PluginResultKind;
   value: string;
 };
 
-export type PluginResultOperation = 'copy' | 'save' | 'dismiss';
+export type PluginCopyReceipt = {
+  token: string;
+  kind: PluginResultKind;
+  size: number;
+  width: number | null;
+  height: number | null;
+  fileName: string | null;
+  canCopyText: boolean;
+};
+
+export type PluginCopyFollowUpOperation =
+  'preview' | 'copyFile' | 'copyText' | 'openFolder' | 'saveAs';
+
+export type PluginResultOperation = 'copy' | 'save' | 'dismiss' | PluginCopyFollowUpOperation;
+
+export type PluginResultReturnMap = {
+  copy: PluginCopyReceipt | null;
+  save: null;
+  dismiss: null;
+  preview: string;
+  copyFile: PluginCopyReceipt;
+  copyText: PluginCopyReceipt;
+  openFolder: null;
+  saveAs: boolean;
+};
+
+export const PLUGIN_COPY_AUTO_CLOSE_MS = 7_000;
+export const PLUGIN_COPY_TOKEN_TTL_MS = 120_000;
 
 export type PluginScreenEvent = {
   id: string;
@@ -152,20 +182,195 @@ export function pluginActionLabel(
   );
 }
 
+export function isDirectCopyPlugin(plugin: Pick<PluginInfo, 'manifest'>): boolean {
+  return plugin.manifest.apiVersion === 2;
+}
+
+export function supportsScreenShortcut(plugin: Pick<PluginInfo, 'manifest'>): boolean {
+  return plugin.manifest.apiVersion === 1 && plugin.manifest.input === 'image';
+}
+
+export function actionInputFor(
+  plugin: Pick<PluginInfo, 'manifest'>,
+  action: PluginAction,
+): PluginInputKind {
+  if (plugin.manifest.apiVersion === 2) {
+    return action.input ?? plugin.manifest.input;
+  }
+  return plugin.manifest.input;
+}
+
+export function clipMatchesInput(clipType: Clip['type'], input: PluginInputKind): boolean {
+  if (input === 'item') return clipType === 'text' || clipType === 'image';
+  return clipType === input;
+}
+
+export function pluginPermissionKey(manifest: Manifest): string {
+  if (manifest.apiVersion === 2) return 'plugin_permission_item_copy';
+  return manifest.input === 'image' ? 'plugin_permission_image' : 'plugin_permission_text';
+}
+
+export function pluginActionDescriptionKey(manifest: Manifest, action: PluginAction): string {
+  if (manifest.apiVersion === 2) {
+    const input = action.input ?? 'item';
+    if (action.output === 'bytes') {
+      return input === 'text' ? 'plugin_action_v2_text_to_bytes' : 'plugin_action_v2_item_to_bytes';
+    }
+    return input === 'text' ? 'plugin_action_v2_text_to_text' : 'plugin_action_v2_item_to_text';
+  }
+  return action.output === 'image' ? 'plugin_output_image' : 'plugin_output_text';
+}
+
+export function pluginSelectClipMessageKey(input: PluginInputKind): string {
+  if (input === 'image') return 'plugin_select_single_image_clip';
+  if (input === 'item') return 'plugin_select_single_item_clip';
+  return 'plugin_select_single_text_clip';
+}
+
+export function pluginCopiedToastKey(kind: PluginResultKind): string {
+  if (kind === 'file') return 'plugin_result_copied_file';
+  if (kind === 'image') return 'plugin_result_copied_image';
+  return 'plugin_result_copied_text';
+}
+
+export function pluginCopyBannerTitleKey(kind: PluginResultKind): string {
+  if (kind === 'file') return 'plugin_copy_banner_file';
+  if (kind === 'image') return 'plugin_copy_banner_image';
+  return 'plugin_copy_banner_text';
+}
+
+export function isPluginCopyReceipt(value: unknown): value is PluginCopyReceipt {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  const validKind =
+    candidate.kind === 'text' || candidate.kind === 'image' || candidate.kind === 'file';
+  const validDim = (dim: unknown) =>
+    dim === null || (typeof dim === 'number' && Number.isFinite(dim) && dim > 0);
+  return (
+    typeof candidate.token === 'string' &&
+    candidate.token.length > 0 &&
+    validKind &&
+    typeof candidate.size === 'number' &&
+    Number.isFinite(candidate.size) &&
+    candidate.size >= 0 &&
+    validDim(candidate.width) &&
+    validDim(candidate.height) &&
+    (candidate.fileName === null || typeof candidate.fileName === 'string') &&
+    typeof candidate.canCopyText === 'boolean'
+  );
+}
+
+export function sanitizeReceiptFileName(fileName: string | null | undefined): string {
+  if (!fileName) return '';
+  const leaf = fileName.replace(/\\/g, '/').split('/').pop() ?? '';
+  const clean = sanitizePluginLabel(leaf);
+  if (!clean || clean === '.' || clean === '..') return '';
+  return clean;
+}
+
+export function formatPluginByteSize(bytes: number, locale: Locale = 'en'): string {
+  const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  if (safe < 1024) return `${Math.round(safe)} B`;
+  const units = ['KB', 'MB', 'GB'] as const;
+  let value = safe / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  const maxFraction = value >= 100 ? 0 : 1;
+  return `${value.toLocaleString(locale, { maximumFractionDigits: maxFraction })} ${units[unit]}`;
+}
+
+export function pluginCopySummaryParts(receipt: PluginCopyReceipt, locale: Locale): string[] {
+  const parts: string[] = [];
+  if (
+    receipt.kind === 'image' &&
+    receipt.width !== null &&
+    receipt.height !== null &&
+    receipt.width > 0 &&
+    receipt.height > 0
+  ) {
+    parts.push(`${Math.round(receipt.width)} × ${Math.round(receipt.height)}`);
+  }
+  parts.push(formatPluginByteSize(receipt.size, locale));
+  return parts;
+}
+
+export function pluginCopyAvailableOperations(
+  receipt: Pick<PluginCopyReceipt, 'kind' | 'canCopyText'>,
+): PluginCopyFollowUpOperation[] {
+  if (receipt.kind === 'file') {
+    return receipt.canCopyText ? ['openFolder', 'copyText', 'saveAs'] : ['openFolder', 'saveAs'];
+  }
+  return ['preview', 'copyFile', 'saveAs'];
+}
+
+export function shouldPausePluginCopyAutoClose(state: {
+  hovered: boolean;
+  focused: boolean;
+  busy: boolean;
+  previewOpen: boolean;
+}): boolean {
+  return state.hovered || state.focused || state.busy || state.previewOpen;
+}
+
+export function isPluginStillActive(
+  plugins: readonly PluginInfo[],
+  pluginId: string,
+  pluginDigest: string,
+): boolean {
+  return plugins.some(
+    (plugin) =>
+      plugin.manifest.id === pluginId &&
+      plugin.digest === pluginDigest &&
+      plugin.installed &&
+      plugin.enabled,
+  );
+}
+
+export function validatePluginCopyPreview(
+  kind: 'text' | 'image',
+  value: unknown,
+): { ok: true; value: string } | { ok: false; errorKey: string } {
+  if (typeof value !== 'string') {
+    return { ok: false, errorKey: 'plugin_error_failed' };
+  }
+  if (kind === 'image' && !isSafePngDataUrl(value)) {
+    return { ok: false, errorKey: 'plugin_error_failed' };
+  }
+  return { ok: true, value };
+}
+
+export function enabledActionsForClip(plugin: PluginInfo, clip: Clip | undefined): PluginAction[] {
+  if (!clip || clip.deleted || !clip.revision) return [];
+  if (clip.type !== 'text' && clip.type !== 'image') return [];
+  if (!plugin.installed || !plugin.enabled) return [];
+  if (!clipMatchesInput(clip.type, plugin.manifest.input)) return [];
+  return plugin.manifest.actions.filter((action) =>
+    clipMatchesInput(clip.type, actionInputFor(plugin, action)),
+  );
+}
+
 export function enabledPluginsForClip(
   plugins: readonly PluginInfo[],
   clip: Clip | undefined,
 ): PluginInfo[] {
-  if (!clip || clip.deleted || !clip.revision) return [];
-  if (clip.type !== 'text' && clip.type !== 'image') return [];
-  const input: PluginInputKind = clip.type;
-  return plugins.filter(
-    (plugin) =>
-      plugin.installed &&
-      plugin.enabled &&
-      plugin.manifest.input === input &&
-      plugin.manifest.actions.length > 0,
-  );
+  return plugins.filter((plugin) => enabledActionsForClip(plugin, clip).length > 0);
+}
+
+export function enabledPluginActionsForClip(
+  plugins: readonly PluginInfo[],
+  clip: Clip | undefined,
+): Array<{ plugin: PluginInfo; action: PluginAction; isPrimary: boolean }> {
+  return plugins.flatMap((plugin) => {
+    const primary = primaryPluginAction(plugin);
+    return enabledActionsForClip(plugin, clip).map((action) => ({
+      plugin,
+      action,
+      isPrimary: action === primary,
+    }));
+  });
 }
 
 export function enabledScreenPlugins(plugins: readonly PluginInfo[]): PluginInfo[] {
@@ -173,7 +378,7 @@ export function enabledScreenPlugins(plugins: readonly PluginInfo[]): PluginInfo
     (plugin) =>
       plugin.installed &&
       plugin.enabled &&
-      plugin.manifest.input === 'image' &&
+      supportsScreenShortcut(plugin) &&
       plugin.manifest.actions.length > 0,
   );
 }
@@ -315,8 +520,8 @@ export const pluginClient = {
   }) => invokePlugin<PluginInfo[]>('plugin_shortcuts', args),
   run: (args: { id: string; digest: string; action: string; clip: PluginRunClip | null }) =>
     invokePlugin<PluginRunResult>('run_plugin', args),
-  result: (args: { token: string; operation: PluginResultOperation }) =>
-    invokePlugin<void>('plugin_result', args),
+  result: <Op extends PluginResultOperation>(args: { token: string; operation: Op }) =>
+    invokePlugin<PluginResultReturnMap[Op]>('plugin_result', args),
   onChanged: (handler: () => void) =>
     isTauri() ? listen('plugins-changed', () => handler()) : Promise.resolve(() => {}),
   onScreen: (handler: (payload: PluginScreenEvent) => void) =>

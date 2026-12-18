@@ -19,6 +19,7 @@ pub struct UnsupportedVersion {
 pub struct ExtensionGrants {
     pub selected_text: Option<ClipVersion>,
     pub selected_image: Option<ClipVersion>,
+    pub selected_item: Option<ClipVersion>,
     pub create_text: bool,
     pub observe_history: bool,
 }
@@ -53,6 +54,14 @@ impl ExtensionSession {
         match self.read_selected(clip).await? {
             image @ ClipPayload::Image { .. } => Ok(image),
             _ => Err(restricted()),
+        }
+    }
+
+    pub async fn read_selected_item(&self) -> Result<ClipPayload, AppError> {
+        let clip = self.grants.selected_item.clone().ok_or_else(restricted)?;
+        match self.read_selected(clip).await? {
+            payload @ (ClipPayload::Text(_) | ClipPayload::Image { .. }) => Ok(payload),
+            ClipPayload::Files(_) => Err(restricted()),
         }
     }
 
@@ -251,6 +260,86 @@ mod tests {
         core.mark_used(clip.id).await.unwrap();
         assert_eq!(
             reader.read_selected_text().await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn item_grant_reads_text_and_image_but_rejects_files_exclusions_and_stale_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreService::open(dir.path().join("item.sqlite3"))
+            .await
+            .unwrap();
+        let text = core
+            .create_clip_version(ClipPayload::Text("secret-item".into()), None)
+            .await
+            .unwrap();
+        let image = core
+            .create_clip_version(
+                ClipPayload::Image {
+                    width: 2,
+                    height: 1,
+                    rgba: vec![10, 20, 30, 255, 40, 50, 60, 128],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let file_path = dir.path().join("sample.txt");
+        std::fs::write(&file_path, b"hi").unwrap();
+        let file = core
+            .create_clip_version(
+                ClipPayload::Files(vec![file_path.to_str().unwrap().to_owned()]),
+                None,
+            )
+            .await
+            .unwrap();
+        let open = |clip| {
+            ExtensionSession::open(
+                core.clone(),
+                VERSION,
+                ExtensionGrants {
+                    selected_item: Some(clip),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            open(text.clone()).read_selected_item().await.unwrap(),
+            ClipPayload::Text("secret-item".into())
+        );
+        assert!(matches!(
+            open(image.clone()).read_selected_item().await.unwrap(),
+            ClipPayload::Image {
+                width: 2,
+                height: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            open(file).read_selected_item().await.unwrap_err().code,
+            ErrorCode::Restricted
+        );
+
+        core.update_capture_policy(UpdateCapturePolicy {
+            enabled: true,
+            exclude_pattern: "secret".into(),
+            max_items: 500,
+            expected_revision: "0".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            open(text).read_selected_item().await.unwrap_err().code,
+            ErrorCode::Restricted
+        );
+
+        core.mark_used(image.id.clone()).await.unwrap();
+        assert_eq!(
+            open(image).read_selected_item().await.unwrap_err().code,
             ErrorCode::Conflict
         );
         core.shutdown().await.unwrap();

@@ -224,7 +224,7 @@ with open(sys.argv[1], 'wb', buffering=0) as output:
         print('PASS A: OS copy succeeds independently of usage-save failure; database busy does not acknowledge loss and same snapshot retries once recovered',flush=True)
         count=self.query()['total']
         oversized=self.source.process
-        self.set('text',text='x'*(4*1024*1024+1))
+        self.set('text',text='x'*(22*1024*1024+1))
         try:
             wait(lambda:(self.action('clipboard_status').get('error') or {}).get('code')=='limit_exceeded','native over-limit refusal')
         except RuntimeError:

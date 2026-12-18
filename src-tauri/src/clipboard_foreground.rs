@@ -1,4 +1,4 @@
-//! Explicit, focused-window clipboard operations without data control.
+//! GTK clipboard access for focused Wayland windows and large X11 selections.
 use gtk::{gdk, glib, prelude::*};
 use std::{sync::mpsc, time::Duration};
 use uclip_core::{AppError, ClipPayload, ErrorCode};
@@ -71,14 +71,50 @@ pub fn read() -> Result<Option<ClipPayload>, AppError> {
 // Without data control, GTK can still publish the user's explicit copy while
 // UClip owns keyboard focus. It cannot monitor selections from other windows.
 pub fn write(payload: ClipPayload, format: &str, marker: &[u8]) -> Result<(), AppError> {
+    publish(payload, format, marker, true)
+}
+
+// GTK implements the X11 INCR handshake. A single ChangeProperty request
+// cannot hold a 16 MiB item's Base64 text on typical X servers.
+pub fn write_linux(
+    context: &uclip_runtime::clipboard::Context,
+    payload: ClipPayload,
+    format: &str,
+    marker: &[u8],
+) -> Result<(), AppError> {
+    if let uclip_runtime::clipboard::Context::X11 {
+        max_property_bytes, ..
+    } = context
+    {
+        let large = match &payload {
+            ClipPayload::Text(text) => text.len() > *max_property_bytes,
+            // PNG scanlines and compression headers can exceed the raw pixel size.
+            ClipPayload::Image { rgba, .. } => rgba.len() >= max_property_bytes / 2,
+            ClipPayload::Files(_) => false,
+        };
+        if large {
+            return publish(payload, format, marker, false);
+        }
+    }
+    uclip_runtime::clipboard::write(context, payload, format, marker)
+}
+
+fn publish(
+    payload: ClipPayload,
+    format: &str,
+    marker: &[u8],
+    require_focus: bool,
+) -> Result<(), AppError> {
     let data = uclip_runtime::clipboard_wayland::source_data(payload, format, marker)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let (tx, rx) = mpsc::sync_channel(1);
     glib::MainContext::default().invoke(move || {
         let entries: Vec<_> = data
             .keys()
             .map(|mime| gtk::TargetEntry::new(mime, gtk::TargetFlags::empty(), 0))
             .collect();
-        let ok = focused()
+        let ok = std::time::Instant::now() < deadline
+            && (!require_focus || focused())
             && gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_with_data(
                 &entries,
                 move |_, selection, _| {

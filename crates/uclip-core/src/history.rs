@@ -104,7 +104,7 @@ struct ClipDeletionPolicy {
     allow_eviction: bool,
 }
 
-pub const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_TEXT_BYTES: usize = 22 * 1024 * 1024;
 pub const MAX_IMAGE_PIXELS: u64 = 8_388_608;
 pub const MAX_HISTORY_ITEMS_PER_TAB: u32 = 30_000;
 pub const MAX_HISTORY_ITEMS: u32 =

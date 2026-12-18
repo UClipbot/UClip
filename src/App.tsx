@@ -42,6 +42,11 @@ import { useCollectionCounts } from './platform/useCollectionCounts';
 import { KeyboardSettings } from './components/KeyboardSettings';
 import { AboutSettings } from './components/AboutSettings';
 import {
+  PluginCopyOverlay,
+  type PluginCopyBannerState,
+  type PluginCopyPreviewState,
+} from './components/PluginCopyOverlay';
+import {
   PluginResultModal,
   type PluginRunRequest,
   type PluginSessionState,
@@ -49,15 +54,27 @@ import {
 import { aiClient, aiErrorMessageKey, isAttachableClip } from './platform/ai';
 import { formatGlobalShortcut } from './platform/globalShortcut';
 import {
-  enabledPluginsForClip,
+  PLUGIN_COPY_TOKEN_TTL_MS,
+  actionInputFor,
+  clipMatchesInput,
+  enabledPluginActionsForClip,
   enabledScreenPlugins,
+  isDirectCopyPlugin,
+  isPluginCopyReceipt,
+  isPluginStillActive,
   localizedPluginLabel,
   matchPluginItemShortcut,
+  parsePluginErrorCode,
   pluginActionLabel,
   pluginClient,
+  pluginCopiedToastKey,
   pluginErrorMessageKey,
+  pluginSelectClipMessageKey,
   primaryPluginAction,
+  supportsScreenShortcut,
+  validatePluginCopyPreview,
   type PluginAction,
+  type PluginCopyFollowUpOperation,
   type PluginInfo,
   type PluginRunClip,
 } from './platform/plugins';
@@ -207,6 +224,14 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     kind: 'ok' | 'error';
     message: string;
   } | null>(null);
+  const [pluginCopyBanner, setPluginCopyBanner] = useState<PluginCopyBannerState | null>(null);
+  const pluginCopyBannerRef = useRef<PluginCopyBannerState | null>(null);
+  pluginCopyBannerRef.current = pluginCopyBanner;
+  const [pluginCopyPreview, setPluginCopyPreview] = useState<PluginCopyPreviewState | null>(null);
+  const pluginCopyPreviewRef = useRef<PluginCopyPreviewState | null>(null);
+  pluginCopyPreviewRef.current = pluginCopyPreview;
+  const pluginCopyBannerElRef = useRef<HTMLDivElement | null>(null);
+  const pluginCopyOpGenRef = useRef(0);
   const pluginRunGenRef = useRef(0);
   const pluginDismissedToken = useRef<string | undefined>(undefined);
   const os = appearance.snapshot?.platform.os;
@@ -215,7 +240,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const pluginsState = usePlugins(appearance.native && !settingsWindow);
   const desktop = useDesktop(
     appearance.native,
-    !!(modal || menu || preview || remoteFileBusy),
+    !!(modal || menu || preview || remoteFileBusy || pluginCopyPreview || pluginCopyBanner?.busy),
     !settingsWindow,
   );
   const viMode = appearance.native && !settingsWindow && !!desktop.status?.keyboard.viMode;
@@ -661,9 +686,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       ]
     : Object.entries(viewTitles).map(([value, label]) => ({ value, label: t(label) }));
   const menuClip = menu?.clipId ? result.items.find((clip) => clip.id === menu.clipId) : undefined;
-  const menuClipPlugins =
+  const menuClipPluginActions =
     appearance.native && selectedClips.length <= 1
-      ? enabledPluginsForClip(pluginsState.plugins, menuClip)
+      ? enabledPluginActionsForClip(pluginsState.plugins, menuClip)
       : [];
   const screenPlugins = appearance.native ? enabledScreenPlugins(pluginsState.plugins) : [];
   const menuCollection = menu?.collectionId
@@ -909,6 +934,32 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     pluginDismissedToken.current = token;
     void pluginClient.result({ token, operation: 'dismiss' }).catch(() => {});
   }
+  function clearPluginCopyBanner(restoreListFocus = true) {
+    pluginCopyOpGenRef.current++;
+    const active = pluginCopyBannerRef.current;
+    const hadFocus =
+      restoreListFocus &&
+      document.activeElement instanceof Node &&
+      !!pluginCopyBannerElRef.current?.contains(document.activeElement);
+    if (active) {
+      dismissPluginToken(active.receipt.token);
+    }
+    pluginCopyBannerRef.current = null;
+    setPluginCopyBanner(null);
+    pluginCopyPreviewRef.current = null;
+    setPluginCopyPreview(null);
+    if (hadFocus) {
+      list.current?.focus({ preventScroll: true });
+    }
+  }
+  function closePluginCopyPreview() {
+    pluginCopyPreviewRef.current = null;
+    setPluginCopyPreview(null);
+  }
+  function expirePluginCopyBanner(messageKey = 'plugin_copy_expired') {
+    clearPluginCopyBanner();
+    setToast({ message: t(messageKey) });
+  }
   function clearPluginSession() {
     pluginRunGenRef.current++;
     const activeSession = pluginSessionRef.current;
@@ -943,6 +994,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   }
   function startPluginRun(plugin: PluginInfo, action: PluginAction, clip: PluginRunClip | null) {
     if (!appearance.native || settingsWindow) return;
+    clearPluginCopyBanner(false);
     const previous = pluginSessionRef.current;
     if (previous?.status === 'success') {
       dismissPluginToken(previous.result.token);
@@ -958,6 +1010,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     if (modalRef.current !== 'plugin') {
       openModal('plugin');
     }
+    const directCopy = isDirectCopyPlugin(plugin);
     void pluginClient
       .run({
         id: plugin.manifest.id,
@@ -965,9 +1018,39 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         action: action.id,
         clip,
       })
-      .then((runResult) => {
+      .then(async (runResult) => {
         if (generation !== pluginRunGenRef.current || modalRef.current !== 'plugin') {
           dismissPluginToken(runResult.token);
+          return;
+        }
+        if (directCopy) {
+          const receipt = await pluginClient.result({ token: runResult.token, operation: 'copy' });
+          if (generation !== pluginRunGenRef.current || modalRef.current !== 'plugin') {
+            if (isPluginCopyReceipt(receipt)) {
+              dismissPluginToken(receipt.token);
+            }
+            return;
+          }
+          closeModal();
+          setToast(null);
+          if (isPluginCopyReceipt(receipt)) {
+            const nextBanner: PluginCopyBannerState = {
+              pluginId: plugin.manifest.id,
+              pluginDigest: plugin.digest,
+              pluginName: plugin.manifest.name,
+              actionName: action.name,
+              actionId: action.id,
+              receipt,
+              createdAt: Date.now(),
+              busy: false,
+              feedback: null,
+              revision: 0,
+            };
+            pluginCopyBannerRef.current = nextBanner;
+            setPluginCopyBanner(nextBanner);
+          } else {
+            setToast({ message: t(pluginCopiedToastKey(runResult.kind)) });
+          }
           return;
         }
         const next: PluginSessionState = { status: 'success', request, result: runResult };
@@ -1016,10 +1099,72 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       if (active?.status === 'success' && active.result.token === token) setPluginResultBusy(false);
     }
   }
+  async function handlePluginCopyOperation(operation: PluginCopyFollowUpOperation) {
+    const current = pluginCopyBannerRef.current;
+    if (!current || current.busy) return;
+    const { token, kind } = current.receipt;
+    const generation = ++pluginCopyOpGenRef.current;
+    const update = (changes: Partial<PluginCopyBannerState>) => {
+      const next = {
+        ...current,
+        busy: false,
+        feedback: null,
+        revision: current.revision + 1,
+        ...changes,
+      };
+      pluginCopyBannerRef.current = next;
+      setPluginCopyBanner(next);
+    };
+    update({ busy: true });
+    try {
+      const result = await pluginClient.result({ token, operation });
+      if (generation !== pluginCopyOpGenRef.current) return;
+      switch (operation) {
+        case 'preview': {
+          if (kind === 'file') throw 'restricted';
+          const preview = validatePluginCopyPreview(kind, result);
+          if (!preview.ok) throw 'failed';
+          const next = { kind, value: preview.value };
+          pluginCopyPreviewRef.current = next;
+          setPluginCopyPreview(next);
+          update({});
+          break;
+        }
+        case 'copyFile':
+        case 'copyText': {
+          const expected = operation === 'copyFile' ? 'file' : 'text';
+          if (!isPluginCopyReceipt(result) || result.kind !== expected || result.token !== token) {
+            throw 'failed';
+          }
+          update({ receipt: result });
+          break;
+        }
+        case 'openFolder':
+          update({ feedback: { kind: 'ok', message: 'plugin_copy_opened_folder' } });
+          break;
+        case 'saveAs':
+          update({
+            feedback: result === true ? { kind: 'ok', message: 'plugin_copy_saved_as' } : null,
+          });
+          break;
+      }
+    } catch (failure) {
+      if (generation !== pluginCopyOpGenRef.current) return;
+      const code = parsePluginErrorCode(failure);
+      if (code === 'changed' || code === 'disabled') {
+        expirePluginCopyBanner(
+          code === 'changed' ? 'plugin_copy_expired' : 'plugin_error_disabled',
+        );
+        return;
+      }
+      update({ feedback: { kind: 'error', message: pluginErrorMessageKey(failure) } });
+    }
+  }
   const handlePluginScreen = useEffectEvent((payload: { id: string; digest: string }) => {
     if (!appearance.native || settingsWindow) return;
     if (
       modalRef.current ||
+      pluginCopyPreviewRef.current ||
       menuRef.current ||
       previewRef.current ||
       batchLock.current ||
@@ -1037,6 +1182,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       }
       if (
         modalRef.current ||
+        pluginCopyPreviewRef.current ||
         menuRef.current ||
         previewRef.current ||
         batchLock.current ||
@@ -1050,7 +1196,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         plugin.digest !== payload.digest ||
         !plugin.installed ||
         !plugin.enabled ||
-        plugin.manifest.input !== 'image'
+        !supportsScreenShortcut(plugin)
       ) {
         setToast({ message: t('plugin_error_disabled') });
         return;
@@ -1079,11 +1225,35 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     };
   }, [appearance.native, settingsWindow]);
   useEffect(() => {
+    const active = pluginCopyBannerRef.current;
+    if (!active) return;
+    if (!isPluginStillActive(pluginsState.plugins, active.pluginId, active.pluginDigest)) {
+      expirePluginCopyBanner('plugin_error_disabled');
+    }
+  }, [pluginsState.plugins, pluginCopyBanner?.receipt.token]);
+  useEffect(() => {
+    if (!pluginCopyBanner) return;
+    const remaining = pluginCopyBanner.createdAt + PLUGIN_COPY_TOKEN_TTL_MS - Date.now();
+    if (remaining <= 0) {
+      expirePluginCopyBanner('plugin_copy_expired');
+      return;
+    }
+    const timer = setTimeout(() => {
+      expirePluginCopyBanner('plugin_copy_expired');
+    }, remaining);
+    return () => clearTimeout(timer);
+  }, [pluginCopyBanner?.receipt.token, pluginCopyBanner?.createdAt]);
+  useEffect(() => {
     return () => {
       pluginRunGenRef.current++;
+      pluginCopyOpGenRef.current++;
       const activeSession = pluginSessionRef.current;
       if (activeSession?.status === 'success') {
         dismissPluginToken(activeSession.result.token);
+      }
+      const activeCopy = pluginCopyBannerRef.current;
+      if (activeCopy) {
+        dismissPluginToken(activeCopy.receipt.token);
       }
     };
   }, []);
@@ -1741,6 +1911,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         is('settings') &&
         !modal &&
         !modalRef.current &&
+        !pluginCopyPreviewRef.current &&
         (!inAiEditable || keys.settings.primary || keys.settings.alt)
       ) {
         clearViPrefix();
@@ -1749,10 +1920,24 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         openModal('settings');
         return;
       }
-      if (modal || modalRef.current) {
+      if (modal || modalRef.current || pluginCopyPreviewRef.current) {
         clearViPrefix();
+        if (pluginCopyPreviewRef.current && !modal && !modalRef.current && event.key === 'Escape') {
+          event.preventDefault();
+          closePluginCopyPreview();
+        }
         return;
       }
+      if (event.key === 'Escape' && pluginCopyBannerRef.current) {
+        clearViPrefix();
+        clearPendingTarget();
+        event.preventDefault();
+        if (!event.repeat) {
+          clearPluginCopyBanner();
+        }
+        return;
+      }
+      if (target instanceof Node && pluginCopyBannerElRef.current?.contains(target)) return;
       const dismissMatched =
         event.key === 'Escape' ||
         (is('dismiss') && (!inAiEditable || keys.dismiss.primary || keys.dismiss.alt));
@@ -1961,21 +2146,19 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
           }
           const singleClip =
             view !== 'trash' && selectedClips.length === 1 ? selectedClips[0] : undefined;
-          const expectedType = matchedPlugin.manifest.input;
           const action = primaryPluginAction(matchedPlugin);
+          const expectedInput = action
+            ? actionInputFor(matchedPlugin, action)
+            : matchedPlugin.manifest.input;
           if (
             !singleClip ||
             singleClip.deleted ||
             !singleClip.revision ||
-            singleClip.type !== expectedType ||
-            !action
+            !action ||
+            !clipMatchesInput(singleClip.type, expectedInput)
           ) {
             setToast({
-              message: t(
-                expectedType === 'image'
-                  ? 'plugin_select_single_image_clip'
-                  : 'plugin_select_single_text_clip',
-              ),
+              message: t(pluginSelectClipMessageKey(expectedInput)),
             });
             return;
           }
@@ -2868,17 +3051,26 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                     <Icon name="pin" size={15} />
                     {menuClip.pinned ? t('unpin') : t('pin')}
                   </button>
-                  {appearance.native && !menuClip.deleted && menuClipPlugins.length > 0 && (
+                  {appearance.native && !menuClip.deleted && menuClipPluginActions.length > 0 && (
                     <>
                       <div className="menu-separator" />
-                      {menuClipPlugins.flatMap((plugin) =>
-                        plugin.manifest.actions.map((action, actionIndex) => (
+                      {menuClipPluginActions.map(({ plugin, action, isPrimary }) => {
+                        const directCopy = isDirectCopyPlugin(plugin);
+                        const pluginName = localizedPluginLabel(
+                          plugin.manifest.name,
+                          appearance.locale,
+                        );
+                        return (
                           <button
                             key={`${plugin.manifest.id}:${action.id}`}
                             role="menuitem"
                             data-testid={`clip-plugin-action-${plugin.manifest.id}-${action.id}`}
                             disabled={!ready || live.mutating}
-                            title={localizedPluginLabel(plugin.manifest.name, appearance.locale)}
+                            title={
+                              directCopy
+                                ? t('plugin_menu_copy_title_0', { 0: pluginName })
+                                : pluginName
+                            }
                             onClick={() =>
                               menuAction(() => {
                                 if (!menuClip.revision) return;
@@ -2891,14 +3083,20 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                           >
                             <Icon name="puzzle" size={15} />
                             <span>{pluginActionLabel(plugin, action, appearance.locale)}</span>
-                            {actionIndex === 0 && plugin.itemShortcut && (
+                            {isPrimary && plugin.itemShortcut ? (
                               <span className="menu-shortcut">
-                                {formatKey(plugin.itemShortcut, modifier)}
+                                {directCopy
+                                  ? t('plugin_menu_copy_shortcut_0', {
+                                      0: formatKey(plugin.itemShortcut, modifier),
+                                    })
+                                  : formatKey(plugin.itemShortcut, modifier)}
                               </span>
-                            )}
+                            ) : directCopy ? (
+                              <span className="menu-shortcut">{t('plugin_menu_copy_hint')}</span>
+                            ) : null}
                           </button>
-                        )),
-                      )}
+                        );
+                      })}
                     </>
                   )}
                   {!appearance.native && !menuClip.deleted && (
@@ -3125,7 +3323,16 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         </ActionMenu>
       )}
       {toast && (
-        <div className={remoteFile ? 'toast toast-above-actions' : 'toast'} role="status">
+        <div
+          className={
+            pluginCopyBanner
+              ? 'toast toast-above-banner'
+              : remoteFile
+                ? 'toast toast-above-actions'
+                : 'toast'
+          }
+          role="status"
+        >
           <span>{t(toast.message)}</span>
           {toast.undo && (
             <button
@@ -3146,6 +3353,18 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
             <Icon name="close" size={14} />
           </button>
         </div>
+      )}
+      {pluginCopyBanner && (
+        <PluginCopyOverlay
+          key={pluginCopyBanner.receipt.token}
+          banner={pluginCopyBanner}
+          preview={pluginCopyPreview}
+          bannerRef={pluginCopyBannerElRef}
+          aboveActions={!!remoteFile}
+          onOperation={(operation) => void handlePluginCopyOperation(operation)}
+          onDismiss={() => clearPluginCopyBanner()}
+          onClosePreview={closePluginCopyPreview}
+        />
       )}
       {modal === 'collection' && (
         <Modal
@@ -3933,7 +4152,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               value={newContent}
               onChange={(event) => setNewContent(event.target.value)}
               rows={6}
-              maxLength={appearance.native ? 4 * 1024 * 1024 : 8000}
+              maxLength={appearance.native ? 22 * 1024 * 1024 : 8000}
               data-autofocus={appearance.native ? true : undefined}
               required
             />

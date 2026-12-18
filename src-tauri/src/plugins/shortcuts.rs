@@ -157,6 +157,7 @@ fn pressed(app: &AppHandle, key: &Shortcut, state: ShortcutState) {
     };
     if let Some(entry) = snapshot.installed.get(&id).filter(|e| {
         e.enabled
+            && e.package.manifest.allows_screen_shortcut()
             && e.screen_shortcut
                 .as_deref()
                 .and_then(|s| screen(s).ok())
@@ -194,7 +195,7 @@ pub(super) fn commit(app: &AppHandle, host: &Host, id: &str, next: Registry) -> 
     let new = next
         .installed
         .get(id)
-        .filter(|e| e.enabled)
+        .filter(|e| e.enabled && e.package.manifest.allows_screen_shortcut())
         .and_then(|e| e.screen_shortcut.as_deref())
         .map(screen)
         .transpose()?;
@@ -239,7 +240,7 @@ pub(crate) async fn restore(app: &AppHandle) {
         let host = handle.state::<Host>();
         let registry = host.snapshot()?;
         for (id, entry) in &registry.installed {
-            if !entry.enabled {
+            if !entry.enabled || !entry.package.manifest.allows_screen_shortcut() {
                 continue;
             }
             let Some(key) = entry

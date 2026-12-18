@@ -23,7 +23,11 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
         return selector
 
     def button(test):
-        return ready(f'[data-testid="{test}"]')
+        selector = ready(f'[data-testid="{test}"]')
+        # Installing a plugin expands its shortcut settings and can push
+        # the next card below the visible portion of the settings panel.
+        execute('document.querySelector(arguments[0]).scrollIntoView({block:"nearest"})', [selector])
+        return selector
 
     def history():
         query = dict(query='', regex=False, offset=0, kind=None, collectionId=None, expectedRevision=None)
@@ -160,3 +164,113 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     assert not invoke('run_plugin', dict(**scan, action='scan', clip=None))['ok']
     assert len(history()) == 2
     print('Plugin marketplace, ACLs, shortcuts, copy, save, QR and uninstall checks passed')
+
+    # v2 actions copy directly, including a native file list rather than a path string.
+    import base64
+    from pathlib import Path
+    from urllib.parse import unquote, urlparse
+
+    codec = 'app.uclip.base64'
+    settings()
+    click(button(f'plugin-install-{codec}'))
+    wait(lambda: info(codec)['enabled'], 'Base64 installation')
+    close_settings()
+
+    def transform(clip_id, action):
+        row = f'[data-clip-id="{clip_id}"]'
+        click(ready(row + ' [data-row-main]'))
+        click(ready(row + ' .row-more'))
+        click(button(f'clip-plugin-action-{codec}-{action}'))
+        wait(lambda: not execute('return !!document.querySelector(".plugin-result")'), 'direct copy')
+
+    def clipboard(target):
+        result = subprocess.run(['xclip', '-o', '-selection', 'clipboard', '-target', target],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
+        return result.stdout
+
+    def close_banner():
+        click(button('plugin-copy-close'))
+        wait(lambda: not execute('return !!document.querySelector(".plugin-copy-banner")'), 'closed banner')
+
+    def clipboard_file():
+        uri = wait(lambda: clipboard('text/uri-list'), 'decoded file').decode().strip()
+        assert uri.startswith('file:')
+        file = Path(unquote(urlparse(uri).path))
+        label = button('plugin-copy-filename')
+        assert execute('return document.querySelector(arguments[0]).textContent', [label]) == file.name
+        assert file.name.startswith('decoded_')
+        return file
+
+    transform(source['id'], 'encode')
+    encoded = base64.b64encode(text.encode())
+    wait(lambda: clipboard('UTF8_STRING') == encoded, 'Base64 text')
+    close_banner()
+    for action, expected in [
+        ('encode-url', base64.urlsafe_b64encode(text.encode()).rstrip(b'=')),
+        ('encode-data-url', b'data:text/plain;charset=utf-8;base64,' + encoded),
+    ]:
+        transform(source['id'], action)
+        wait(lambda: clipboard('UTF8_STRING') == expected, action)
+        close_banner()
+    encoded_id = call('create_text', text=encoded.decode())
+    transform(encoded_id, 'decode')
+    wait(lambda: clipboard('UTF8_STRING') == text.encode(), 'decoded UTF-8')
+    button('plugin-copy-banner')
+    assert not execute('return !!document.querySelector(".plugin-copy-banner :focus, .plugin-copy-banner img, .plugin-copy-banner pre")')
+    capture('plugin-base64-text')
+    click(button('plugin-copy-preview'))
+    assert execute('return document.querySelector(arguments[0]).textContent', [button('plugin-copy-preview-text')]) == text
+    click(button('plugin-copy-preview-close'))
+    click(button('plugin-copy-as-file'))
+    assert clipboard_file().read_bytes() == text.encode()
+    click(button('plugin-copy-as-text'))
+    wait(lambda: clipboard('UTF8_STRING') == text.encode(), 'file back to text')
+    button('plugin-copy-as-file')
+    key('Escape')
+    wait(lambda: not execute('return !!document.querySelector(".plugin-copy-banner")'), 'Escape dismisses only the banner')
+    transform(call('create_text', text='data:image/png;base64,' + qr), 'decode')
+    wait(lambda: clipboard('image/png').startswith(b'\x89PNG'), 'decoded image')
+    click(button('plugin-copy-preview'))
+    image = button('plugin-copy-preview-image')
+    wait(lambda: execute('return document.querySelector(arguments[0]).naturalWidth', [image]), 'image preview')
+    capture('plugin-base64-preview')
+    click(button('plugin-copy-preview-close'))
+    click(button('plugin-copy-as-file'))
+    assert clipboard_file().read_bytes() == base64.b64decode(qr)
+    close_banner()
+    binary = b'\x00\xff\x80\x01'
+    binary_id = call('create_text', text=base64.b64encode(binary).decode())
+    transform(binary_id, 'decode')
+    file = clipboard_file()
+    assert file.read_bytes() == binary
+    assert not execute('return !!document.querySelector(arguments[0])', ['[data-testid="plugin-copy-as-text"]'])
+    capture('plugin-base64-file')
+    close_banner()
+    # A rejected explicit text conversion leaves the previous file on the clipboard.
+    row = f'[data-clip-id="{binary_id}"]'
+    click(ready(row + ' .row-more'))
+    click(button(f'clip-plugin-action-{codec}-decode-text'))
+    button('plugin-result-error')
+    assert unquote(urlparse(clipboard('text/uri-list').decode().strip()).path) == str(file)
+    click(button('plugin-result-close'))
+    assert len(history()) == 5
+    print('Base64 encoding, previews, lossless file copy, clipboard safety and history checks passed')
+
+    # A 16 MiB source produces 22,369,624 bytes of text, larger than one
+    # ChangeProperty request on X11. Read the actual selection via INCR.
+    execute('''window.largePluginTest = null;
+        window.__TAURI_INTERNALS__.invoke("create_text", {text: "x".repeat(16*1024*1024)})
+        .then(id => window.largePluginTest = {id}, error => window.largePluginTest = {error});''')
+    large = wait(lambda: execute('return window.largePluginTest'), '16 MiB source', 45)
+    assert 'id' in large, large
+    transform(large['id'], 'encode')
+    button('plugin-copy-banner')
+    published = clipboard('UTF8_STRING')
+    assert published == base64.b64encode(b'x' * (16 * 1024 * 1024))
+    click(button('plugin-copy-preview'))
+    preview = button('plugin-copy-preview-text')
+    assert execute('return document.querySelector(arguments[0]).textContent.length', [preview]) == 65536
+    click(button('plugin-copy-preview-close'))
+    close_banner()
+    assert len(history()) == 6
+    print('Full-size Base64 clipboard and bounded preview checks passed')

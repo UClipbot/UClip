@@ -5880,6 +5880,7 @@ name = "uclip-desktop"
 version = "0.7.2"
 dependencies = [
  "base64 0.23.1",
+ "chrono",
  "clipboard-rs",
  "gtk",
  "image",

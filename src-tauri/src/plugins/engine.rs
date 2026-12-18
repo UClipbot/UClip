@@ -1,5 +1,5 @@
-use super::{Kind, PluginError};
-use uclip_core::ClipPayload;
+use super::{OutputKind, PluginError};
+use uclip_core::{ClipPayload, ErrorCode};
 
 use image::{
     imageops::{resize, FilterType},
@@ -30,10 +30,27 @@ const MAX_OUTPUT_IMAGE_DIM: u32 = 2048;
 const MAX_OUTPUT_IMAGE_PIXELS: usize =
     (MAX_OUTPUT_IMAGE_DIM as usize) * (MAX_OUTPUT_IMAGE_DIM as usize);
 
+pub(super) const V2_MAX_IO_BYTES: usize = uclip_core::MAX_TEXT_BYTES;
+const BYTES_MODE_AUTO: u8 = 0;
+const BYTES_MODE_FILE: u8 = 1;
+
 const ERR_INVALID_INPUT: i64 = -1;
 const ERR_LIMIT_EXCEEDED: i64 = -2;
 const ERR_QR_NOT_FOUND: i64 = -3;
 const ERR_MULTIPLE_QR_CODES: i64 = -4;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum ExecutionOutput {
+    Text(String),
+    Image {
+        payload: ClipPayload,
+        bytes: Vec<u8>,
+    },
+    File {
+        bytes: Vec<u8>,
+        extension: &'static str,
+    },
+}
 
 struct PreparedInput {
     bytes: Vec<u8>,
@@ -50,20 +67,55 @@ pub(super) fn run(
     wasm: &[u8],
     action: usize,
     input: ClipPayload,
-    output: Kind,
+    output: OutputKind,
 ) -> Result<ClipPayload, PluginError> {
     run_with_fuel(wasm, action, input, output, FUEL_BUDGET)
+}
+
+pub(super) fn run_v2(
+    wasm: &[u8],
+    action: usize,
+    input: ClipPayload,
+    output: OutputKind,
+) -> Result<ExecutionOutput, PluginError> {
+    let prepared = prepare_input_v2(input)?;
+    // Decoding a folded Base64 payload and validating UTF-8 at 16 MiB
+    // needs more fuel than v1. Scale only with the actual bounded input.
+    let budget = FUEL_BUDGET.max(320 * prepared.bytes.len() as u64);
+    // An identity copy of a text record is always TXT, including text starting
+    // with a file signature. Decoded files still use the content-based type.
+    let mut result = execute_wasm(wasm, action, &prepared, budget, |memory, raw| {
+        decode_output_v2(memory, raw, output)
+    })?;
+    if let ExecutionOutput::File { bytes, extension } = &mut result {
+        if prepared.width == 0 && *bytes == prepared.bytes {
+            *extension = "txt";
+        }
+    }
+    Ok(result)
 }
 
 fn run_with_fuel(
     wasm: &[u8],
     action: usize,
     input: ClipPayload,
-    output: Kind,
+    output: OutputKind,
     budget: u64,
 ) -> Result<ClipPayload, PluginError> {
-    let action = i32::try_from(action).map_err(|_| PluginError::Invalid)?;
     let prepared = prepare_input(input)?;
+    execute_wasm(wasm, action, &prepared, budget, |memory, raw| {
+        decode_output(memory, raw, output)
+    })
+}
+
+fn execute_wasm<T>(
+    wasm: &[u8],
+    action: usize,
+    prepared: &PreparedInput,
+    budget: u64,
+    decode: impl FnOnce(&[u8], i64) -> Result<T, PluginError>,
+) -> Result<T, PluginError> {
+    let action = i32::try_from(action).map_err(|_| PluginError::Invalid)?;
     let input_len = i32::try_from(prepared.bytes.len()).map_err(|_| PluginError::Limit)?;
 
     let (engine, module) = compile_and_check(wasm)?;
@@ -118,7 +170,7 @@ fn run_with_fuel(
         )
         .map_err(map_exec_error)?;
 
-    decode_output(memory.data(&store), raw, output)
+    decode(memory.data(&store), raw)
 }
 
 fn compile_and_check(wasm: &[u8]) -> Result<(Engine, Module), PluginError> {
@@ -189,49 +241,42 @@ fn compile_and_check(wasm: &[u8]) -> Result<(Engine, Module), PluginError> {
 
 fn prepare_input(input: ClipPayload) -> Result<PreparedInput, PluginError> {
     match input {
-        ClipPayload::Text(text) => {
-            if text.is_empty() {
-                return Err(PluginError::Invalid);
-            }
-            if text.len() > MAX_INPUT_TEXT_BYTES {
-                return Err(PluginError::Limit);
-            }
-            Ok(PreparedInput {
-                bytes: text.into_bytes(),
-                width: 0,
-                height: 0,
-            })
-        }
+        ClipPayload::Text(text) => prepare_text(text, MAX_INPUT_TEXT_BYTES),
         ClipPayload::Image {
             width,
             height,
             rgba,
         } => {
-            let pixels = u64::from(width)
-                .checked_mul(u64::from(height))
-                .ok_or(PluginError::Limit)?;
-            let expected_bytes = pixels.checked_mul(4).ok_or(PluginError::Limit)?;
-            if width == 0 || height == 0 || rgba.len() as u64 != expected_bytes {
-                return Err(PluginError::Invalid);
-            }
-            let payload = ClipPayload::Image {
-                width,
-                height,
-                rgba,
-            };
-            payload.validate().map_err(|_| PluginError::Limit)?;
-            let ClipPayload::Image {
-                width,
-                height,
-                rgba,
-            } = payload
-            else {
-                return Err(PluginError::Invalid);
-            };
+            validate_dimensions(width, height, &rgba)?;
             prepare_image_input(width, height, &rgba)
         }
         ClipPayload::Files(_) => Err(PluginError::Invalid),
     }
+}
+
+fn prepare_text(text: String, limit: usize) -> Result<PreparedInput, PluginError> {
+    if text.is_empty() {
+        return Err(PluginError::Invalid);
+    }
+    if text.len() > limit {
+        return Err(PluginError::Limit);
+    }
+    Ok(PreparedInput {
+        bytes: text.into_bytes(),
+        width: 0,
+        height: 0,
+    })
+}
+
+fn validate_dimensions(width: u32, height: u32, rgba: &[u8]) -> Result<(), PluginError> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > uclip_core::MAX_IMAGE_PIXELS {
+        return Err(PluginError::Limit);
+    }
+    if pixels == 0 || pixels * 4 != rgba.len() as u64 {
+        return Err(PluginError::Invalid);
+    }
+    Ok(())
 }
 
 fn prepare_image_input(width: u32, height: u32, rgba: &[u8]) -> Result<PreparedInput, PluginError> {
@@ -292,15 +337,43 @@ fn scaled_dimensions(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
     }
 }
 
-fn decode_output(memory: &[u8], raw: i64, output: Kind) -> Result<ClipPayload, PluginError> {
+fn prepare_input_v2(input: ClipPayload) -> Result<PreparedInput, PluginError> {
+    match input {
+        ClipPayload::Text(text) => prepare_text(text, V2_MAX_IO_BYTES),
+        ClipPayload::Image {
+            width,
+            height,
+            rgba,
+        } => {
+            validate_dimensions(width, height, &rgba)?;
+            let bytes = uclip_runtime::clipboard_native::png(width, height, rgba)
+                .map_err(|_| PluginError::Failed)?;
+            if bytes.len() > V2_MAX_IO_BYTES {
+                return Err(PluginError::Limit);
+            }
+            Ok(PreparedInput {
+                bytes,
+                width: width as i32,
+                height: height as i32,
+            })
+        }
+        ClipPayload::Files(_) => Err(PluginError::Invalid),
+    }
+}
+
+fn map_protocol_error(raw: i64) -> PluginError {
+    match raw {
+        ERR_INVALID_INPUT => PluginError::Invalid,
+        ERR_LIMIT_EXCEEDED => PluginError::Limit,
+        ERR_QR_NOT_FOUND => PluginError::NoCode,
+        ERR_MULTIPLE_QR_CODES => PluginError::Multiple,
+        _ => PluginError::Failed,
+    }
+}
+
+fn decode_output(memory: &[u8], raw: i64, output: OutputKind) -> Result<ClipPayload, PluginError> {
     if raw < 0 {
-        return Err(match raw {
-            ERR_INVALID_INPUT => PluginError::Invalid,
-            ERR_LIMIT_EXCEEDED => PluginError::Limit,
-            ERR_QR_NOT_FOUND => PluginError::NoCode,
-            ERR_MULTIPLE_QR_CODES => PluginError::Multiple,
-            _ => PluginError::Failed,
-        });
+        return Err(map_protocol_error(raw));
     }
 
     let packed = raw as u64;
@@ -308,8 +381,32 @@ fn decode_output(memory: &[u8], raw: i64, output: Kind) -> Result<ClipPayload, P
     let out_len = (packed & 0xffff_ffff) as usize;
 
     match output {
-        Kind::Text => decode_text_output(memory, out_ptr, out_len),
-        Kind::Image => decode_image_output(memory, out_ptr, out_len),
+        OutputKind::Text => decode_text_output(memory, out_ptr, out_len, MAX_OUTPUT_TEXT_BYTES)
+            .map(ClipPayload::Text),
+        OutputKind::Image => decode_image_output(memory, out_ptr, out_len),
+        OutputKind::Bytes => Err(PluginError::Invalid),
+    }
+}
+
+fn decode_output_v2(
+    memory: &[u8],
+    raw: i64,
+    output: OutputKind,
+) -> Result<ExecutionOutput, PluginError> {
+    if raw < 0 {
+        return Err(map_protocol_error(raw));
+    }
+
+    let packed = raw as u64;
+    let out_ptr = (packed >> 32) as usize;
+    let out_len = (packed & 0xffff_ffff) as usize;
+
+    match output {
+        OutputKind::Text => {
+            decode_text_output(memory, out_ptr, out_len, V2_MAX_IO_BYTES).map(ExecutionOutput::Text)
+        }
+        OutputKind::Bytes => decode_bytes_output(memory, out_ptr, out_len),
+        OutputKind::Image => Err(PluginError::Invalid),
     }
 }
 
@@ -317,11 +414,12 @@ fn decode_text_output(
     memory: &[u8],
     out_ptr: usize,
     out_len: usize,
-) -> Result<ClipPayload, PluginError> {
+    max_bytes: usize,
+) -> Result<String, PluginError> {
     if out_len == 0 {
         return Err(PluginError::Failed);
     }
-    if out_len > MAX_OUTPUT_TEXT_BYTES {
+    if out_len > max_bytes.min(uclip_core::MAX_TEXT_BYTES) {
         return Err(PluginError::Limit);
     }
     let out_end = out_ptr.checked_add(out_len).ok_or(PluginError::Failed)?;
@@ -337,9 +435,114 @@ fn decode_text_output(
         .map_err(|_| PluginError::Limit)?;
     owned.push_str(text);
 
-    let payload = ClipPayload::Text(owned);
-    payload.validate().map_err(|_| PluginError::Limit)?;
-    Ok(payload)
+    Ok(owned)
+}
+
+fn decode_bytes_output(
+    memory: &[u8],
+    out_ptr: usize,
+    out_len: usize,
+) -> Result<ExecutionOutput, PluginError> {
+    if out_len == 0 {
+        return Err(PluginError::Failed);
+    }
+    if out_len > V2_MAX_IO_BYTES {
+        return Err(PluginError::Limit);
+    }
+    let out_end = out_ptr.checked_add(out_len).ok_or(PluginError::Failed)?;
+    let slice = memory.get(out_ptr..out_end).ok_or(PluginError::Failed)?;
+    let (&mode, data) = slice.split_first().ok_or(PluginError::Failed)?;
+    if data.is_empty() {
+        return Err(PluginError::Failed);
+    }
+    let force_file = match mode {
+        BYTES_MODE_AUTO => false,
+        BYTES_MODE_FILE => true,
+        _ => return Err(PluginError::Invalid),
+    };
+    // Plain text can start with short signatures such as "BM" or "GIF".
+    // A PDF, on the other hand, may consist entirely of printable ASCII.
+    let text = readable_text(data);
+    let extension = if data.starts_with(b"%PDF-") {
+        "pdf"
+    } else if let Some(text) = text {
+        if !force_file {
+            return Ok(ExecutionOutput::Text(text.to_owned()));
+        }
+        "txt"
+    } else {
+        use image::ImageFormat::{Bmp, Jpeg, Png, Tiff};
+        if !force_file {
+            if let Ok(format @ (Png | Jpeg | Bmp | Tiff)) = image::guess_format(data) {
+                match uclip_runtime::clipboard_native::decode_image(data, Some(format)) {
+                    Ok(payload) => {
+                        return Ok(ExecutionOutput::Image {
+                            payload,
+                            bytes: data.to_vec(),
+                        })
+                    }
+                    Err(err) if err.code == ErrorCode::LimitExceeded => {
+                        return Err(PluginError::Limit)
+                    }
+                    Err(_) => {} // Preserve undecodable data as a file.
+                }
+            }
+        }
+        file_extension(data)
+    };
+    Ok(ExecutionOutput::File {
+        bytes: data.to_vec(),
+        extension,
+    })
+}
+
+pub(super) fn readable_text(data: &[u8]) -> Option<&str> {
+    std::str::from_utf8(data).ok().filter(|s| {
+        !s.chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    })
+}
+
+pub(super) fn file_extension(data: &[u8]) -> &'static str {
+    const SIGNATURES: &[(&[u8], &str)] = &[
+        (b"\x89PNG\r\n\x1a\n", "png"),
+        (b"\xff\xd8\xff", "jpg"),
+        (b"BM", "bmp"),
+        (b"II*\0", "tif"),
+        (b"MM\0*", "tif"),
+        (b"GIF87a", "gif"),
+        (b"GIF89a", "gif"),
+        (b"PK\x03\x04", "zip"),
+        (b"PK\x05\x06", "zip"),
+        (b"PK\x07\x08", "zip"),
+        (b"\x1f\x8b\x08", "gz"),
+        (b"7z\xbc\xaf\x27\x1c", "7z"),
+        (b"Rar!\x1a\x07", "rar"),
+        (b"\x28\xb5\x2f\xfd", "zst"),
+        (b"\xfd7zXZ\x00", "xz"),
+        (b"BZh", "bz2"),
+        (b"SQLite format 3\0", "sqlite"),
+        (b"OggS\0", "ogg"),
+        (b"fLaC", "flac"),
+        (b"ID3", "mp3"),
+    ];
+    if data.starts_with(b"RIFF") {
+        return match data.get(8..12) {
+            Some(b"WEBP") => "webp",
+            Some(b"WAVE") => "wav",
+            _ => "bin",
+        };
+    }
+    if data.get(4..8) == Some(b"ftyp") {
+        return "mp4";
+    }
+    if data.get(257..263) == Some(b"ustar\0") {
+        return "tar";
+    }
+    SIGNATURES
+        .iter()
+        .find_map(|(signature, ext)| data.starts_with(signature).then_some(*ext))
+        .unwrap_or("bin")
 }
 
 fn decode_image_output(
@@ -685,7 +888,12 @@ mod tests {
         let echo = echo_run_body();
         let wasm = ModuleSpec::minimal(&echo).build();
 
-        let result = run(&wasm, 0, ClipPayload::Text("hello".into()), Kind::Text);
+        let result = run(
+            &wasm,
+            0,
+            ClipPayload::Text("hello".into()),
+            OutputKind::Text,
+        );
         let Ok(payload) = result else {
             panic!("expected valid text output");
         };
@@ -693,13 +901,13 @@ mod tests {
 
         let files = ClipPayload::Files(vec!["/tmp/a.txt".into()]);
         assert!(matches!(
-            run(&wasm, 0, files, Kind::Text),
+            run(&wasm, 0, files, OutputKind::Text),
             Err(PluginError::Invalid)
         ));
 
         let too_large = ClipPayload::Text("a".repeat(MAX_INPUT_TEXT_BYTES + 1));
         assert!(matches!(
-            run(&wasm, 0, too_large, Kind::Text),
+            run(&wasm, 0, too_large, OutputKind::Text),
             Err(PluginError::Limit)
         ));
 
@@ -712,7 +920,7 @@ mod tests {
                 &nul_spec.build(),
                 0,
                 ClipPayload::Text("x".into()),
-                Kind::Text
+                OutputKind::Text
             ),
             Err(PluginError::Failed)
         ));
@@ -721,7 +929,12 @@ mod tests {
         let ret_empty = ret_i64_body(2048i64 << 32);
         let empty_wasm = ModuleSpec::minimal(&ret_empty).build();
         assert!(matches!(
-            run(&empty_wasm, 0, ClipPayload::Text("x".into()), Kind::Text),
+            run(
+                &empty_wasm,
+                0,
+                ClipPayload::Text("x".into()),
+                OutputKind::Text
+            ),
             Err(PluginError::Failed)
         ));
 
@@ -729,7 +942,12 @@ mod tests {
         let ret_oob = ret_i64_body((65_530i64 << 32) | 16);
         let oob_wasm = ModuleSpec::minimal(&ret_oob).build();
         assert!(matches!(
-            run(&oob_wasm, 0, ClipPayload::Text("x".into()), Kind::Text),
+            run(
+                &oob_wasm,
+                0,
+                ClipPayload::Text("x".into()),
+                OutputKind::Text
+            ),
             Err(PluginError::Failed)
         ));
     }
@@ -747,7 +965,7 @@ mod tests {
         for (code, expected) in cases {
             let body = ret_i64_body(code);
             let wasm = ModuleSpec::minimal(&body).build();
-            let result = run(&wasm, 0, ClipPayload::Text("x".into()), Kind::Text);
+            let result = run(&wasm, 0, ClipPayload::Text("x".into()), OutputKind::Text);
             match (result, expected) {
                 (Err(PluginError::Invalid), PluginError::Invalid)
                 | (Err(PluginError::Limit), PluginError::Limit)
@@ -802,7 +1020,7 @@ mod tests {
             &spec.build(),
             0,
             ClipPayload::Text("qr".into()),
-            Kind::Image,
+            OutputKind::Image,
         );
         let Ok(payload) = result else {
             panic!("expected valid image output");
@@ -828,7 +1046,7 @@ mod tests {
                 &bad_spec.build(),
                 0,
                 ClipPayload::Text("qr".into()),
-                Kind::Image
+                OutputKind::Image
             ),
             Err(PluginError::Limit)
         ));
@@ -844,7 +1062,7 @@ mod tests {
                 &two_tables.build(),
                 0,
                 ClipPayload::Text("x".into()),
-                Kind::Text
+                OutputKind::Text
             ),
             Err(PluginError::Limit)
         ));
@@ -857,10 +1075,85 @@ mod tests {
                 &loop_wasm,
                 0,
                 ClipPayload::Text("x".into()),
-                Kind::Text,
+                OutputKind::Text,
                 10_000
             ),
             Err(PluginError::Limit)
         ));
+    }
+
+    #[test]
+    fn v2_limits_and_isolation() {
+        let echo = echo_run_body();
+        let mut spec = ModuleSpec::minimal(&echo);
+        spec.min_pages = 4;
+        let wasm = spec.build();
+        let input = ClipPayload::Text("x".repeat(128 * 1024));
+        assert_eq!(
+            run(&wasm, 0, input.clone(), OutputKind::Text),
+            Err(PluginError::Limit)
+        );
+        assert_eq!(
+            run_v2(&wasm, 0, input.clone(), OutputKind::Text),
+            Ok(ExecutionOutput::Text("x".repeat(128 * 1024)))
+        );
+        let oversized = ClipPayload::Text("x".repeat(V2_MAX_IO_BYTES + 1));
+        assert_eq!(
+            run_v2(&wasm, 0, oversized, OutputKind::Text),
+            Err(PluginError::Limit)
+        );
+        let files = ClipPayload::Files(vec!["/tmp/a".into()]);
+        assert_eq!(
+            run_v2(&wasm, 0, files, OutputKind::Text),
+            Err(PluginError::Invalid)
+        );
+        let loop_wasm =
+            ModuleSpec::minimal(&[0x03, 0x40, 0x0c, 0x00, 0x0b, 0x42, 0x00, 0x0b]).build();
+        assert_eq!(
+            execute_wasm(
+                &loop_wasm,
+                0,
+                &prepare_input_v2(ClipPayload::Text("x".into())).unwrap(),
+                10_000,
+                |memory, raw| decode_output_v2(memory, raw, OutputKind::Text)
+            ),
+            Err(PluginError::Limit)
+        );
+    }
+
+    #[test]
+    fn v2_bytes_are_bounded_and_never_treated_as_paths() {
+        for data in [&[][..], &[0], &[1], &[2, b'a'], &[255, b'a']] {
+            assert!(decode_bytes_output(data, 0, data.len()).is_err());
+        }
+        assert_eq!(
+            decode_bytes_output(&[], 0, V2_MAX_IO_BYTES + 1),
+            Err(PluginError::Limit)
+        );
+        assert!(decode_bytes_output(&[0, 1], usize::MAX, 2).is_err());
+        let png = uclip_runtime::clipboard_native::png(1, 1, vec![12, 180, 240, 128]).unwrap();
+        for (mode, data, extension) in [
+            (0, b"%PDF-1.7\n".as_slice(), "pdf"),
+            (0, b"PK\x03\x04\x14\0", "zip"),
+            (0, b"abc\0def", "bin"),
+            (0, b"\x01\x02hello", "bin"),
+            (0, b"\xff\xfe", "bin"),
+            (1, b"/tmp/example", "txt"),
+            (1, png.as_slice(), "png"),
+        ] {
+            let tagged = [&[mode][..], data].concat();
+            assert_eq!(
+                decode_bytes_output(&tagged, 0, tagged.len()),
+                Ok(ExecutionOutput::File {
+                    bytes: data.to_vec(),
+                    extension
+                })
+            );
+        }
+        let text = "\0BM25 你好\r\n\t🌍";
+        assert_eq!(
+            decode_bytes_output(text.as_bytes(), 0, text.len()),
+            Ok(ExecutionOutput::Text(text[1..].into()))
+        );
     }
 }
