@@ -87,7 +87,8 @@ def run(current, execute, click, wait, switch, close_settings, capture):
                                               model='mock', apiKey='not-a-real-key'))
         click(ready('[data-settings-page=plugins]'))
         for tool in ['copy-file', 'table', 'text-cleanup', 'json', 'url', 'naming',
-                         'timestamp', 'extract', 'redact', 'image']:
+                     'timestamp', 'extract', 'redact', 'image', 'list', 'path', 'radix',
+                     'color', 'unicode', 'sql', 'config']:
             press('plugin-install-app.uclip.' + tool)
             ready(f'[data-testid="plugin-toggle-app.uclip.{tool}"]')
         close_settings()
@@ -251,6 +252,13 @@ def run(current, execute, click, wait, switch, close_settings, capture):
             check_tool('url', 'https://example.org/?id=5&utm_source=feed', 'https://example.org/?id=5')
             check_tool('naming', 'user_name', 'userName')
             check_tool('extract', 'Mail a@example.org', 'a@example.org')
+            check_tool('list', '01,"a,b",02', '01\na,b\n02')
+            check_tool('path', '/mnt/c/data.txt', r'C:\data.txt')
+            check_tool('radix', '0xA', '0b1010')
+            check_tool('color', 'rgb(0,255,0)', '#00FF00')
+            check_tool('unicode', '中🙂', r'\u4E2D\uD83D\uDE42')
+            check_tool('sql', 'select 1', 'select\n  1')
+            check_tool('config', 'port: 8000', '{\n  "port": 8000\n}')
             check_redaction()
             check_image()
             check_gestures()

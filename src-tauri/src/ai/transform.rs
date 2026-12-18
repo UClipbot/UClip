@@ -122,6 +122,34 @@ impl Action {
             ("app.uclip.extract", "ips") => Ok("Extract only IPv4 and IPv6 addresses without ports in source order. One original match per line. Preserve duplicates. Never invent values."),
             ("app.uclip.extract", "links") => Ok("Extract only HTTP(S) URLs in source order. One original match per line. Preserve duplicates. Never invent values."),
             ("app.uclip.extract", "numbers") => Ok("Extract only numbers, preserving signs, leading zeros and decimal precision in source order. One original match per line. Preserve duplicates. Never invent values."),
+            ("app.uclip.list", "lines") => Ok("Convert the list from lines, CSV, JSON array or quoted values into one item per line. Preserve order, duplicates and leading zeros. No code fences."),
+            ("app.uclip.list", "csv") => Ok("Convert the list from lines, CSV, JSON array or quoted values into a single CSV row. Quote and escape fields correctly. Preserve order, duplicates and leading zeros. No code fences."),
+            ("app.uclip.list", "json") => Ok("Convert the list from lines, CSV, JSON array or quoted values into a valid JSON array of strings. Preserve order, duplicates and leading zeros. No code fences."),
+            ("app.uclip.list", "quoted") => Ok("Convert the list from lines, CSV, JSON array or quoted values into comma-separated single-quoted items, doubling embedded single quotes. Preserve order, duplicates and leading zeros. No code fences."),
+            ("app.uclip.path", "windows") => Ok("Convert each path line to Windows backslash separators, restoring drive letters such as /mnt/c/path or C:/path to C:\\path. Preserve order and blank lines. Never read files or parse commands."),
+            ("app.uclip.path", "linux") => Ok("Convert each path line to forward-slash separators, converting C:\\path to C:/path and retaining /mnt/c/path. Preserve order and blank lines. Never read files or parse commands."),
+            ("app.uclip.path", "wsl") => Ok("Convert each path line to WSL forward-slash paths, mapping drive letters such as C:\\path or C:/path to /mnt/c/path. Preserve order and blank lines. Never read files or parse commands."),
+            ("app.uclip.radix", "binary") => Ok("Convert each integer line to binary with a 0b prefix, preserving any leading minus sign. Treat unprefixed values as decimal and recognize 0x, 0o and 0b prefixes. One result per line."),
+            ("app.uclip.radix", "octal") => Ok("Convert each integer line to octal with a 0o prefix, preserving any leading minus sign. Treat unprefixed values as decimal and recognize 0x, 0o and 0b prefixes. One result per line."),
+            ("app.uclip.radix", "decimal") => Ok("Convert each integer line to base-10 decimal, preserving any leading minus sign. Treat unprefixed values as decimal and recognize 0x, 0o and 0b prefixes. One result per line."),
+            ("app.uclip.radix", "hex") => Ok("Convert each integer line to hexadecimal with a 0x prefix and uppercase hex digits, preserving any leading minus sign. Treat unprefixed values as decimal and recognize 0x, 0o and 0b prefixes. One result per line."),
+            ("app.uclip.radix", "from-binary") => Ok("Interpret each line strictly as a binary integer, allowing an optional 0b prefix and leading minus sign, and convert it to base-10 decimal. One result per line."),
+            ("app.uclip.radix", "from-octal") => Ok("Interpret each line strictly as an octal integer, allowing an optional 0o prefix and leading minus sign, and convert it to base-10 decimal. One result per line."),
+            ("app.uclip.radix", "from-hex") => Ok("Interpret each line strictly as a hexadecimal integer, allowing an optional 0x prefix and leading minus sign, and convert it to base-10 decimal. One result per line."),
+            ("app.uclip.color", "hex") => Ok("Convert each color line from HEX, RGB(A) or HSL(A) to HEX, preserving alpha as 8-digit HEX when translucent. One result per line."),
+            ("app.uclip.color", "rgb") => Ok("Convert each color line from HEX, RGB(A) or HSL(A) to rgb() or rgba(), preserving alpha when translucent. One result per line."),
+            ("app.uclip.color", "hsl") => Ok("Convert each color line from HEX, RGB(A) or HSL(A) to hsl() or hsla(), preserving alpha when translucent. One result per line."),
+            ("app.uclip.unicode", "escape") => Ok("Escape backslashes as \\\\ and non-ASCII characters as \\uXXXX, using UTF-16 surrogate pairs for non-BMP characters. Leave other ASCII characters unchanged."),
+            ("app.uclip.unicode", "unescape") => Ok("Decode \\uXXXX escapes, including UTF-16 surrogate pairs, and unescape escaped backslashes back to plain text."),
+            ("app.uclip.unicode", "html-encode") => Ok("Encode HTML special characters and non-ASCII characters as HTML entities. Preserve layout and return only the encoded text."),
+            ("app.uclip.unicode", "html-decode") => Ok("Decode HTML named and numeric character entities once to plain text. Never execute scripts or markup."),
+            ("app.uclip.unicode", "utf8-hex") => Ok("Encode the text as space-separated UTF-8 hexadecimal bytes. Return only the hex bytes."),
+            ("app.uclip.unicode", "from-hex") => Ok("Decode UTF-8 hexadecimal bytes back to plain text. Return only the decoded text."),
+            ("app.uclip.sql", "format") => Ok("Format the SQL query with clear clause line breaks and consistent indentation. Preserve identifiers, literals and comments. Never execute SQL. No code fences."),
+            ("app.uclip.sql", "in-list") => Ok("Trim each line, skip blank lines and turn the remaining values into a SQL IN ('a', 'b') clause, doubling any embedded single quotes and preserving order and duplicates. Never execute SQL. No code fences."),
+            ("app.uclip.config", "json") => Ok("Convert the JSON, YAML or TOML configuration to formatted JSON. Preserve all keys, structure and scalar value types. Never execute or evaluate content. No code fences."),
+            ("app.uclip.config", "yaml") => Ok("Convert the JSON, YAML or TOML configuration to clean YAML. Preserve all keys, structure and scalar value types. Never execute or evaluate content. No code fences."),
+            ("app.uclip.config", "toml") => Ok("Convert the JSON, YAML or TOML configuration to valid TOML. Preserve all keys, structure and scalar value types. Never execute or evaluate content. No code fences."),
             _ => Err(AiError::Config),
         }
     }
@@ -353,5 +381,71 @@ mod tests {
         assert!(action.prompt().is_ok());
         action.id = "local.thirdparty".into();
         assert_eq!(action.prompt(), Err(AiError::Config));
+        assert!(source(
+            r#"{"kind":"plugin","clip":{"id":"a","expectedRevision":"1"},"plugin":{"id":"app.uclip.list","digest":"d","action":"lines"}}"#
+        )
+        .is_ok());
+        assert!(source(
+            r#"{"kind":"plugin","clip":{"id":"a","expectedRevision":"1"},"plugin":{"id":"app.uclip.list","digest":"d","action":"lines","prompt":"override"}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn new_text_tool_prompts_bind_strictly_by_plugin_and_action() {
+        let catalog: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../plugin-market/index.json")).unwrap();
+        let prompt = |id: &str, action: &str| {
+            Action {
+                id: id.into(),
+                action: action.into(),
+                digest: String::new(),
+            }
+            .prompt()
+        };
+        for tool in ["list", "path", "radix", "color", "unicode", "sql", "config"] {
+            let id = format!("app.uclip.{tool}");
+            let package = catalog["packages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["manifest"]["id"] == id)
+                .unwrap();
+            for action in package["manifest"]["actions"].as_array().unwrap() {
+                assert!(
+                    prompt(&id, action["id"].as_str().unwrap()).is_ok(),
+                    "{id}: {action}"
+                );
+            }
+            assert_eq!(prompt(&id, "unknown"), Err(AiError::Config));
+        }
+        for (left, right, action) in [
+            ("sql", "json", "format"),
+            ("color", "radix", "hex"),
+            ("unicode", "radix", "from-hex"),
+            ("list", "config", "json"),
+        ] {
+            assert_ne!(
+                prompt(&format!("app.uclip.{left}"), action).unwrap(),
+                prompt(&format!("app.uclip.{right}"), action).unwrap()
+            );
+        }
+        // Cross-plugin action pairs and excluded/preview-only plugins must be rejected here.
+        for (id, act) in [
+            ("app.uclip.list", "format"),
+            ("app.uclip.path", "hex"),
+            ("app.uclip.radix", "rgb"),
+            ("app.uclip.color", "from-hex"),
+            ("app.uclip.unicode", "in-list"),
+            ("app.uclip.sql", "json"),
+            ("app.uclip.config", "lines"),
+            ("app.uclip.jwt", "inspect"),
+            ("app.uclip.hash", "sha256"),
+            ("app.uclip.base64", "encode"),
+            ("app.uclip.redact", "mask"),
+            ("app.uclip.image", "half"),
+        ] {
+            assert_eq!(prompt(id, act), Err(AiError::Config), "{id}: {act}");
+        }
     }
 }

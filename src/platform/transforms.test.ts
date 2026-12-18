@@ -8,11 +8,10 @@ const catalog: { packages: { manifest: Manifest }[] } = JSON.parse(
 );
 
 function installed(name: string): PluginInfo {
-  const manifest = catalog.packages.find(
-    (entry) => entry.manifest.id === 'app.uclip.' + name,
-  )!.manifest;
+  const entry = catalog.packages.find((item) => item.manifest.id === 'app.uclip.' + name);
+  expect(entry, `missing bundled plugin app.uclip.${name} in catalog`).toBeDefined();
   return {
-    manifest,
+    manifest: entry!.manifest,
     digest: 'installed-digest',
     installed: true,
     bundled: true,
@@ -23,6 +22,7 @@ function installed(name: string): PluginInfo {
     screenAvailable: false,
   };
 }
+
 const clip = { id: 'r', expectedRevision: 'rev' };
 test('each shared text action sends identifiers and revision, never a clipped preview', () => {
   for (const name of [
@@ -34,6 +34,13 @@ test('each shared text action sends identifiers and revision, never a clipped pr
     'timestamp',
     'naming',
     'extract',
+    'list',
+    'path',
+    'radix',
+    'color',
+    'unicode',
+    'sql',
+    'config',
   ]) {
     const plugin = installed(name);
     expect(hasTransformChoice(plugin, 'text')).toBe(true);
@@ -52,6 +59,24 @@ test('each shared text action sends identifiers and revision, never a clipped pr
     }
   }
   expect(hasTransformChoice(installed('base64'), 'text')).toBe(false);
+});
+
+test('a manifest cannot give a plugin additional AI actions', () => {
+  for (const [name, foreign] of [
+    ['sql', 'json'],
+    ['config', 'format'],
+    ['color', 'from-hex'],
+    ['path', 'lines'],
+  ] as const) {
+    const plugin = installed(name);
+    plugin.manifest = {
+      ...plugin.manifest,
+      actions: plugin.manifest.actions.map((action) => ({ ...action, id: foreign })),
+    };
+    expect(() =>
+      transformSource({ kind: 'plugin', plugin, clip, excerpt: 'private' }, 'auto', foreign),
+    ).toThrow('changed');
+  }
 });
 
 test('privacy review uses only a preview token and cannot use the original record', () => {

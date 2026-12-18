@@ -9,16 +9,40 @@ export type TransformInput =
   | { kind: 'item'; clip: PluginRunClip; excerpt: string }
   | { kind: 'plugin'; clip: PluginRunClip; excerpt: string; plugin: PluginInfo };
 
-const tools = new Set([
-  'app.uclip.text-cleanup',
-  'app.uclip.table',
-  'app.uclip.copy-file',
-  'app.uclip.json',
-  'app.uclip.timestamp',
-  'app.uclip.naming',
-  'app.uclip.url',
-  'app.uclip.extract',
-  'app.uclip.redact',
+const imageActions = new Set(['compress', 'half', 'jpeg', 'pdf']);
+const tools = new Map<string, ReadonlySet<string>>([
+  [
+    'app.uclip.text-cleanup',
+    new Set([
+      'join-lines',
+      'trim-lines',
+      'remove-empty',
+      'deduplicate',
+      'compact-spaces',
+      'remove-invisible',
+    ]),
+  ],
+  ['app.uclip.table', new Set(['to-tsv', 'to-csv', 'to-markdown', 'to-json'])],
+  ['app.uclip.copy-file', new Set(['copy-file'])],
+  ['app.uclip.json', new Set(['format', 'minify', 'escape', 'unescape', 'validate'])],
+  ['app.uclip.timestamp', new Set(['beijing', 'utc', 'seconds', 'millis', 'from-millis'])],
+  ['app.uclip.naming', new Set(['camel', 'pascal', 'snake', 'kebab', 'constant'])],
+  ['app.uclip.url', new Set(['clean', 'extract', 'encode', 'decode', 'query'])],
+  ['app.uclip.extract', new Set(['emails', 'phones', 'ips', 'links', 'numbers'])],
+  ['app.uclip.redact', new Set(['mask'])],
+  ['app.uclip.list', new Set(['lines', 'csv', 'json', 'quoted'])],
+  ['app.uclip.path', new Set(['windows', 'linux', 'wsl'])],
+  [
+    'app.uclip.radix',
+    new Set(['binary', 'octal', 'decimal', 'hex', 'from-binary', 'from-octal', 'from-hex']),
+  ],
+  ['app.uclip.color', new Set(['hex', 'rgb', 'hsl'])],
+  [
+    'app.uclip.unicode',
+    new Set(['escape', 'unescape', 'html-encode', 'html-decode', 'utf8-hex', 'from-hex']),
+  ],
+  ['app.uclip.sql', new Set(['format', 'in-list'])],
+  ['app.uclip.config', new Set(['json', 'yaml', 'toml'])],
 ]);
 
 export function hasTransformChoice(plugin: PluginInfo, type: string) {
@@ -42,8 +66,10 @@ export function transformSource(
   if (input.kind === 'item') return { kind: input.kind, clip: input.clip, target };
   const { plugin, clip } = input;
   const image = plugin.manifest.id === 'app.uclip.image';
+  const allowedActions = image ? imageActions : tools.get(plugin.manifest.id);
   if (
     !hasTransformChoice(plugin, image ? 'image' : 'text') ||
+    !allowedActions?.has(action) ||
     !plugin.manifest.actions.some((a) => a.id === action)
   )
     throw 'changed';
