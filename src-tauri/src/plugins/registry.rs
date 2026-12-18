@@ -610,6 +610,35 @@ mod tests {
     }
 
     #[test]
+    fn dense_text_fits_the_existing_execution_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::open(dir.path()).unwrap();
+        let numbers = registry.bundled["app.uclip.extract"].bytes().unwrap();
+        let time = registry.bundled["app.uclip.timestamp"].bytes().unwrap();
+        let redact = registry.bundled["app.uclip.redact"].bytes().unwrap();
+        for (wasm, action, input, expected) in [
+            (&numbers, 4, "1 ".repeat(65536), "1\n".repeat(65536)),
+            (
+                &time,
+                0,
+                "0\n".repeat(32768),
+                "1970-01-01 08:00:00.000 +08:00\n".repeat(32768),
+            ),
+        ] {
+            let result =
+                engine::run_v2(wasm, action, ClipPayload::Text(input), OutputKind::Text).unwrap();
+            let engine::ExecutionOutput::Text(result) = result else {
+                panic!("expected text")
+            };
+            assert!(result == expected.trim_end());
+        }
+        let sample = "user@example.org 13812345678 ".repeat(2259);
+        let redacted =
+            engine::run(&redact, 0, ClipPayload::Text(sample), OutputKind::Text).unwrap();
+        assert!(matches!(redacted,ClipPayload::Text(s) if s=="[EMAIL] [PHONE] ".repeat(2259)));
+    }
+
+    #[test]
     fn compressed_hd_input_has_enough_fuel_to_encode_jpeg() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Registry::open(dir.path()).unwrap();
