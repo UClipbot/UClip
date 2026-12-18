@@ -21,6 +21,10 @@ pub(crate) struct Transform {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 enum Source {
+    Guide {
+        plugin: Action,
+        language: GuideLanguage,
+    },
     Selection {
         text: String,
         target: Target,
@@ -42,6 +46,14 @@ enum Source {
         clip: ClipVersion,
         plugin: Action,
     },
+}
+
+#[derive(Deserialize)]
+enum GuideLanguage {
+    #[serde(rename = "zh-CN")]
+    Chinese,
+    #[serde(rename = "en")]
+    English,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +96,20 @@ pub(super) struct Action {
 }
 
 impl Action {
+    // This route takes no clip, preview or free-form prompt. Only the host's
+    // fixed topic and language can reach the provider.
+    fn guide_topic(&self) -> Result<&'static str, AiError> {
+        match (self.id.as_str(),self.action.as_str()) {
+            ("app.uclip.jwt","inspect") => Ok("JWT header (alg, typ), payload (iss, sub, aud, exp, iat, nbf), UTC Unix seconds. Decoding does not verify the signature or identity."),
+            ("app.uclip.hash","sha256") => Ok("SHA-256"),
+            ("app.uclip.hash","sha512") => Ok("SHA-512"),
+            ("app.uclip.hash","sha1") => Ok("SHA-1 (legacy only)"),
+            ("app.uclip.hash","md5") => Ok("MD5 (legacy only)"),
+            ("app.uclip.hash","crc32") => Ok("CRC32 (non-cryptographic checksum)"),
+            _=>Err(AiError::Config)
+        }
+    }
+
     fn prompt(&self) -> Result<&'static str, AiError> {
         match (self.id.as_str(), self.action.as_str()) {
             ("app.uclip.copy-file", "copy-file") => Ok("Prepare a readable plain text file. Repair visual line wrapping and spacing only. Preserve every fact, code block and number, do not summarize."),
@@ -201,6 +227,24 @@ pub(crate) async fn ai_transform(
     let ai = assistant(&state)?;
     let mut image_goal = None;
     let (prompt, plugin, clip, selection) = match source {
+        Source::Guide { plugin, language } => {
+            let topic = plugin.guide_topic()?;
+            let language = match language {
+                GuideLanguage::English => "English",
+                GuideLanguage::Chinese => "Simplified Chinese",
+            };
+            let instruction = if plugin.id == "app.uclip.jwt" {
+                "Explain the standard JWT fields and why the signature must be independently verified. Do not request a token or assume any claim values."
+            } else {
+                "Explain this algorithm's purpose, digest length and limitations. Mention how UTF-8 whitespace affects checksums. Never invent a digest or ask for input."
+            };
+            (
+                format!("{instruction} Keep the explanation brief and write in {language}."),
+                Some(plugin),
+                None,
+                Some(topic.to_owned()),
+            )
+        }
         Source::Image { clip, plugin, goal } => {
             if plugin.id != "app.uclip.image" || goal.chars().count() > 240 {
                 return Err(AiError::Config);
@@ -389,6 +433,39 @@ mod tests {
             r#"{"kind":"plugin","clip":{"id":"a","expectedRevision":"1"},"plugin":{"id":"app.uclip.list","digest":"d","action":"lines","prompt":"override"}}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn guide_cannot_take_clip_content_or_use_a_text_transform() {
+        let mut request = serde_json::json!({"kind":"guide","language":"zh-CN","plugin":{"id":"app.uclip.jwt","action":"inspect","digest":"d"}});
+        assert!(serde_json::from_value::<Source>(request.clone()).is_ok());
+        for key in ["clip", "text", "goal", "token"] {
+            request[key] = serde_json::json!("secret");
+            assert!(serde_json::from_value::<Source>(request.clone()).is_err());
+            request.as_object_mut().unwrap().remove(key);
+        }
+        for (id, action) in [
+            ("jwt", "inspect"),
+            ("hash", "sha1"),
+            ("hash", "sha256"),
+            ("hash", "sha512"),
+            ("hash", "md5"),
+            ("hash", "crc32"),
+        ] {
+            let tool = Action {
+                id: format!("app.uclip.{id}"),
+                action: action.into(),
+                digest: String::new(),
+            };
+            assert!(tool.guide_topic().is_ok());
+            assert_eq!(tool.prompt(), Err(AiError::Config));
+        }
+        let forged = Action {
+            id: "app.uclip.jwt".into(),
+            action: "sha256".into(),
+            digest: String::new(),
+        };
+        assert_eq!(forged.guide_topic(), Err(AiError::Config));
     }
 
     #[test]

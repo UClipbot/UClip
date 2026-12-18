@@ -1,6 +1,7 @@
 """Exercise the native translation gestures and both processing paths in isolated X11."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -88,7 +89,7 @@ def run(current, execute, click, wait, switch, close_settings, capture):
         click(ready('[data-settings-page=plugins]'))
         for tool in ['copy-file', 'table', 'text-cleanup', 'json', 'url', 'naming',
                      'timestamp', 'extract', 'redact', 'image', 'list', 'path', 'radix',
-                     'color', 'unicode', 'sql', 'config']:
+                     'color', 'unicode', 'sql', 'config', 'hash', 'jwt']:
             press('plugin-install-app.uclip.' + tool)
             ready(f'[data-testid="plugin-toggle-app.uclip.{tool}"]')
         close_settings()
@@ -130,6 +131,33 @@ def run(current, execute, click, wait, switch, close_settings, capture):
         press('transform-copy')
         wait(lambda: clipboard(file) == f'测试译文 {count + 1}', 'copied AI result')
         close()
+
+    def check_guides():
+        def encode(value):
+            return base64.urlsafe_b64encode(value.encode()).decode().rstrip('=')
+
+        raw = 'local-only-secret-原文'
+        jwt = '.'.join(encode(v) for v in ['{"alg":"HS256"}', '{"sub":"' + raw + '","exp":0}', 'signature'])
+        for name, source, topic in [('hash', raw, 'SHA-256'), ('jwt', jwt, 'JWT')]:
+            count = len(requests)
+            row(source)
+            press('transform-app.uclip.' + name)
+            press('transform-ai')
+            confirm_response(topic, count + 1)
+            assert source not in str(requests[-1]) and raw not in str(requests[-1])
+            assert 'Simplified Chinese' in str(requests[-1])
+            press('transform-local')
+            if name == 'hash':
+                ready('[data-testid=plugin-copy-close]')
+                assert clipboard() == hashlib.sha256(raw.encode()).hexdigest()
+                press('plugin-copy-close')
+            else:
+                ready('[data-testid=plugin-result-text]')
+                preview = execute("return document.querySelector('[data-testid=plugin-result-text]').textContent")
+                assert '签名未验证' in preview and raw in preview and '1970-01-01T00:00:00Z' in preview
+                assert preview != clipboard()
+                press('plugin-result-close')
+            assert len(requests) == count + 1
 
     def check_redaction():
         count = len(requests)
@@ -259,6 +287,7 @@ def run(current, execute, click, wait, switch, close_settings, capture):
             check_tool('unicode', '中🙂', r'\u4E2D\uD83D\uDE42')
             check_tool('sql', 'select 1', 'select\n  1')
             check_tool('config', 'port: 8000', '{\n  "port": 8000\n}')
+            check_guides()
             check_redaction()
             check_image()
             check_gestures()

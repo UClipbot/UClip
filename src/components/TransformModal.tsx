@@ -40,6 +40,8 @@ export function TransformModal({
   onSettings: () => void;
 }) {
   const plugin = input.kind === 'plugin' ? input.plugin : null;
+  const jwt = plugin?.manifest.id === 'app.uclip.jwt';
+  const guide = jwt || plugin?.manifest.id === 'app.uclip.hash';
   const file = plugin?.manifest.id === 'app.uclip.copy-file';
   const image = plugin?.manifest.id === 'app.uclip.image';
   const [goal, setGoal] = useState('');
@@ -61,6 +63,24 @@ export function TransformModal({
     settings && (!settings.enabled || (settings.provider === 'openai' && !settings.hasKey));
   const title = plugin ? localizedPluginLabel(plugin.manifest.name, locale) : t('translate');
   const source = input.kind === 'selection' ? input.text : input.excerpt;
+  const disclosure = guide
+    ? 'guide_disclosure'
+    : image
+      ? 'image_disclosure'
+      : redact
+        ? 'redact_disclosure'
+        : 'transform_disclosure';
+  const aiLabel = guide
+    ? jwt
+      ? 'jwt_guide'
+      : 'hash_guide'
+    : image
+      ? 'image_recommend'
+      : redact
+        ? 'redact_review'
+        : plugin
+          ? 'transform_ai'
+          : 'translate';
   function reset() {
     const id = request.current;
     request.current = null;
@@ -242,7 +262,12 @@ export function TransformModal({
             {t(previewError)}
           </span>
         )}
-        {image ? (
+        {plugin?.manifest.id === 'app.uclip.config' && (
+          <span className="transform-help">{t('config_warning')}</span>
+        )}
+        {guide ? (
+          <p className="transform-help">{t(jwt ? 'jwt_hint' : 'hash_hint')}</p>
+        ) : image ? (
           <label className="transform-goal">
             <span>{t('image_goal')}</span>
             <input
@@ -292,17 +317,10 @@ export function TransformModal({
               </p>
             ) : (
               <p>
-                {t(
-                  image
-                    ? 'image_disclosure'
-                    : redact
-                      ? 'redact_disclosure'
-                      : 'transform_disclosure',
-                  {
-                    0: formatAiEndpoint(settings.baseUrl),
-                    1: settings.model,
-                  },
-                )}
+                {t(disclosure, {
+                  0: formatAiEndpoint(settings.baseUrl),
+                  1: settings.model,
+                })}
               </p>
             )}
           </div>
@@ -333,7 +351,7 @@ export function TransformModal({
                   onClick={() => onLocal(input.plugin, action, input.clip)}
                 >
                   <Icon name="puzzle" size={15} />
-                  {t(image && result ? 'image_apply' : 'transform_local')}
+                  {t(jwt ? 'jwt_preview' : image && result ? 'image_apply' : 'transform_local')}
                 </button>
               )}
               {disabled || (!settings && error) ? (
@@ -349,17 +367,7 @@ export function TransformModal({
                   onClick={() => settings && void run(settings)}
                 >
                   <Icon name="robot" size={15} />
-                  {t(
-                    result
-                      ? 'transform_again'
-                      : image
-                        ? 'image_recommend'
-                        : redact
-                          ? 'redact_review'
-                          : plugin
-                            ? 'transform_ai'
-                            : 'translate',
-                  )}
+                  {t(result ? 'transform_again' : aiLabel)}
                 </button>
               )}
               {result && !image && (

@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getLocale } from '../i18n';
 import type { PluginInfo, PluginRunClip } from './plugins';
 
 export const targets = ['auto', 'zh', 'en', 'ja', 'ko', 'fr', 'de', 'es', 'ru'] as const;
@@ -42,6 +43,8 @@ const tools = new Map<string, ReadonlySet<string>>([
     new Set(['escape', 'unescape', 'html-encode', 'html-decode', 'utf8-hex', 'from-hex']),
   ],
   ['app.uclip.sql', new Set(['format', 'in-list'])],
+  ['app.uclip.hash', new Set(['sha256', 'sha512', 'md5', 'sha1', 'crc32'])],
+  ['app.uclip.jwt', new Set(['inspect'])],
   ['app.uclip.config', new Set(['json', 'yaml', 'toml'])],
 ]);
 
@@ -74,6 +77,8 @@ export function transformSource(
   )
     throw 'changed';
   const ref = { id: plugin.manifest.id, digest: plugin.digest, action };
+  if (ref.id === 'app.uclip.jwt' || ref.id === 'app.uclip.hash')
+    return { kind: 'guide', plugin: ref, language: getLocale() };
   if (image) return { kind: 'image', clip, plugin: ref, goal };
   if (ref.id === 'app.uclip.redact') {
     if (!previewToken) throw 'changed';

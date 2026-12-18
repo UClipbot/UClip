@@ -102,3 +102,17 @@ test('image recommendations bind to an image action without preview bytes', () =
     plugin: { id: plugin.manifest.id, digest: plugin.digest, action: 'half' },
   });
 });
+
+test('algorithm and JWT explanations omit the selected record and all user data', () => {
+  for (const name of ['jwt', 'hash']) {
+    const plugin = installed(name);
+    const input = { kind: 'plugin' as const, plugin, clip, excerpt: 'token value' };
+    for (const action of plugin.manifest.actions) {
+      expect(transformSource(input, 'auto', action.id, 'preview', 'private goal')).toEqual({
+        kind: 'guide',
+        plugin: { id: plugin.manifest.id, digest: plugin.digest, action: action.id },
+        language: expect.stringMatching(/^(zh-CN|en)$/),
+      });
+    }
+  }
+});
