@@ -1,0 +1,65 @@
+.transform-tool {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.transform-tool .setting-row select {
+  max-width: 78%;
+}
+.transform-source,
+.transform-output {
+  overflow: auto;
+  min-width: 0;
+  max-height: 16vh;
+  padding: 10px 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--muted);
+  background: var(--background);
+}
+.transform-output {
+  max-height: 33vh;
+  color: var(--text);
+  border-color: var(--accent-border);
+  line-height: 1.65;
+}
+.transform-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.transform-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.transform-help,
+.translation-hint {
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.transform-help p,
+.translation-hint {
+  margin: 4px 0;
+}
+.translation-button {
+  width: 100%;
+  height: 100%;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 13px;
+  font-weight: 600;
+}
+.translation-button:hover {
+  background: var(--accent-hover);
+}
+
+.translation-floating {
+  margin-top: 12px;
+}

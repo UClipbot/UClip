@@ -1,0 +1,53 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import type { PluginInfo, PluginRunClip } from './plugins';
+
+export const targets = ['auto', 'zh', 'en', 'ja', 'ko', 'fr', 'de', 'es', 'ru'] as const;
+export type Target = (typeof targets)[number];
+export type TransformInput =
+  | { kind: 'selection'; text: string }
+  | { kind: 'item'; clip: PluginRunClip; excerpt: string }
+  | { kind: 'plugin'; clip: PluginRunClip; excerpt: string; plugin: PluginInfo };
+
+const tools = new Set(['app.uclip.text-cleanup', 'app.uclip.table', 'app.uclip.copy-file']);
+
+export function hasTransformChoice(plugin: PluginInfo, type: string) {
+  return (
+    type === 'text' &&
+    plugin.installed &&
+    plugin.enabled &&
+    plugin.bundled &&
+    tools.has(plugin.manifest.id)
+  );
+}
+
+export function transformSource(input: TransformInput, target: Target, action: string) {
+  if (input.kind === 'selection') return { kind: input.kind, text: input.text, target };
+  if (input.kind === 'item') return { kind: input.kind, clip: input.clip, target };
+  const { plugin, clip } = input;
+  if (!hasTransformChoice(plugin, 'text') || !plugin.manifest.actions.some((a) => a.id === action))
+    throw 'changed';
+  return {
+    kind: input.kind,
+    clip,
+    plugin: { id: plugin.manifest.id, digest: plugin.digest, action },
+  };
+}
+
+export type TranslationSettings = {
+  shortcut: string | null;
+  floating: boolean;
+  available: boolean;
+  canFloat: boolean;
+};
+export const transformClient = {
+  run: (requestId: string, revision: string, source: ReturnType<typeof transformSource>) =>
+    invoke<string>('ai_transform', { request: { requestId, revision, source } }),
+  copy: (requestId: string) => invoke<void>('copy_transform', { requestId }),
+  onSelection: (handler: (text: string | null) => void) =>
+    listen<string | null>('translate-selection', ({ payload }) => handler(payload)),
+  settings: () => invoke<TranslationSettings>('translation_settings'),
+  save: (shortcut: string | null, floating: boolean) =>
+    invoke<TranslationSettings>('update_translation_settings', { request: { shortcut, floating } }),
+  translate: () => invoke<void>('translate_button'),
+};

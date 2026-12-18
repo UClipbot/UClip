@@ -22,6 +22,8 @@ import {
 } from './platform/quickPaste';
 import type { ClipVersion } from './generated/contracts';
 import { Icon } from './components/Icon';
+import { TransformModal } from './components/TransformModal';
+import { hasTransformChoice, type TransformInput } from './platform/transforms';
 import { Modal } from './components/Modal';
 import { ActionMenu } from './components/ActionMenu';
 import { FilterMenu } from './components/FilterMenu';
@@ -132,6 +134,7 @@ type AppModal =
   | 'delete-collection'
   | 'edit'
   | 'note'
+  | 'transform'
   | 'plugin';
 type SelectionEntry = { clip: Clip; index: number };
 const SyncSettings = lazy(() =>
@@ -215,6 +218,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const [remoteFileBusy, setRemoteFileBusy] = useState(false);
   const remoteFileBusyRef = useRef(remoteFileBusy);
   remoteFileBusyRef.current = remoteFileBusy;
+  const [transform, setTransform] = useState<TransformInput | null>(null);
   const [pluginSession, setPluginSession] = useState<PluginSessionState | null>(null);
   const pluginSessionRef = useRef<PluginSessionState | null>(null);
   pluginSessionRef.current = pluginSession;
@@ -977,6 +981,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       void windowAction(desktop.close);
       return;
     }
+    if (modalRef.current === 'transform') setTransform(null);
     if (modalRef.current === 'plugin') {
       clearPluginSession();
     }
@@ -1159,6 +1164,11 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       }
       update({ feedback: { kind: 'error', message: pluginErrorMessageKey(failure) } });
     }
+  }
+  function showTransform(input: TransformInput) {
+    clearPluginCopyBanner(false);
+    setTransform(input);
+    openModal('transform');
   }
   const handlePluginScreen = useEffectEvent((payload: { id: string; digest: string }) => {
     if (!appearance.native || settingsWindow) return;
@@ -3001,6 +3011,26 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                       {t('view_full_content')}
                     </button>
                   )}
+                  {appearance.native &&
+                    !menuClip.deleted &&
+                    menuClip.type === 'text' &&
+                    menuClip.revision && (
+                      <button
+                        role="menuitem"
+                        data-testid="translate-item"
+                        disabled={!ready || live.mutating}
+                        onClick={() =>
+                          showTransform({
+                            kind: 'item',
+                            clip: { id: menuClip.id, expectedRevision: menuClip.revision! },
+                            excerpt: menuClip.content || menuClip.title,
+                          })
+                        }
+                      >
+                        <Icon name="translate" size={15} />
+                        {t('translate_item')}
+                      </button>
+                    )}
                   {appearance.native && !menuClip.deleted && menuClip.type === 'image' && (
                     <button
                       role="menuitem"
@@ -3055,6 +3085,31 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                     <>
                       <div className="menu-separator" />
                       {menuClipPluginActions.map(({ plugin, action, isPrimary }) => {
+                        if (hasTransformChoice(plugin, menuClip.type)) {
+                          if (!isPrimary) return null;
+                          return (
+                            <button
+                              key={plugin.manifest.id}
+                              role="menuitem"
+                              data-testid={`transform-${plugin.manifest.id}`}
+                              disabled={!ready || live.mutating || !menuClip.revision}
+                              onClick={() =>
+                                showTransform({
+                                  kind: 'plugin',
+                                  plugin,
+                                  clip: { id: menuClip.id, expectedRevision: menuClip.revision! },
+                                  excerpt: menuClip.content || menuClip.title,
+                                })
+                              }
+                            >
+                              <Icon name="puzzle" size={15} />
+                              <span>
+                                {localizedPluginLabel(plugin.manifest.name, appearance.locale)}…
+                              </span>
+                              <span className="menu-shortcut">{t('transform_choice')}</span>
+                            </button>
+                          );
+                        }
                         const directCopy = isDirectCopyPlugin(plugin);
                         const pluginName = localizedPluginLabel(
                           plugin.manifest.name,
@@ -4277,6 +4332,17 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               : t('the_browser_can_only_copy_sample_text')}
           </p>
         </Modal>
+      )}
+      {modal === 'transform' && transform && (
+        <TransformModal
+          input={transform}
+          onClose={closeModal}
+          onSettings={openAiSettings}
+          onLocal={(plugin, action, clip) => {
+            setTransform(null);
+            startPluginRun(plugin, action, clip);
+          }}
+        />
       )}
       {modal === 'plugin' && pluginSession && (
         <PluginResultModal

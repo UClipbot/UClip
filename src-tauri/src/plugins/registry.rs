@@ -264,6 +264,23 @@ fn read(path: &Path, max: usize) -> Result<Vec<u8>, Error> {
 }
 
 impl Registry {
+    pub(super) fn allows_transform(&self, id: &str, digest: &str, action: &str) -> bool {
+        self.entry(id, digest).is_ok_and(|entry| {
+            entry.enabled
+                && entry.bundled
+                && self
+                    .bundled
+                    .get(id)
+                    .is_some_and(|package| package.digest() == digest)
+                && entry
+                    .package
+                    .manifest
+                    .actions
+                    .iter()
+                    .any(|a| a.id == action)
+        })
+    }
+
     pub fn open(dir: &Path) -> Result<Self, Error> {
         let path = dir.join("plugins.json");
         let catalog: Catalog = serde_json::from_slice(CATALOG).map_err(|_| Error::Invalid)?;
@@ -585,6 +602,30 @@ mod tests {
                 .enabled
         );
         assert!(matches!(registry.inspect(&path), Err(Error::Invalid)));
+    }
+
+    #[test]
+    fn local_copy_respects_text_even_if_it_looks_like_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::open(dir.path()).unwrap();
+        let id = "app.uclip.copy-file";
+        let digest = registry.bundled[id].digest();
+        let wasm = registry.bundled[id].bytes().unwrap();
+        let text = "%PDF-1.7 is the file signature";
+        assert_eq!(
+            engine::run_v2(&wasm, 0, ClipPayload::Text(text.into()), OutputKind::Bytes),
+            Ok(engine::ExecutionOutput::File {
+                bytes: text.as_bytes().to_vec(),
+                extension: "txt"
+            })
+        );
+        assert!(!registry.allows_transform(id, &digest, "copy-file"));
+        registry.change(id, &digest, Change::Install).unwrap();
+        assert!(registry.allows_transform(id, &digest, "copy-file"));
+        assert!(!registry.allows_transform(id, "old", "copy-file"));
+        assert!(!registry.allows_transform(id, &digest, "other-action"));
+        registry.change(id, &digest, Change::Disable).unwrap();
+        assert!(!registry.allows_transform(id, &digest, "copy-file"));
     }
 
     #[test]

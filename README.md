@@ -120,9 +120,23 @@ Click the robot beside Search in the bottom toolbar. Type in the search area and
 
 AI is off by default. Normal capture and search do not call a model. Check that you trust the configured service before sending prompts or attaching text.
 
+### Translation
+
+Enable an OpenAI-compatible service or Ollama in **Settings → AI**. Translation is available in the desktop app without installing any plugins.
+
+- **Translate a record** from the menu on a single text item. Pick the target and click **Translate**. Automatic mode translates Chinese to English and other languages to Simplified Chinese.
+
+The requested text (up to 64 KiB) goes to your configured service. Preview the translation and click Copy to write it to the clipboard. Closing the dialog cancels a pending request.
+
 ### Plugin Market
 
 Open **Settings → Plugin Market** on the desktop to install, disable, or uninstall plugins. UClip includes an offline catalog and accepts local `.uclip-plugin` packages. Check the author, input scope, and actions before installing a package from a trusted source. Plugins run locally in a WebAssembly sandbox without network or history browsing access.
+
+- **Copy as File** puts text or a color image on the clipboard as a pasteable TXT or PNG file.
+- **Text Cleanup** rejoins paragraphs or removes excess spaces, blank lines and duplicate lines.
+- **Table Converter** converts Excel clipboard text, CSV, Markdown tables and flat JSON object arrays.
+
+For these three plugins choose local processing or AI in the menu on a text item. Local operations work offline. The AI option sends the complete text (up to 64 KiB) to your configured service for review before copying. For a TXT file, AI tidies the layout. Image actions and plugin shortcuts always run locally.
 
 - **Base64 Codec** encodes text or a PNG as Base64, Base64URL or a data URL. Decoding copies text, an image or a file immediately. You can also request text or a file explicitly. Raw UTF-8, PNG and decoded data are limited to 16 MiB. Encoded text including headers and line breaks can occupy up to 22 MiB. Use the notification to preview, copy as a file or save the original bytes. Dismissing it leaves the clipboard intact. Results stay out of history.
 - **Clip Item Encode** generates a QR code from one selected text record. Choose **Generate QR Code** from its menu. Oversized text triggers an error without truncation.

@@ -153,6 +153,8 @@ pub fn run() {
             ai::save_ai_settings,
             ai::test_ai_connection,
             ai::open_ai_settings,
+            ai::transform::ai_transform,
+            ai::transform::copy_transform,
             ai::ai_generate,
             ai::cancel_ai,
             ai::confirm_ai_trash,

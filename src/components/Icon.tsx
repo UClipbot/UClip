@@ -38,6 +38,7 @@ export type IconName =
   | 'sync'
   | 'upload'
   | 'download'
+  | 'translate'
   | 'robot'
   | 'paperclip'
   | 'send'
@@ -45,6 +46,7 @@ export type IconName =
   | 'puzzle'
   | 'eye';
 const paths: Record<IconName, React.ReactNode> = {
+  translate: <path d="M2 5h12M8 2v3m3 0C10 11 6 15 3 16m2-8c1 3 3 5 6 7m1 6 5-12 5 12m-8-4h6" />,
   minimize: <path d="M5 12h14" />,
   maximize: <rect x="5" y="5" width="14" height="14" rx="1" />,
   search: (

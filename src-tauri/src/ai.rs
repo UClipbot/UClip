@@ -1,4 +1,5 @@
 //! The model can request a local preview. Only the main window can redeem it.
+pub(crate) mod transform;
 use crate::AppState;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,6 +20,11 @@ pub(crate) struct Assistant {
 
 enum LastResult {
     Pending,
+    Transform {
+        text: String,
+        plugin: Option<transform::Action>,
+        created: Instant,
+    },
     Text(String),
     Trash {
         token: String,

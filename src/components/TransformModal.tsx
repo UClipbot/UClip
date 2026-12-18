@@ -1,0 +1,274 @@
+import { useEffect, useRef, useState } from 'react';
+import { getLocale, t } from '../i18n';
+import {
+  aiClient,
+  aiErrorMessageKey,
+  createRequestId,
+  formatAiEndpoint,
+  type AiSettingsSnapshot,
+} from '../platform/ai';
+import {
+  localizedPluginLabel,
+  pluginActionLabel,
+  type PluginAction,
+  type PluginInfo,
+  type PluginRunClip,
+} from '../platform/plugins';
+import {
+  targets,
+  transformClient,
+  transformSource,
+  type Target,
+  type TransformInput,
+} from '../platform/transforms';
+import { Modal } from './Modal';
+import { Icon } from './Icon';
+import './transform.css';
+
+export function TransformModal({
+  input,
+  onClose,
+  onLocal,
+  onSettings,
+}: {
+  input: TransformInput;
+  onClose: () => void;
+  onLocal: (plugin: PluginInfo, action: PluginAction, clip: PluginRunClip) => void;
+  onSettings: () => void;
+}) {
+  const plugin = input.kind === 'plugin' ? input.plugin : null;
+  const file = plugin?.manifest.id === 'app.uclip.copy-file';
+  const [target, setTarget] = useState<Target>('auto');
+  const [action, setAction] = useState(plugin?.manifest.actions[0]);
+  const [settings, setSettings] = useState<AiSettingsSnapshot>();
+  const [result, setResult] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [copying, setCopying] = useState(false);
+  const [error, setError] = useState('');
+  const [copied, setCopied] = useState(false);
+  const request = useRef<string | null>(null);
+  const automatic = useRef(input.kind === 'selection');
+  const locale = getLocale();
+  const disabled =
+    settings && (!settings.enabled || (settings.provider === 'openai' && !settings.hasKey));
+  const title = plugin ? localizedPluginLabel(plugin.manifest.name, locale) : t('translate');
+  const source = input.kind === 'selection' ? input.text : input.excerpt;
+  function reset() {
+    const id = request.current;
+    request.current = null;
+    if (id) void aiClient.cancel(id).catch(() => {});
+    setResult('');
+    setCopied(false);
+    setError('');
+    setBusy(false);
+  }
+  async function run(snapshot: AiSettingsSnapshot) {
+    reset();
+    const id = createRequestId();
+    request.current = id;
+    setBusy(true);
+    try {
+      const text = await transformClient.run(
+        id,
+        snapshot.revision,
+        transformSource(input, target, action?.id ?? ''),
+      );
+      if (request.current === id) setResult(text);
+    } catch (failure) {
+      if (request.current === id) setError(aiErrorMessageKey(failure));
+    } finally {
+      if (request.current === id) setBusy(false);
+    }
+  }
+  useEffect(() => {
+    let live = true;
+    let stop: (() => void) | undefined;
+    let generation = 0;
+    const refresh = () => {
+      const current = ++generation;
+      void aiClient
+        .getSettings()
+        .then((next) => {
+          if (!live || current !== generation) return;
+          setSettings(next);
+          if (automatic.current && next.enabled && (next.provider !== 'openai' || next.hasKey))
+            void run(next);
+          automatic.current = false;
+        })
+        .catch((failure) => {
+          if (live && current === generation) setError(aiErrorMessageKey(failure));
+        });
+    };
+    refresh();
+    void aiClient
+      .onSettingsChanged(() => {
+        if (live) {
+          reset();
+          setSettings(undefined);
+          refresh();
+        }
+      })
+      .then((unlisten) => {
+        if (live) stop = unlisten;
+        else unlisten();
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+      stop?.();
+      const id = request.current;
+      request.current = null;
+      if (id) void aiClient.cancel(id).catch(() => {});
+    };
+  }, []);
+  async function copy() {
+    if (!request.current || copying) return;
+    setCopying(true);
+    setError('');
+    try {
+      await transformClient.copy(request.current);
+      setCopied(true);
+    } catch (failure) {
+      setError(aiErrorMessageKey(failure));
+    } finally {
+      setCopying(false);
+    }
+  }
+  return (
+    <Modal title={title} onClose={onClose}>
+      <div className="transform-tool" data-testid="transform-tool">
+        {!plugin ? (
+          <label className="setting-row">
+            <span>{t('translation_target')}</span>
+            <select
+              data-testid="translation-target"
+              disabled={busy || copying}
+              value={target}
+              onChange={(e) => {
+                automatic.current = false;
+                reset();
+                setTarget(e.target.value as Target);
+              }}
+            >
+              {targets.map((value) => (
+                <option key={value} value={value}>
+                  {t('translation_' + value)}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : (
+          plugin.manifest.actions.length > 1 && (
+            <label className="setting-row">
+              <span>{t('transform_action')}</span>
+              <select
+                disabled={busy || copying}
+                value={action?.id}
+                onChange={(e) => {
+                  reset();
+                  setAction(plugin.manifest.actions.find((a) => a.id === e.target.value));
+                }}
+              >
+                {plugin.manifest.actions.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {pluginActionLabel(plugin, a, locale)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )
+        )}
+        <div className="transform-source" dir="auto">
+          {source}
+        </div>
+        {result && (
+          <div className="transform-output" dir="auto" data-testid="transform-output">
+            {result}
+          </div>
+        )}
+        {busy && <span role="status">{t('transform_wait')}</span>}
+        {error && (
+          <span role="alert" className="destructive">
+            {t(error)}
+          </span>
+        )}
+        {copied && (
+          <span role="status">{t(file ? 'transform_file_copied' : 'ai_result_copied')}</span>
+        )}
+        {!busy && !result && (
+          <div className="transform-help">
+            {file && <p>{t('transform_file_hint')}</p>}
+            {disabled || !settings ? (
+              <p>
+                {t(
+                  !settings
+                    ? 'ai_loading_settings'
+                    : !settings.enabled
+                      ? 'ai_error_disabled'
+                      : 'ai_error_key',
+                )}
+              </p>
+            ) : (
+              <p>
+                {t('transform_disclosure', {
+                  0: formatAiEndpoint(settings.baseUrl),
+                  1: settings.model,
+                })}
+              </p>
+            )}
+          </div>
+        )}
+        <div className="transform-actions">
+          {busy ? (
+            <button className="secondary-button" onClick={reset}>
+              {t('cancel')}
+            </button>
+          ) : (
+            <>
+              {input.kind === 'plugin' && action && (
+                <button
+                  type="button"
+                  data-testid="transform-local"
+                  className={result ? 'secondary-button' : 'primary-button'}
+                  disabled={copying}
+                  onClick={() => onLocal(input.plugin, action, input.clip)}
+                >
+                  <Icon name="puzzle" size={15} />
+                  {t('transform_local')}
+                </button>
+              )}
+              {disabled || (!settings && error) ? (
+                <button className="secondary-button" onClick={onSettings}>
+                  {t('ai_open_settings')}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="transform-ai"
+                  className={plugin || result ? 'secondary-button' : 'primary-button'}
+                  disabled={!settings || copying}
+                  onClick={() => settings && void run(settings)}
+                >
+                  <Icon name="robot" size={15} />
+                  {t(result ? 'transform_again' : plugin ? 'transform_ai' : 'translate')}
+                </button>
+              )}
+              {result && (
+                <button
+                  type="button"
+                  className="primary-button"
+                  data-testid="transform-copy"
+                  disabled={copying}
+                  onClick={() => void copy()}
+                >
+                  <Icon name="copy" size={15} />
+                  {t(file ? 'transform_file_copy' : 'copy')}
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </Modal>
+  );
+}

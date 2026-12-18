@@ -6,6 +6,8 @@ fn main() {
             "save_ai_settings",
             "test_ai_connection",
             "open_ai_settings",
+            "ai_transform",
+            "copy_transform",
             "ai_generate",
             "cancel_ai",
             "confirm_ai_trash",

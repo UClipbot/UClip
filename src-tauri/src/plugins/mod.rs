@@ -126,6 +126,29 @@ pub(crate) struct Host {
 }
 
 impl Host {
+    pub(crate) fn allows_transform(&self, id: &str, digest: &str, action: &str) -> bool {
+        self.snapshot()
+            .is_ok_and(|registry| registry.allows_transform(id, digest, action))
+    }
+
+    pub(crate) async fn copy_transformed_file(
+        &self,
+        text: String,
+        clipboard: &crate::clipboard::ClipboardService,
+    ) -> Result<(), Error> {
+        let _permit = self.running.try_acquire().map_err(|_| Error::Busy)?;
+        Copied::publish(
+            ExecutionOutput::File {
+                bytes: text.into_bytes(),
+                extension: "txt",
+            },
+            clipboard,
+            self.temp_root.clone(),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub fn open(dir: Option<&Path>) -> Self {
         let temp_root = dir.map(|d| d.join("plugin-files"));
         if let Some(root) = &temp_root {
