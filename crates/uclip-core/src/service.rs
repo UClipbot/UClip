@@ -457,6 +457,15 @@ impl CoreService {
         self.history_read_only(move |conn| Storage::history_window_on(conn, request, trash, count))
             .await
     }
+    pub async fn history_position(
+        &self,
+        request: crate::HistoryQuery,
+        trash: bool,
+        id: String,
+    ) -> Result<Option<u32>, AppError> {
+        self.history_read_only(move |conn| Storage::history_position_on(conn, request, trash, &id))
+            .await
+    }
     pub async fn filter_history(
         &self,
         filter: crate::HistoryFilter,

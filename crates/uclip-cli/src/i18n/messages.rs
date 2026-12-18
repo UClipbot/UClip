@@ -76,6 +76,188 @@ pub const LIST: Message = (
     "按桌面版顺序列出活动历史，显示序号和内容修改时间。",
 );
 pub const SEARCH: Message = ("Search text in active history.", "在活动历史中搜索文本。");
+pub const INTERACTIVE: Message = (
+    "Browse, search, and copy from clipboard history in the terminal.",
+    "在终端中浏览、搜索和复制剪贴板历史记录。",
+);
+pub const INTERACTIVE_KEYS: Message = (
+    concat!(
+        "Type or paste to search (←/→ move cursor, Ctrl+U clears). Return to the list to edit.\n",
+        "Use ↑/↓ to select or scroll, PgUp/PgDn to page, and Home/End to jump.\n",
+        "Tab toggles preview. Enter copies or prints the UUID (--print-id). Ctrl+R refreshes.\n",
+        "Esc closes preview, clears the search in the list, or quits when empty. Ctrl+C quits anytime.\n",
+        "F1 opens scrollable key help in any mode (? also opens help in preview or Vi normal mode).\n\n",
+        "Vi mode follows the library's History Vi mode setting (--vi / --no-vi override).\n",
+        "j/k move/scroll, h/l, ←/→, or Ctrl+B/F page, Ctrl+U/D move half a page, gg/G jump to ends.\n",
+        "/ starts a new search. Use i to edit the current query.\n",
+        "v previews, yy or Enter selects, q closes preview or quits from the list.\n",
+        "Esc cancels a pending g/y prefix first. In Vi search, Enter or Esc returns and keeps the query."
+    ),
+    concat!(
+        "在列表中输入或粘贴搜索词，←/→ 移动光标，Ctrl+U 清空。\n",
+        "用 ↑/↓ 选择或滚动，PgUp/PgDn 翻页，Home/End 跳到首尾。\n",
+        "Tab 切换预览，Enter 复制或输出 UUID（--print-id），Ctrl+R 刷新。\n",
+        "Esc 依次关闭预览、清空列表搜索词，搜索为空时退出。Ctrl+C 随时退出。\n",
+        "F1 在所有模式打开可滚动快捷键帮助（预览与 Vi 普通模式也支持 ?）。\n\n",
+        "Vi 模式默认跟随当前库的「历史列表 Vi 模式」设置（可用 --vi / --no-vi 覆盖）。\n",
+        "j/k 移动或滚动，h/l、←/→ 或 Ctrl+B/F 翻页，Ctrl+U/D 翻半页，gg/G 跳到首尾。\n",
+        "/ 开始新搜索，i 编辑当前搜索词。\n",
+        "v 预览，yy 或 Enter 选择，q 关闭预览或在列表中退出。\n",
+        "Esc 优先取消等待中的 g/y。Vi 搜索中按 Enter 或 Esc 返回列表并保留搜索词。"
+    ),
+);
+pub const INTERACTIVE_VI: Message = ("Enable Vi keys for this session.", "本次使用 Vi 快捷键。");
+pub const INTERACTIVE_NO_VI: Message =
+    ("Disable Vi keys for this session.", "本次关闭 Vi 快捷键。");
+pub const VI_NORMAL: Message = ("Vi [NORMAL]", "Vi [普通]");
+pub const VI_SEARCH: Message = ("Vi [SEARCH]", "Vi [搜索]");
+pub const VI_PENDING_G: Message = ("g… (gg top, Esc cancel)", "g… (gg 顶部，Esc 取消)");
+pub const VI_PENDING_Y_COPY: Message = ("y… (yy copy, Esc cancel)", "y… (yy 复制，Esc 取消)");
+pub const VI_PENDING_Y_PRINT: Message = ("y… (yy ID, Esc cancel)", "y… (yy 输出 ID，Esc 取消)");
+pub const VI_SEARCH_HINT: Message = (
+    "Enter/Esc List  ^U Clear  ^C Quit  F1 Help",
+    "Enter/Esc 返回  ^U 清空  ^C 退出  F1 帮助",
+);
+pub const VI_COMPACT_COPY: Message = (
+    "yy Copy  / Search  v Preview  q Quit  ? Help",
+    "yy 复制  / 搜索  v 预览  q 退出  ? 帮助",
+);
+pub const VI_COMPACT_PRINT: Message = (
+    "yy ID  / Search  v Preview  q Quit  ? Help",
+    "yy 输出 ID  / 搜索  v 预览  q 退出  ? 帮助",
+);
+pub const VI_NORMAL_COPY: Message = (
+    "yy/Enter Copy  v Preview  q Quit  ? Help  / Search  i Edit  j/k Move  h/l Page  gg/G Ends",
+    "yy/Enter 复制  v 预览  q 退出  ? 帮助  / 搜索  i 编辑  j/k 移动  h/l 翻页  gg/G 首尾",
+);
+pub const VI_NORMAL_PRINT: Message = (
+    "yy/Enter ID  v Preview  q Quit  ? Help  / Search  i Edit  j/k Move  h/l Page  gg/G Ends",
+    "yy/Enter 输出 ID  v 预览  q 退出  ? 帮助  / 搜索  i 编辑  j/k 移动  h/l 翻页  gg/G 首尾",
+);
+pub const VI_PREVIEW_COPY: Message = (
+    "yy/Enter Copy  q/Esc Back  ^C Quit  ? Help  v List  j/k Scroll  h/l Page  gg/G Ends",
+    "yy/Enter 复制  q/Esc 返回  ^C 退出  ? 帮助  v 列表  j/k 滚动  h/l 翻页  gg/G 首尾",
+);
+pub const VI_PREVIEW_PRINT: Message = (
+    "yy/Enter ID  q/Esc Back  ^C Quit  ? Help  v List  j/k Scroll  h/l Page  gg/G Ends",
+    "yy/Enter 输出 ID  q 返回  ^C 退出  ? 帮助  Esc/v 列表  j/k 滚动  h/l 翻页  gg/G 首尾",
+);
+pub const INTERACTIVE_QUERY: Message = ("Optional initial search query.", "可选的初始搜索词。");
+pub const PRINT_ID: Message = (
+    "Print the selected record UUID to stdout instead of copying.",
+    "仅将所选记录的 UUID 输出到标准输出，不写入剪贴板。",
+);
+pub const INTERACTIVE_TTY_REQUIRED: Message = (
+    "interactive mode requires stdin and stderr to be terminals",
+    "交互模式要求标准输入和标准错误均为终端",
+);
+pub const INTERACTIVE_PROMPT: Message = ("Search", "搜索");
+pub const INTERACTIVE_REGEX_TAG: Message = ("[regex]", "[正则]");
+pub const INTERACTIVE_PIN_TAG: Message = ("[PIN] ", "[置顶] ");
+pub const INTERACTIVE_KIND_TEXT: Message = ("text", "文本");
+pub const INTERACTIVE_KIND_IMAGE: Message = ("image", "图片");
+pub const INTERACTIVE_KIND_FILES: Message = ("files", "文件");
+pub const INTERACTIVE_EMPTY: Message = (
+    "No matching records. Edit the query or press Ctrl+U to clear.",
+    "没有匹配的记录。可继续编辑搜索词，或按 Ctrl+U 清空。",
+);
+pub const VI_EMPTY: Message = (
+    "No matches. Press / to search, i to edit, or Esc to clear.",
+    "没有匹配的记录。按 / 重新搜索，i 编辑，或 Esc 清空。",
+);
+pub const INTERACTIVE_INVALID_REGEX: Message = (
+    "Invalid regular expression. Edit the query to continue.",
+    "正则表达式无效，请修改搜索词继续。",
+);
+pub const INTERACTIVE_INVALID_QUERY: Message = (
+    "Search term too long. Shorten it to continue.",
+    "搜索词过长，请缩短后继续。",
+);
+pub const INTERACTIVE_QUERY_TIMEOUT: Message = (
+    "Search timed out. Narrow or simplify the query.",
+    "搜索超时，请缩小范围或简化搜索词。",
+);
+pub const INTERACTIVE_CONFLICT_REFRESHED: Message = (
+    "History changed. Check and confirm again.",
+    "历史已更新，请检查选中项后再次确认。",
+);
+pub const INTERACTIVE_SELECTION_LOST: Message = (
+    "Selection lost. Use ↑/↓ to select again.",
+    "原记录已不在结果中，请按 ↑/↓ 重新选择。",
+);
+pub const INTERACTIVE_REFRESHED: Message = ("History refreshed.", "历史已刷新。");
+pub const INTERACTIVE_DETAIL_TITLE: Message = ("Detail", "详情");
+pub const INTERACTIVE_DETAIL_NOTE: Message = ("Note", "备注");
+pub const INTERACTIVE_DETAIL_DIMENSIONS: Message = ("Dimensions", "尺寸");
+pub const INTERACTIVE_SMALL: Message = ("Resize or press Ctrl+C", "请放大窗口或按 Ctrl+C 退出");
+pub const INTERACTIVE_DETAIL_TRUNCATED: Message = (
+    "… Preview truncated. Enter selects the full record.",
+    "… 预览已截断，按 Enter 可选择完整记录。",
+);
+pub const INTERACTIVE_HINTS_LIST_COPY: Message = (
+    "Enter Copy  Tab Preview  ^C Quit  F1 Help  ↑↓ Move  PgUp/Dn Page  ^U Clear  ^R Refresh",
+    "Enter 复制  Tab 预览  ^C 退出  F1 帮助  ↑↓ 移动  PgUp/Dn 翻页  ^U 清空  ^R 刷新",
+);
+pub const INTERACTIVE_HINTS_LIST_PRINT: Message = (
+    "Enter ID  Tab Preview  ^C Quit  F1 Help  ↑↓ Move  PgUp/Dn Page  ^U Clear  ^R Refresh",
+    "Enter 输出 ID  Tab 预览  ^C 退出  F1 帮助  ↑↓ 移动  PgUp/Dn 翻页  ^U 清空  ^R 刷新",
+);
+pub const INTERACTIVE_HINTS_DETAIL_COPY: Message = (
+    "Enter Copy  Esc Back  ^C Quit  ? Help  Tab List  ↑↓ Scroll  PgUp/Dn Page  Home/End Ends",
+    "Enter 复制  Esc 返回  ^C 退出  ? 帮助  Tab 列表  ↑↓ 滚动  PgUp/Dn 翻页  Home/End 首尾",
+);
+pub const INTERACTIVE_HINTS_DETAIL_PRINT: Message = (
+    "Enter ID  Esc Back  ^C Quit  ? Help  Tab List  ↑↓ Scroll  PgUp/Dn Page  Home/End Ends",
+    "Enter 输出 ID  Esc 返回  ^C 退出  ? 帮助  Tab 列表  ↑↓ 滚动  PgUp/Dn 翻页  Home/End 首尾",
+);
+pub const INTERACTIVE_HELP_TITLE_DIRECT: Message =
+    ("Shortcuts · Direct input", "快捷键 · 直接输入");
+pub const INTERACTIVE_HELP_TITLE_VI: Message = ("Shortcuts · Vi", "快捷键 · Vi 模式");
+pub const INTERACTIVE_HELP_STATUS: Message = ("Help", "帮助");
+pub const INTERACTIVE_HELP_HINT: Message = (
+    "Esc/?/F1/q Close  ↑↓ Scroll  ^C Quit  PgUp/Dn Page",
+    "Esc/?/F1/q 关闭  ↑↓ 滚动  ^C 退出  PgUp/Dn 翻页",
+);
+pub const HELP_COPY: Message = ("Copy and exit", "复制并退出");
+pub const HELP_PRINT: Message = ("Print UUID and exit", "输出 UUID 并退出");
+pub const HELP_DIRECT: &[(&str, Message)] = &[
+    ("Tab", ("Toggle preview", "切换预览")),
+    ("↑/↓", ("Select or scroll", "选择或滚动")),
+    ("PgUp/PgDn", ("Previous / next page", "上一页 / 下一页")),
+    ("Home/End", ("First / last", "跳到首尾")),
+    ("Esc", ("Back, clear, then quit", "返回、清空搜索、退出")),
+    ("?", ("Help in preview", "预览中打开帮助")),
+    ("", ("Search in the list", "列表中直接输入搜索词")),
+];
+pub const HELP_VI: &[(&str, Message)] = &[
+    ("/", ("New search", "清空旧词，开始新搜索")),
+    ("i", ("Edit query", "编辑当前搜索词")),
+    ("v, Tab", ("Toggle preview", "切换预览")),
+    ("j/k, ↑/↓", ("Select or scroll", "选择或滚动")),
+    ("h/l, ←/→", ("Previous / next page", "上一页 / 下一页")),
+    ("Ctrl+B/F", ("Same as PgUp/PgDn", "同 PgUp/PgDn")),
+    ("Ctrl+U/D", ("Half page up / down", "上翻 / 下翻半页")),
+    ("gg/G, Home/End", ("First / last", "跳到首尾")),
+    ("q", ("Close preview or quit", "关闭预览或退出列表")),
+    ("Esc", ("Cancel pending g/y", "优先取消等待中的 g/y")),
+    ("Esc", ("Back, clear, then quit", "返回、清空搜索、退出")),
+    ("?", ("Show help", "打开帮助")),
+    ("", ("While searching", "搜索中")),
+    (
+        "Enter, Esc",
+        ("Keep query and return", "保留搜索词并返回列表"),
+    ),
+    ("Tab", ("Preview selection", "预览选中项")),
+];
+pub const HELP_EDIT: &[(&str, Message)] = &[
+    ("←/→", ("Move cursor", "移动光标")),
+    ("Backspace/Del", ("Delete character", "删除字符")),
+    ("Ctrl+U", ("Clear search", "清空搜索词")),
+    ("", ("General", "通用")),
+    ("Ctrl+R", ("Refresh history", "刷新历史")),
+    ("F1", ("Toggle help", "切换帮助")),
+    ("Ctrl+C", ("Quit at any time", "随时退出")),
+];
 pub const COPY: Message = ("Write to the system clipboard.", "写入系统剪贴板。");
 pub const SAVE: Message = (
     "Save text, an image, or explicit file references.",
@@ -237,6 +419,8 @@ pub const CLAP_HELP_TEXT: &[Message] = &[
         "显示此帮助或指定子命令的帮助",
     ),
     ("[possible values: ", "[可选值："),
+    ("[aliases: ", "[别名："),
+    ("[alias: ", "[别名："),
 ];
 
 pub const ARG_ERROR_HINT: &str = "使用 --help 查看用法。";

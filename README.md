@@ -217,6 +217,54 @@ uclip delete <UUID>
 
 `uclip list` prints the position, content modification time (UTC), UUID, type, and preview, separated by tabs. The time shows when the record was captured or saved until its content is edited. Use the one-based position with `uclip get --position`, and pass the same `--collection` to both commands when listing a collection. Use `uclip list --json` for structured output.
 
+### Pick a history item in the terminal
+
+Run `uclip interactive` (short form `uclip i`) to browse history. Type to search text records and clear the query to see all types again. In Vi mode, press `/` first. You can also start with a query or use `--collection` to limit results to a collection by name or UUID.
+
+```bash
+uclip i
+uclip i --vi
+uclip i 'meeting' --collection 'Work'
+uclip i --regex 'https?://'
+```
+
+| Direct input | Action |
+| --- | --- |
+| ↑ / ↓, PgUp / PgDn | Move by item or page |
+| Home / End | Jump to the first or last result |
+| Tab | Open or close the preview. Scroll with ↑ / ↓ or the page keys. Images show dimensions. Return to the list to edit the query |
+| ← / →, Backspace / Delete | Move the search cursor or delete the previous or next character |
+| Ctrl+U, Ctrl+R | Clear the query or refresh history |
+| Enter | Copy the selected record to the system clipboard and exit |
+| Esc | Close the preview. In the list, clear the query or exit if it is empty |
+| Ctrl+C | Cancel and exit at any time |
+
+**Vi mode** follows the current library’s **History Vi mode** setting. Use `--vi` or `--no-vi` to override it for one session. Vi starts in normal mode. Arrow keys, page keys, Tab, and Ctrl+R still work.
+
+| Vi keys | Action |
+| --- | --- |
+| `j` / `k`, `gg` / `G` | Move down or up, jump to the first or last result |
+| `h` / `l`, ← / → or Ctrl+B / Ctrl+F | Page backward or forward |
+| Ctrl+U / Ctrl+D | Move up or down half a page |
+| `/` | Clear the previous query and start a new search |
+| `i` | Edit the existing query. While searching, ← / → move the cursor, Ctrl+U clears the query, and Enter or Esc returns to the list and keeps the query |
+| `v` or Tab | Toggle preview. Use the same movement keys to scroll, or Esc or `q` to return to the list |
+| `yy` or Enter | In normal mode, copy and exit. With `--print-id`, print the UUID only |
+| Esc | Cancel a pending `g` or `y` first. In the normal-mode list, clear the query or exit if it is empty |
+| `q` | Quit from the normal-mode list. Ctrl+C cancels at any time |
+
+Press F1 for keyboard shortcuts. In Vi normal mode or a preview, you can also press `?`. When editing a query, `?` enters a literal question mark. Esc closes help and restores your place.
+
+After a search, previews open near the match. Previews show up to 128 KiB of text and 4,096 lines. Copying uses the full record.
+
+Ctrl+R refreshes the list and finds the selected record by UUID. If history changes while you browse, the next page change, preview, or confirmation refreshes the list. Check the selection and confirm again. If the record has left the results, use the arrow keys to select another one first.
+
+For sessions without a desktop clipboard, such as SSH, use `--print-id` to have Enter print just the UUID. The interface requires a terminal on stdin and stderr, leaving stdout available for redirection. Canceling produces no output.
+
+```bash
+id=$(uclip i --print-id)
+```
+
 ### Headless Encrypted Sync Peer
 
 Run a foreground sync service (handles `Ctrl+C` and Unix `SIGTERM`, ready for `systemd` or any supervisor):

@@ -15,6 +15,9 @@ uclip-runtime = { path = "../uclip-runtime" }
 chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
+crossterm = { version = "=0.29.0", default-features = false, features = ["bracketed-paste", "events", "windows"] }
+unicode-segmentation = "=1.13.3"
+unicode-width = "=0.2.3"
 serde.workspace = true
 base64 = "=0.23.1"
 serde_json.workspace = true

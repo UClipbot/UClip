@@ -2,6 +2,7 @@ mod archive;
 mod clipboard;
 mod history;
 mod i18n;
+mod interactive;
 mod library;
 mod server;
 
@@ -45,6 +46,8 @@ enum Command {
         #[command(flatten)]
         listing: history::Listing,
     },
+    #[command(visible_alias = "i", about = text(messages::INTERACTIVE), after_help = text(messages::INTERACTIVE_KEYS))]
+    Interactive(interactive::Args),
     #[command(about = text(messages::COPY))]
     Copy(history::Copy),
     #[command(about = text(messages::SAVE))]
@@ -115,6 +118,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
         Command::Copy(args) if args.id.is_none() && !args.save => {
             return clipboard::publish(args.input.read()?);
         }
+        Command::Interactive(_) => interactive::ensure_terminal()?,
         _ => {}
     }
 
@@ -146,6 +150,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 regex,
                 listing,
             } => history::list(&core, listing, Some((query, regex))).await,
+            Command::Interactive(args) => interactive::run(&core, args).await,
             Command::Copy(args) => history::copy(&core, args).await,
             Command::Save(args) => history::save(&core, args).await,
             Command::Delete { id } => core.delete_clip(id.to_string()).await.map(|_| ()),

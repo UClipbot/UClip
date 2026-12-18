@@ -786,3 +786,70 @@ fn x11_copy_outlives_the_cli_without_saving_history() {
     )
     .unwrap();
 }
+
+#[test]
+fn interactive_help_alias_and_non_tty_errors_preserve_cli_contract() {
+    let temp = tempfile::tempdir().unwrap();
+    let library = temp.path().join("unused");
+
+    let no_args = Command::new(UCLIP)
+        .env("UCLIP_LANG", "en")
+        .output()
+        .unwrap();
+    assert_eq!(no_args.status.code(), Some(2));
+    assert!(no_args.stdout.is_empty());
+
+    for (lang, alias, diagnostic) in [
+        (
+            "en",
+            "[alias: i]",
+            "requires stdin and stderr to be terminals",
+        ),
+        ("zh-CN", "[别名：i]", "交互模式要求"),
+    ] {
+        let localized = |args: &[&str]| {
+            cli(&library, args)
+                .env("UCLIP_LANG", lang)
+                .output()
+                .unwrap()
+        };
+        let help = |args: &[&str]| String::from_utf8(successful(localized(args))).unwrap();
+        let root_help = help(&["--help"]);
+        assert!(root_help.contains("interactive") && root_help.contains(alias));
+
+        let sub_help = help(&["interactive", "--help"]);
+        assert_eq!(sub_help, help(&["i", "--help"]));
+        for keyword in [
+            "--collection",
+            "--regex",
+            "--print-id",
+            "--vi",
+            "--no-vi",
+            "gg/G",
+            "yy",
+            "PgUp/PgDn",
+            "Tab",
+            "Enter",
+            "Esc",
+            "F1",
+            "?",
+        ] {
+            assert!(sub_help.contains(keyword));
+        }
+        let output = localized(&["i", "--print-id"]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(diagnostic) && stderr.contains("uclip: invalid_input"));
+        let conflict = localized(&["i", "--vi", "--no-vi"]);
+        assert_eq!(conflict.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&conflict.stderr).contains(diagnostic));
+    }
+
+    for shell in ["bash", "zsh"] {
+        let completion =
+            String::from_utf8(successful(run(&library, &["completion", shell], b""))).unwrap();
+        assert!(completion.contains("interactive"));
+    }
+    assert!(!library.exists());
+}

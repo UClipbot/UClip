@@ -151,7 +151,7 @@ pub fn output(bytes: &[u8], newline: bool) -> Result<(), AppError> {
     out.flush().map_err(|_| crate::unavailable())
 }
 
-async fn collection_id(
+pub(crate) async fn collection_id(
     core: &CoreService,
     selection: Option<String>,
 ) -> Result<Option<String>, AppError> {
@@ -278,6 +278,14 @@ struct FullItem {
     content: Body,
 }
 
+pub(crate) fn modified_at(raw: &str) -> String {
+    raw.parse()
+        .ok()
+        .and_then(DateTime::from_timestamp_millis)
+        .map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true))
+        .unwrap_or_else(|| raw.to_owned())
+}
+
 pub async fn list(
     core: &CoreService,
     args: Listing,
@@ -323,13 +331,7 @@ pub async fn list(
         } else {
             let position = index + 1;
             // The history store refreshes captured_at when the content is edited.
-            let modified_at = item
-                .captured_at
-                .parse()
-                .ok()
-                .and_then(DateTime::from_timestamp_millis)
-                .map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true))
-                .unwrap_or(item.captured_at);
+            let modified_at = modified_at(&item.captured_at);
             format!("{position}\t{modified_at}\t{id}\t{kind}\t{preview}")
         };
         output(line.as_bytes(), true)?;
@@ -337,7 +339,7 @@ pub async fn list(
     Ok(())
 }
 
-async fn publish_record(
+pub(crate) async fn publish_record(
     core: &CoreService,
     id: String,
     payload: ClipPayload,

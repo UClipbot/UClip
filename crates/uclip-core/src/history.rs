@@ -468,8 +468,32 @@ impl Storage {
             trash,
             count,
             None,
+            None,
             || true,
         )
+        .map(|(page, _)| page)
+    }
+
+    pub(crate) fn history_position_on(
+        connection: &rusqlite::Connection,
+        query: HistoryQuery,
+        trash: bool,
+        id: &str,
+    ) -> Result<Option<u32>, AppError> {
+        if uuid::Uuid::parse_str(id).is_err() {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        let snapshot = connection.unchecked_transaction()?;
+        Self::history_in_snapshot_on(
+            &snapshot,
+            HistoryWindowSpec::from_query(query),
+            trash,
+            None,
+            None,
+            Some(id),
+            || true,
+        )
+        .map(|(_, position)| position)
     }
 
     pub fn filter_history(
@@ -492,8 +516,10 @@ impl Storage {
             false,
             Some(limit),
             None,
+            None,
             || true,
         )
+        .map(|(page, _)| page)
     }
 
     /// Read a cancellable window and optionally publish an ordered prefix for the first page.
@@ -535,8 +561,10 @@ impl Storage {
             trash,
             count,
             on_first_page.map(|publish| Box::new(publish) as Box<dyn FnOnce(HistoryPage)>),
+            None,
             is_current,
         )
+        .map(|(page, _)| page)
     }
 
     pub(crate) fn history_content(
@@ -545,11 +573,12 @@ impl Storage {
         count: u32,
     ) -> Result<Vec<(HistoryItem, ClipPayload)>, AppError> {
         let snapshot = self.connection.unchecked_transaction()?;
-        let page = Self::history_in_snapshot_on(
+        let (page, _) = Self::history_in_snapshot_on(
             &snapshot,
             HistoryWindowSpec::from_query(query),
             false,
             Some(count),
+            None,
             None,
             || true,
         )?;
@@ -579,8 +608,9 @@ impl Storage {
         trash: bool,
         count: Option<u32>,
         mut on_first_page: Option<Box<dyn FnOnce(HistoryPage) + '_>>,
+        locate_id: Option<&str>,
         is_current: impl Fn() -> bool,
-    ) -> Result<HistoryPage, AppError> {
+    ) -> Result<(HistoryPage, Option<u32>), AppError> {
         if count.is_some_and(|count| !(1..=1000).contains(&count))
             || (trash
                 && (spec.pinned.is_some()
@@ -656,11 +686,14 @@ impl Storage {
                 )
                 .optional()?;
             let Some(id) = collection_id else {
-                return Ok(HistoryPage {
-                    items: Vec::new(),
-                    total: 0,
-                    revision,
-                });
+                return Ok((
+                    HistoryPage {
+                        items: Vec::new(),
+                        total: 0,
+                        revision,
+                    },
+                    None,
+                ));
             };
             filter.push_str(" AND collection=?");
             values.push(Value::Text(id));
@@ -681,6 +714,30 @@ impl Storage {
             filter.push_str(" AND source_app IS NOT NULL");
         }
         let row_filtered = matcher.is_some() || source_matcher.is_some();
+        // Without a text filter SQLite can locate the record using just the
+        // ordered IDs. A filtered lookup uses the same matching loop as a page.
+        if let Some(id) = locate_id.filter(|_| !row_filtered) {
+            values.push(Value::Text(id.to_owned()));
+            let position = connection.query_row(
+                &format!(
+                    "SELECT pos FROM (
+                        SELECT id, row_number() OVER (ORDER BY pinned DESC,{order} DESC,id) - 1 AS pos
+                        FROM clips WHERE {filter}
+                     ) WHERE id=? LIMIT 1"
+                ),
+                params_from_iter(&values),
+                |row| row.get(0),
+            ).optional()?;
+            return Ok((
+                HistoryPage {
+                    items: Vec::new(),
+                    total: 0,
+                    revision,
+                },
+                position,
+            ));
+        }
+        let mut position = None;
         let mut total = 0;
         let paging = if !row_filtered {
             total = connection.query_row(
@@ -778,6 +835,19 @@ impl Storage {
             }) {
                 continue;
             }
+            if let Some(id) = locate_id {
+                if row
+                    .get_ref(0)?
+                    .as_bytes()
+                    .map_err(|_| AppError::new(ErrorCode::Storage))?
+                    == id.as_bytes()
+                {
+                    position = Some(total);
+                    break;
+                }
+                total += 1;
+                continue;
+            }
             if !row_filtered || (total >= spec.offset && items.len() < limit) {
                 let preview: String = if let Some(paths) = paths {
                     paths
@@ -842,11 +912,14 @@ impl Storage {
                 total += 1;
             }
         }
-        Ok(HistoryPage {
-            items,
-            total,
-            revision,
-        })
+        Ok((
+            HistoryPage {
+                items,
+                total,
+                revision,
+            },
+            position,
+        ))
     }
     pub fn quick_paste_slots(
         &self,

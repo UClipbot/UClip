@@ -66,6 +66,16 @@ fn system_locale() -> Locale {
     Locale::English
 }
 
+pub fn page_summary(page: u32, pages: u32, total: u32) -> String {
+    match current() {
+        Locale::SimplifiedChinese => format!("第 {page}/{pages} 页 · 共 {total} 条"),
+        Locale::English => {
+            let unit = if total == 1 { "item" } else { "items" };
+            format!("Page {page}/{pages} · {total} {unit}")
+        }
+    }
+}
+
 pub fn text((english, chinese): Message) -> &'static str {
     match current() {
         Locale::English => english,
