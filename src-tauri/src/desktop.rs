@@ -211,6 +211,7 @@ pub fn forward_shortcut_to_recorder(app: &tauri::AppHandle, shortcut: &Shortcut)
 pub(crate) enum Binding {
     Main,
     Quick,
+    Translation,
     Plugin(String),
 }
 
@@ -227,12 +228,18 @@ pub(crate) fn bind_shortcut(
         let (id, label) = match &binding {
             Binding::Main => ("main".to_owned(), "UClip"),
             Binding::Quick => ("quick_paste".to_owned(), "UClip Quick Paste"),
+            Binding::Translation => (
+                "translate_selection".to_owned(),
+                "UClip · Translate selection",
+            ),
             Binding::Plugin(id) => (format!("plugin_{id}"), "UClip · Screen"),
         };
         let closed = move || {
             let state = owner.state::<DesktopState>();
             if let Binding::Plugin(ref id) = binding {
                 crate::plugins::shortcuts::lost(&owner, id, shortcut);
+            } else if matches!(binding, Binding::Translation) {
+                crate::translation::lost(&owner, shortcut);
             } else if matches!(binding, Binding::Quick) {
                 crate::quick_paste::binding_lost(&owner, shortcut);
             } else if state

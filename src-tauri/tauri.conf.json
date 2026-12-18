@@ -25,6 +25,7 @@
         "settings",
         "hover-preview",
         "quick-paste",
+        "translate-button",
         "tray-menu"
       ],
       "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'self'",

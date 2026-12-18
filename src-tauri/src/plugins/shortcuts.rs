@@ -101,10 +101,16 @@ pub(crate) fn reserved(app: &AppHandle, next: Shortcut) -> bool {
         .is_ok_and(|r| assigned(&r, "").any(|key| key == next))
 }
 
+pub(crate) fn conflicts_window_key(keys: &KeyBindings, key: Shortcut) -> bool {
+    protected(key) || window_keys(keys).any(|k| k == key)
+}
+
 pub(crate) fn window_conflict(app: &AppHandle, keys: &KeyBindings) -> bool {
-    app.state::<Host>()
-        .snapshot()
-        .is_ok_and(|r| assigned(&r, "").any(|key| window_keys(keys).any(|k| key == k)))
+    crate::translation::binding(app).is_some_and(|key| window_keys(keys).any(|k| k == key))
+        || app
+            .state::<Host>()
+            .snapshot()
+            .is_ok_and(|r| assigned(&r, "").any(|key| window_keys(keys).any(|k| key == k)))
 }
 
 pub(super) fn validate(
@@ -129,6 +135,7 @@ pub(super) fn validate(
             protected(k)
                 || main == Some(k)
                 || quick == Some(k)
+                || crate::translation::binding(app) == Some(k)
                 || window_keys(keys)
                     .chain(assigned(registry, id))
                     .any(|other| k == other)

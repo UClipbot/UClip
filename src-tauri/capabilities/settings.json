@@ -8,6 +8,8 @@
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-bootstrap",
+    "allow-translation-settings",
+    "allow-update-translation-settings",
     "allow-ai-settings",
     "allow-plugins-list",
     "allow-inspect-plugin",

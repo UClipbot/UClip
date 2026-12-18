@@ -23,7 +23,7 @@ import {
 import type { ClipVersion } from './generated/contracts';
 import { Icon } from './components/Icon';
 import { TransformModal } from './components/TransformModal';
-import { hasTransformChoice, type TransformInput } from './platform/transforms';
+import { transformClient, hasTransformChoice, type TransformInput } from './platform/transforms';
 import { Modal } from './components/Modal';
 import { ActionMenu } from './components/ActionMenu';
 import { FilterMenu } from './components/FilterMenu';
@@ -1170,6 +1170,40 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     setTransform(input);
     openModal('transform');
   }
+  const onSelection = useEffectEvent((text: string | null) => {
+    if (!text?.trim()) {
+      setToast({ message: t('translation_empty') });
+      return;
+    }
+    if (
+      modalRef.current ||
+      pluginCopyPreviewRef.current ||
+      batchLock.current ||
+      remoteFileBusyRef.current
+    ) {
+      setToast({ message: t('translation_busy') });
+      return;
+    }
+    showTransform({ kind: 'selection', text });
+  });
+  useEffect(() => {
+    if (!appearance.native || settingsWindow) return;
+    let live = true;
+    let stop: (() => void) | undefined;
+    void transformClient
+      .onSelection((text) => {
+        if (live) onSelection(text);
+      })
+      .then((dispose) => {
+        if (live) stop = dispose;
+        else dispose();
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+      stop?.();
+    };
+  }, [appearance.native, settingsWindow]);
   const handlePluginScreen = useEffectEvent((payload: { id: string; digest: string }) => {
     if (!appearance.native || settingsWindow) return;
     if (

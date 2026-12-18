@@ -18,9 +18,11 @@ mod pinned_image;
 mod platform;
 mod plugins;
 mod quick_paste;
+mod selection;
 #[cfg(target_os = "linux")]
 mod status_notifier;
 mod sync_qr;
+mod translation;
 mod tray_menu;
 #[cfg(target_os = "linux")]
 mod wayland_portal;
@@ -138,6 +140,7 @@ pub fn run() {
         .manage(window_frame::ThemeReadiness::default())
         .manage(hover_preview::PreviewState::default())
         .manage(quick_paste::QuickPasteState::default())
+        .manage(translation::State::default())
         .manage(pinned_image::PinnedImageState::default())
         .manage(auxiliary_window::SizeState::default())
         .manage(tray_menu::TrayMenuAnchor::default())
@@ -155,6 +158,9 @@ pub fn run() {
             ai::open_ai_settings,
             ai::transform::ai_transform,
             ai::transform::copy_transform,
+            translation::translation_settings,
+            translation::update_translation_settings,
+            translation::bubble::translate_button,
             ai::ai_generate,
             ai::cancel_ai,
             ai::confirm_ai_trash,
@@ -422,6 +428,7 @@ pub fn run() {
                         .and_then(|_| window.set_focus())
                         .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?;
                     plugins::shortcuts::restore(&handle).await;
+                    translation::restore(&handle).await;
                     Ok::<(), AppError>(())
                 }
                 .await;

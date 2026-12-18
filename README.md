@@ -125,6 +125,8 @@ AI is off by default. Normal capture and search do not call a model. Check that 
 Enable an OpenAI-compatible service or Ollama in **Settings → AI**. Translation is available in the desktop app without installing any plugins.
 
 - **Translate a record** from the menu on a single text item. Pick the target and click **Translate**. Automatic mode translates Chinese to English and other languages to Simplified Chinese.
+- **Translate a selection** by assigning a global shortcut or enabling the floating button under **Settings → Shortcuts → Global shortcuts**. Save the translation settings. Both gestures are optional and can coexist. Select text in another application, then press the shortcut or click Translate. Selecting alone sends nothing.
+- X11 uses PRIMARY. Wayland requires primary selection or an accessible text control and lacks floating button placement. Windows relies on UI Automation. macOS requires Accessibility permission. For applications that do not expose selections, copy the text and translate its history item.
 
 The requested text (up to 64 KiB) goes to your configured service. Preview the translation and click Copy to write it to the clipboard. Closing the dialog cancels a pending request.
 

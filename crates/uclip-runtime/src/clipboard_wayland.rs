@@ -138,6 +138,7 @@ struct Active {
 struct State {
     /// MIME types of offers that have not been selected yet.
     pending: HashMap<ObjectId, Option<Vec<String>>>,
+    primary_only: bool,
     selection: Option<(Offer, Vec<String>)>,
     generation: u64,
     finished: bool,
@@ -207,8 +208,9 @@ macro_rules! data_control {
             globals: &GlobalList,
             qh: &QueueHandle<State>,
             seat: &WlSeat,
+            version: u32,
         ) -> Option<Backend> {
-            let manager: $manager::$Manager = globals.bind(qh, 1..=1, ()).ok()?;
+            let manager: $manager::$Manager = globals.bind(qh, version..=version, ()).ok()?;
             let device = manager.get_data_device(seat, qh, ());
             Some(Backend::$variant(manager, device))
         }
@@ -238,7 +240,9 @@ macro_rules! data_control {
                     $device::Event::DataOffer { id } => {
                         state.pending.insert(id.id(), Some(Vec::new()));
                     }
-                    $device::Event::Selection { id } => state.select(id.map(Offer::$variant)),
+                    $device::Event::Selection { id } if !state.primary_only => state.select(id.map(Offer::$variant)),
+                    $device::Event::PrimarySelection { id } if state.primary_only => state.select(id.map(Offer::$variant)),
+                    $device::Event::Selection { id: Some(id) } => state.discard(&Offer::$variant(id)),
                     $device::Event::PrimarySelection { id: Some(id) } => state.discard(&Offer::$variant(id)),
                     $device::Event::Finished => state.finished = true,
                     _ => {}
@@ -347,14 +351,21 @@ pub struct Wayland {
 
 impl Wayland {
     pub fn new() -> Result<Self, AppError> {
+        Self::connect(false)
+    }
+
+    fn connect(primary_only: bool) -> Result<Self, AppError> {
         let conn = Connection::connect_to_env().map_err(|_| error())?;
         let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(|_| error())?;
         let qh = queue.handle();
         let seat: WlSeat = globals.bind(&qh, 1..=1, ()).map_err(|_| restricted())?;
-        let backend = bind_ext(&globals, &qh, &seat)
-            .or_else(|| bind_wlr(&globals, &qh, &seat))
+        let backend = bind_ext(&globals, &qh, &seat, 1)
+            .or_else(|| bind_wlr(&globals, &qh, &seat, if primary_only { 2 } else { 1 }))
             .ok_or_else(restricted)?;
-        let mut state = State::default();
+        let mut state = State {
+            primary_only,
+            ..State::default()
+        };
         queue.roundtrip(&mut state).map_err(|_| error())?;
         if state.finished {
             return Err(error());
@@ -369,6 +380,39 @@ impl Wayland {
                 backend,
             }),
         })
+    }
+
+    /// Use a fresh connection for an explicit selection gesture. Only this
+    /// connection accepts primary offers, and it never processes CLIPBOARD.
+    pub fn primary_text(limit: usize) -> Result<Option<Vec<u8>>, AppError> {
+        let Ok(reader) = Self::connect(true) else {
+            return Ok(None);
+        };
+        let Some((offer, formats)) = reader.inner.borrow().state.selection.clone() else {
+            return Ok(None);
+        };
+        let conn = reader.inner.borrow().conn.clone();
+        if formats.iter().any(|f| f == MARKER || f == CLI_MARKER)
+            || sensitive(&formats, |mime| {
+                receive(&conn, &offer, mime, SENSITIVE_PROBE_BYTES)
+            })
+        {
+            return Err(restricted());
+        }
+        let mime = [
+            "text/plain;charset=utf-8",
+            "text/plain;charset=UTF-8",
+            "UTF8_STRING",
+            "text/plain",
+        ]
+        .into_iter()
+        .find(|mime| formats.iter().any(|f| f == mime))
+        .ok_or_else(restricted)?;
+        let bytes = receive(&conn, &offer, mime, limit)?;
+        if reader.generation()? != 0 {
+            return Err(restricted());
+        }
+        Ok(Some(bytes))
     }
 
     pub fn generation(&self) -> Result<u64, AppError> {

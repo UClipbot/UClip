@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "translate-button",
+  "description": "Request translation of the current selection only while the floating button is visible.",
+  "local": true,
+  "windows": ["translate-button"],
+  "permissions": ["allow-translate-button"]
+}

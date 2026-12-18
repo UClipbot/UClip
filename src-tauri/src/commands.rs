@@ -632,6 +632,7 @@ pub async fn update_quick_paste_settings(
             .ok_or_else(|| AppError::new(ErrorCode::Unavailable))?
             .shortcut;
         if next == desktop::parse_shortcut(&main)?
+            || crate::translation::binding(&app) == Some(next)
             || crate::plugins::shortcuts::reserved(&app, next)
         {
             return Err(AppError::new(ErrorCode::ShortcutConflict));
@@ -685,6 +686,7 @@ pub async fn update_desktop_preferences(
     }
     let next_shortcut = crate::desktop::parse_shortcut(&request.shortcut)?;
     if app.state::<crate::quick_paste::QuickPasteState>().binding() == Some(next_shortcut)
+        || crate::translation::binding(&app) == Some(next_shortcut)
         || crate::plugins::shortcuts::reserved(&app, next_shortcut)
     {
         return Err(AppError::new(ErrorCode::ShortcutConflict));

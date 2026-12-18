@@ -48,6 +48,9 @@ assert.deepEqual(
             'hover_preview_presence',
             'set_global_shortcut_recording',
             'set_hardware_acceleration',
+            'translation_settings',
+            'update_translation_settings',
+            'translate_button',
             'save_ai_settings',
             'test_ai_connection',
             'inspect_plugin',
@@ -80,8 +83,14 @@ assert.deepEqual(config.app.security.capabilities, [
   'settings',
   'hover-preview',
   'quick-paste',
+  'translate-button',
   'tray-menu',
 ]);
+const translation = JSON.parse(read('src-tauri/capabilities/translate-button.json'));
+assert.deepEqual(translation.windows, ['translate-button']);
+assert.equal(translation.local, true);
+assert.equal(translation.remote, undefined);
+assert.deepEqual(translation.permissions, ['allow-translate-button']);
 assert.deepEqual(settingsCapability.windows, ['settings']);
 assert.equal(settingsCapability.local, true);
 assert.equal(settingsCapability.remote, undefined);
@@ -95,6 +104,8 @@ assert.deepEqual(
     'allow-resize-auxiliary-corner',
     ...windowResizePermissions,
     'allow-ai-settings',
+    'allow-translation-settings',
+    'allow-update-translation-settings',
     'allow-save-ai-settings',
     'allow-test-ai-connection',
     'allow-plugins-list',

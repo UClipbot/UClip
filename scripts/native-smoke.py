@@ -44,6 +44,7 @@ def main():
     parser.add_argument('--binary', default='target/debug/uclip-desktop')
     parser.add_argument('--screenshots', help='Optional folder for actual native UI PNG captures.')
     parser.add_argument('--plugins-only', action='store_true', help='Offline plugins, shortcuts and isolated screen scan.')
+    parser.add_argument('--translation-only', action='store_true', help='Selection, item and plugin actions with a local model fixture.')
     parser.add_argument('--ai-only', action='store_true', help='AI tools with an isolated local model fixture.')
     parser.add_argument('--quick-paste-only', action='store_true', help='Quick Paste panel, bindings and real X11 paste.')
     parser.add_argument('--multiselect-only', action='store_true', help='Multi-selection native copy, deletion and undo.')
@@ -68,6 +69,8 @@ def main():
     args = parser.parse_args()
     if args.plugins_only and os.environ.get('UCLIP_FIXTURE_DISPLAY') != '1':
         parser.error('Run the plugin checks through scripts/isolated-copy-paste.py --plugins-only.')
+    if args.translation_only and os.environ.get('UCLIP_FIXTURE_DISPLAY') != '1':
+        parser.error('Run the translation checks through scripts/isolated-copy-paste.py --translation-only.')
     if args.ai_only and os.environ.get('UCLIP_FIXTURE_DISPLAY') != '1':
         parser.error('Run the AI checks through scripts/isolated-copy-paste.py --ai-only.')
     if args.vi_mode_only and os.environ.get('UCLIP_FIXTURE_DISPLAY') != '1':
@@ -252,6 +255,10 @@ def main():
                 if args.plugins_only:
                     from plugin_native_check import run
                     run(invoke, invoke_current, execute, click, wait_for, switch_window, close_settings, capture)
+                    return
+                if args.translation_only:
+                    from translation_native_check import run
+                    run(invoke_current, execute, click, wait_for, switch_window, close_settings, capture)
                     return
                 if args.ai_only:
                     from ai_native_check import run

@@ -41,6 +41,15 @@ impl Reader {
         crate::clipboard_source::application(&self.conn, self.root, owner)
     }
     pub fn new() -> Result<Self, AppError> {
+        Self::connect(b"CLIPBOARD")
+    }
+
+    /// Open the text selection on demand without touching CLIPBOARD.
+    pub fn primary() -> Result<Self, AppError> {
+        Self::connect(b"PRIMARY")
+    }
+
+    fn connect(selection: &[u8]) -> Result<Self, AppError> {
         let (conn, screen) = RustConnection::connect(None).map_err(|_| error())?;
         let atom = |name: &[u8]| {
             conn.intern_atom(false, name)
@@ -49,7 +58,7 @@ impl Reader {
                 .map(|r| r.atom)
                 .map_err(|_| error())
         };
-        let clipboard = atom(b"CLIPBOARD")?;
+        let clipboard = atom(selection)?;
         let property = atom(b"_UCLIP_CAPTURE")?;
         let incr = atom(b"INCR")?;
         let root = conn.setup().roots[screen].root;
