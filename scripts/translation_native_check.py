@@ -1,5 +1,6 @@
 """Exercise the native translation gestures and both processing paths in isolated X11."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import base64
 import json
 from pathlib import Path
 import subprocess
@@ -19,6 +20,8 @@ def run(current, execute, click, wait, switch, close_settings, capture):
         def do_POST(self):
             requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
             answer = f'测试译文 {len(requests)}'
+            if 'Choose exactly one preset' in requests[-1]['messages'][1]['content']:
+                answer = 'pdf'
             data = {'choices': [{'message': {'content': answer}, 'finish_reason': 'stop'}]}
             body = json.dumps(data).encode()
             self.send_response(200)
@@ -83,7 +86,8 @@ def run(current, execute, click, wait, switch, close_settings, capture):
         call('save_ai_settings', request=dict(enabled=True, provider='openai', baseUrl=f'http://127.0.0.1:{port}/v1',
                                               model='mock', apiKey='not-a-real-key'))
         click(ready('[data-settings-page=plugins]'))
-        for tool in ['copy-file', 'table', 'text-cleanup']:
+        for tool in ['copy-file', 'table', 'text-cleanup', 'json', 'url', 'naming',
+                         'timestamp', 'extract', 'redact', 'image']:
             press('plugin-install-app.uclip.' + tool)
             ready(f'[data-testid="plugin-toggle-app.uclip.{tool}"]')
         close_settings()
@@ -125,6 +129,46 @@ def run(current, execute, click, wait, switch, close_settings, capture):
         press('transform-copy')
         wait(lambda: clipboard(file) == f'测试译文 {count + 1}', 'copied AI result')
         close()
+
+    def check_redaction():
+        count = len(requests)
+        row('Contact demo@example.org or 13812345678')
+        press('transform-app.uclip.redact')
+        ready('[data-testid=transform-local]')
+        preview = 'Contact [EMAIL] or [PHONE]'
+        assert execute("return document.querySelector('[data-testid=transform-source]').textContent") == preview
+        capture('redact')
+        press('transform-local')
+        wait(lambda: clipboard() == preview, 'local preview copied')
+        assert len(requests) == count
+        press('transform-ai')
+        confirm_response(preview, count + 1)
+        assert 'demo@example.org' not in str(requests[-1]) and '13812345678' not in str(requests[-1])
+        close()
+
+    def check_image():
+        count = len(requests)
+        png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGPgUXSqBwABmwDv/6NqnAAAAABJRU5ErkJggg=='
+        subprocess.run(['xclip', '-in', '-selection', 'clipboard', '-target', 'image/png'],
+                       input=base64.b64decode(png), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=2, check=True)
+        click(ready('[data-clip-type=image] [data-row-main]'))
+        click(ready('[data-clip-type=image] .row-more'))
+        assert not execute('''return !!document.querySelector('[data-testid="transform-app.uclip.json"]')''')
+        press('transform-app.uclip.image')
+        ready('[data-testid=image-goal]')
+        press('transform-ai')
+        confirm_response('Size: 1x1', count + 1)
+        assert png not in str(requests[-1])
+        assert not execute("return !!document.querySelector('[data-testid=transform-copy]')")
+        assert execute("return document.querySelector('[data-testid=transform-tool] select').value") == 'pdf'
+        capture('image-recommendation')
+        press('transform-local')
+        ready('[data-testid=plugin-copy-close]')
+        uri = subprocess.check_output(['xclip', '-o', '-selection', 'clipboard', '-target', 'text/uri-list'])
+        pdf = Path(unquote(urlparse(uri.decode().strip()).path))
+        assert pdf.suffix == '.pdf' and pdf.read_bytes().startswith(b'%PDF-')
+        press('plugin-copy-close')
 
     def check_gestures():
         count = len(requests)
@@ -202,6 +246,13 @@ def run(current, execute, click, wait, switch, close_settings, capture):
             check_tool('text-cleanup', 'aa\nbb', 'aa bb')
             check_tool('table', 'a,b\n1,2', 'a\tb\r\n1\t2')
             check_tool('copy-file', 'test file', 'test file')
+            check_tool('json', '{"a":1}', '{\n  "a": 1\n}')
+            check_tool('timestamp', '0', '1970-01-01 08:00:00.000 +08:00')
+            check_tool('url', 'https://example.org/?id=5&utm_source=feed', 'https://example.org/?id=5')
+            check_tool('naming', 'user_name', 'userName')
+            check_tool('extract', 'Mail a@example.org', 'a@example.org')
+            check_redaction()
+            check_image()
             check_gestures()
             print('Native item and selection translation and local/AI plugin checks passed.')
         finally:
