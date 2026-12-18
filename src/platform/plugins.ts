@@ -41,6 +41,8 @@ export type PluginInfo = {
   enabled: boolean;
   bundled: boolean;
   update: Manifest | null;
+  release?: string | null;
+  offer?: { tag: string; manifest: Manifest; digest: string } | null;
   itemShortcut: KeyChord | null;
   screenShortcut: string | null;
   screenAvailable: boolean;
@@ -110,6 +112,9 @@ export const PLUGIN_ERROR_CODES = [
   'clipboard',
   'conflict',
   'restricted',
+  'offline',
+  'untrusted',
+  'marketDisabled',
 ] as const;
 
 export type PluginErrorCode = (typeof PLUGIN_ERROR_CODES)[number];
@@ -519,6 +524,15 @@ async function invokePlugin<T>(command: string, args: Record<string, unknown>): 
 
 export const pluginClient = {
   list: () => invokePlugin<PluginInfo[]>('plugins_list', {}),
+  refreshMarket: () => invokePlugin<string>('refresh_plugin_market', {}),
+  installMarket: (plugin: PluginInfo) => {
+    if (!plugin.offer) return Promise.reject('changed');
+    return invokePlugin<PluginInfo[]>('install_market_plugin', {
+      id: plugin.manifest.id,
+      digest: plugin.offer.digest,
+      currentDigest: plugin.installed ? plugin.digest : null,
+    });
+  },
   inspect: () => invokePlugin<PluginInfo | null>('inspect_plugin', {}),
   change: (args: { id: string; digest: string; operation: PluginChangeOperation }) =>
     invokePlugin<PluginInfo[]>('change_plugin', args),

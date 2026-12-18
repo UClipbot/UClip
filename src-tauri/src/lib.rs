@@ -168,6 +168,8 @@ pub fn run() {
             plugins::plugins_list,
             plugins::run_plugin,
             plugins::plugin_result,
+            plugins::refresh_plugin_market,
+            plugins::install_market_plugin,
             plugins::inspect_plugin,
             plugins::change_plugin,
             plugins::plugin_shortcuts,

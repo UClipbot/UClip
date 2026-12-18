@@ -1,5 +1,5 @@
 //! Local plugin packages and explicit device grants. Never turn a manifest ID into a path.
-use super::{engine, ActionInput, InputKind, OutputKind, PluginError as Error};
+use super::{engine, market, ActionInput, InputKind, OutputKind, PluginError as Error};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,8 +14,8 @@ use uclip_core::KeyChord;
 
 const CATALOG: &[u8] = include_bytes!("../../plugin-market/index.json");
 const MAX_STATE: usize = 16 * 1024 * 1024;
-const MAX_MODULE: usize = 1024 * 1024;
-const MAX_PACKAGES: usize = 32;
+pub(super) const MAX_MODULE: usize = 1024 * 1024;
+pub(super) const MAX_PACKAGES: usize = 32;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,8 +108,20 @@ impl Package {
         Ok(bytes)
     }
 
-    fn validate(&self) -> Result<(), Error> {
-        let m = &self.manifest;
+    pub(super) fn validate(&self) -> Result<(), Error> {
+        self.manifest.validate()?;
+        self.bytes()?;
+        Ok(())
+    }
+
+    pub fn digest(&self) -> String {
+        self.manifest.digest(&self.sha256)
+    }
+}
+
+impl Manifest {
+    pub(super) fn validate(&self) -> Result<(), Error> {
+        let m = self;
         let mut ids = BTreeSet::new();
         let version_valid = match m.api_version {
             1 => {
@@ -149,15 +161,14 @@ impl Package {
         {
             return Err(Error::Invalid);
         }
-        self.bytes()?;
         Ok(())
     }
 
     // The user reviews the manifest as well as the executable. Bind both to the request.
-    pub fn digest(&self) -> String {
+    pub(super) fn digest(&self, sha256: &str) -> String {
         let mut hash = Sha256::new();
-        hash.update(serde_json::to_vec(&self.manifest).expect("manifest contains only JSON data"));
-        hash.update(self.sha256.as_bytes());
+        hash.update(serde_json::to_vec(self).expect("manifest contains only JSON data"));
+        hash.update(sha256.as_bytes());
         format!("{:x}", hash.finalize())
     }
 }
@@ -175,17 +186,32 @@ pub(super) struct Installation {
     pub package: Arc<Package>,
     #[serde(default)]
     bundled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release: Option<String>,
     pub enabled: bool,
     pub item_shortcut: Option<KeyChord>,
     pub screen_shortcut: Option<String>,
 }
 
 impl Installation {
+    fn preserve_settings(&mut self, current: &Self) {
+        self.enabled = current.enabled;
+        if current.package.manifest.api_version == self.package.manifest.api_version
+            && current.package.manifest.input == self.package.manifest.input
+            && current.package.manifest.actions[0].id == self.package.manifest.actions[0].id
+            && current.package.manifest.actions[0].input == self.package.manifest.actions[0].input
+        {
+            self.item_shortcut.clone_from(&current.item_shortcut);
+            self.screen_shortcut.clone_from(&current.screen_shortcut);
+        }
+    }
+
     fn install(package: Arc<Package>, bundled: bool) -> Result<Self, Error> {
         engine::validate(&package.bytes()?)?;
         Ok(Self {
             package,
             bundled,
+            release: None,
             enabled: true,
             item_shortcut: None,
             screen_shortcut: None,
@@ -202,6 +228,8 @@ pub(crate) struct PluginInfo {
     enabled: bool,
     bundled: bool,
     update: Option<Manifest>,
+    release: Option<String>,
+    offer: Option<market::Offer>,
     item_shortcut: Option<KeyChord>,
     screen_shortcut: Option<String>,
     pub(super) screen_available: bool,
@@ -209,9 +237,15 @@ pub(crate) struct PluginInfo {
 
 impl PluginInfo {
     fn from_package(package: &Package, bundled: bool) -> Self {
+        Self::available(package.manifest.clone(), package.digest(), bundled)
+    }
+
+    fn available(manifest: Manifest, digest: String, bundled: bool) -> Self {
         Self {
-            manifest: package.manifest.clone(),
-            digest: package.digest(),
+            manifest,
+            digest,
+            release: None,
+            offer: None,
             installed: false,
             enabled: false,
             bundled,
@@ -251,6 +285,7 @@ pub(super) struct Registry {
     bundled: BTreeMap<String, Arc<Package>>,
     pub installed: Entries,
     pending: Option<Arc<Package>>,
+    pub market: Option<Arc<market::Catalog>>,
 }
 
 fn read(path: &Path, max: usize) -> Result<Vec<u8>, Error> {
@@ -327,37 +362,102 @@ impl Registry {
             bundled,
             installed,
             pending: None,
+            market: None,
         })
     }
 
     pub fn list(&self) -> Vec<PluginInfo> {
-        let mut all = self.bundled.clone();
-        all.extend(
-            self.installed
-                .iter()
-                .map(|(id, installed)| (id.clone(), installed.package.clone())),
-        );
-        all.into_iter()
-            .map(|(id, package)| {
-                let mut info = PluginInfo::from_package(&package, true);
-                if let Some(installed) = self.installed.get(&id) {
-                    info.bundled = installed.bundled;
+        let mut ids: BTreeSet<_> = self.bundled.keys().chain(self.installed.keys()).collect();
+        if let Some(market) = &self.market {
+            ids.extend(market.offers.keys());
+        }
+        ids.into_iter()
+            .map(|id| {
+                let installed = self.installed.get(id);
+                let offer = self.offer(id).cloned();
+                let mut info = if let Some(entry) = installed {
+                    let mut info = PluginInfo::from_package(&entry.package, entry.bundled);
                     info.installed = true;
-                    info.enabled = installed.enabled;
-                    info.item_shortcut.clone_from(&installed.item_shortcut);
-                    info.screen_shortcut.clone_from(&installed.screen_shortcut);
-                    if let Some(next) = self.update(&id) {
-                        info.update = Some(next.manifest.clone());
-                    }
-                }
+                    info.enabled = entry.enabled;
+                    info.release.clone_from(&entry.release);
+                    info.item_shortcut.clone_from(&entry.item_shortcut);
+                    info.screen_shortcut.clone_from(&entry.screen_shortcut);
+                    info.update = self.update(id).map(|next| next.manifest.clone());
+                    info
+                } else if let Some(package) = self.bundled.get(id) {
+                    PluginInfo::from_package(package, true)
+                } else {
+                    let item = offer.as_ref().expect("ID came from verified catalog");
+                    PluginInfo::available(item.manifest.clone(), item.digest.clone(), false)
+                };
+                info.offer = offer;
                 info
             })
             .collect()
     }
 
+    // Local imports never opt into a publisher's update stream, even on ID collisions.
+    fn offer(&self, id: &str) -> Option<&market::Offer> {
+        let offer = self.market.as_ref()?.offers.get(id)?;
+        let installed = self.installed.get(id);
+        if installed.is_some_and(|entry| !entry.bundled && entry.release.is_none()) {
+            return None;
+        }
+        let candidate = semver::Version::parse(&offer.manifest.version).ok()?;
+        for package in [self.bundled.get(id), installed.map(|entry| &entry.package)]
+            .into_iter()
+            .flatten()
+        {
+            let current = semver::Version::parse(&package.manifest.version).ok()?;
+            if !candidate.cmp_precedence(&current).is_gt() {
+                return None;
+            }
+        }
+        Some(offer)
+    }
+
+    pub(super) fn reviewed_offer(
+        &self,
+        id: &str,
+        digest: &str,
+        current: Option<&str>,
+    ) -> Result<&market::Offer, Error> {
+        if self
+            .installed
+            .get(id)
+            .map(|entry| entry.package.digest())
+            .as_deref()
+            != current
+        {
+            return Err(Error::Changed);
+        }
+        self.offer(id)
+            .filter(|offer| offer.digest == digest)
+            .ok_or(Error::Changed)
+    }
+
+    pub(super) fn install_release(
+        &mut self,
+        id: &str,
+        package: Package,
+        current: Option<&str>,
+    ) -> Result<(), Error> {
+        let offer = self.reviewed_offer(id, &package.digest(), current)?;
+        if current.is_none() && self.installed.len() >= MAX_PACKAGES {
+            return Err(Error::Limit);
+        }
+        let mut next = Installation::install(Arc::new(package), false)?;
+        next.release = Some(offer.tag.clone());
+        if let Some(entry) = self.installed.get(id) {
+            next.preserve_settings(entry);
+        }
+        self.installed.insert(id.to_owned(), next);
+        Ok(())
+    }
+
     fn update(&self, id: &str) -> Option<&Arc<Package>> {
         let installed = self.installed.get(id)?;
-        if !installed.bundled {
+        if !installed.bundled && installed.release.is_none() {
             return None;
         }
         let current = &installed.package;
@@ -373,7 +473,10 @@ impl Registry {
             serde_json::from_slice(&read(path, 2 * MAX_MODULE)?).map_err(|_| Error::Invalid)?;
         package.validate()?;
         let id = &package.manifest.id;
-        if self.bundled.contains_key(id) || self.installed.contains_key(id) {
+        if self.bundled.contains_key(id)
+            || self.installed.contains_key(id)
+            || self.offer(id).is_some()
+        {
             return Err(Error::Conflict);
         }
         engine::validate(&package.bytes()?)?;
@@ -399,6 +502,7 @@ impl Registry {
                     return Err(Error::Changed);
                 }
                 let package = match op {
+                    Change::Import if self.offer(id).is_some() => return Err(Error::Conflict),
                     Change::Import => self.pending.take(),
                     _ => self.bundled.get(id).cloned(),
                 }
@@ -410,15 +514,7 @@ impl Registry {
                 let current = self.entry(id, digest)?;
                 let next = self.update(id).ok_or(Error::Changed)?;
                 let mut updated = Installation::install(next.clone(), true)?;
-                updated.enabled = current.enabled;
-                if current.package.manifest.api_version == next.manifest.api_version
-                    && current.package.manifest.input == next.manifest.input
-                    && current.package.manifest.actions[0].id == next.manifest.actions[0].id
-                    && current.package.manifest.actions[0].input == next.manifest.actions[0].input
-                {
-                    updated.item_shortcut.clone_from(&current.item_shortcut);
-                    updated.screen_shortcut.clone_from(&current.screen_shortcut);
-                }
+                updated.preserve_settings(current);
                 updated
             }
             Change::Uninstall => {

@@ -12,6 +12,8 @@
     "allow-update-translation-settings",
     "allow-ai-settings",
     "allow-plugins-list",
+    "allow-refresh-plugin-market",
+    "allow-install-market-plugin",
     "allow-inspect-plugin",
     "allow-change-plugin",
     "allow-plugin-shortcuts",

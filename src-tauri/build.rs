@@ -18,6 +18,8 @@ fn main() {
             "plugins_list",
             "run_plugin",
             "plugin_result",
+            "refresh_plugin_market",
+            "install_market_plugin",
             "inspect_plugin",
             "change_plugin",
             "plugin_shortcuts",

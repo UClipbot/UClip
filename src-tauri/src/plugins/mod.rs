@@ -1,6 +1,7 @@
 //! Desktop plugin boundary. Only UClip owns input selection and output side effects.
 mod copied;
 mod engine;
+mod market;
 mod registry;
 mod screen;
 pub(crate) mod shortcuts;
@@ -78,6 +79,9 @@ pub(crate) enum PluginError {
     Clipboard,
     Conflict,
     Restricted,
+    Offline,
+    Untrusted,
+    MarketDisabled,
 }
 use PluginError as Error;
 
@@ -124,6 +128,7 @@ pub(crate) struct Host {
     last: Arc<Mutex<Option<Cached>>>,
     temp_root: Option<PathBuf>,
     running: tokio::sync::Semaphore,
+    market_network: tokio::sync::Semaphore,
 }
 
 impl Host {
@@ -177,6 +182,7 @@ impl Host {
             last: Arc::default(),
             temp_root,
             running: tokio::sync::Semaphore::new(1),
+            market_network: tokio::sync::Semaphore::new(1),
         }
     }
 
@@ -273,6 +279,41 @@ async fn worker<T: Send + 'static>(
 #[tauri::command]
 pub(crate) async fn plugins_list(host: State<'_, Host>) -> Result<Vec<PluginInfo>, Error> {
     host.list()
+}
+
+#[tauri::command]
+pub(crate) async fn refresh_plugin_market(app: AppHandle) -> Result<String, Error> {
+    let host = app.state::<Host>();
+    let _request = host.market_network.try_acquire().map_err(|_| Error::Busy)?;
+    let catalog = market::latest().await?;
+    let tag = catalog.tag.clone();
+    // Only serialize the in-memory swap with other settings changes. GitHub
+    // connectivity must never hold the desktop mutation lock.
+    let desktop = app.state::<desktop::DesktopState>();
+    let _guard = crate::commands::DesktopMutation::reserve(&desktop.updating)?;
+    let mut registry = host.registry.lock().map_err(|_| Error::Storage)?;
+    registry.as_mut().map_err(|e| *e)?.market = Some(Arc::new(catalog));
+    Ok(tag)
+}
+
+#[tauri::command]
+pub(crate) async fn install_market_plugin(
+    app: AppHandle,
+    id: String,
+    digest: String,
+    current_digest: Option<String>,
+) -> Result<Vec<PluginInfo>, Error> {
+    let host = app.state::<Host>();
+    let _request = host.market_network.try_acquire().map_err(|_| Error::Busy)?;
+    let snapshot = host.snapshot()?;
+    let offer = snapshot.reviewed_offer(&id, &digest, current_digest.as_deref())?;
+    let package = offer.download().await?;
+    // Recheck both digests on the live registry after I/O. The usual shortcut
+    // validation, atomic persistence and plugin cache invalidation still apply.
+    mutate(app.clone(), id, move |next, id| {
+        next.install_release(id, package, current_digest.as_deref())
+    })
+    .await
 }
 
 #[tauri::command]

@@ -223,7 +223,7 @@ const imageClip: Clip = {
 };
 
 describe('plugin error mapping', () => {
-  test('maps all 14 fixed Rust error codes to bilingual i18n messages', () => {
+  test('maps fixed Rust error codes to bilingual i18n messages', () => {
     for (const code of PLUGIN_ERROR_CODES) {
       expect(parsePluginErrorCode(code)).toBe(code);
       const key = pluginErrorMessageKey(code);
@@ -742,6 +742,13 @@ describe('plugin IPC client contract and demo safety', () => {
     mocks.isTauri.mockReturnValue(false);
 
     await expect(pluginClient.list()).rejects.toBe('disabled');
+    await expect(pluginClient.refreshMarket()).rejects.toBe('disabled');
+    await expect(
+      pluginClient.installMarket({
+        ...qrScanner,
+        offer: { tag: 'v1.0.0', manifest: qrScanner.manifest, digest: 'offer' },
+      }),
+    ).rejects.toBe('disabled');
     await expect(pluginClient.inspect()).rejects.toBe('disabled');
     await expect(
       pluginClient.change({
@@ -789,6 +796,22 @@ describe('plugin IPC client contract and demo safety', () => {
 
     await pluginClient.list();
     expect(mocks.invoke).toHaveBeenLastCalledWith('plugins_list', {});
+
+    await pluginClient.refreshMarket();
+    expect(mocks.invoke).toHaveBeenLastCalledWith('refresh_plugin_market', {});
+    await expect(pluginClient.installMarket(qrScanner)).rejects.toBe('changed');
+    for (const installed of [true, false]) {
+      await pluginClient.installMarket({
+        ...qrScanner,
+        installed,
+        offer: { tag: 'v1.0.0', manifest: qrScanner.manifest, digest: 'offer' },
+      });
+      expect(mocks.invoke).toHaveBeenLastCalledWith('install_market_plugin', {
+        id: qrScanner.manifest.id,
+        digest: 'offer',
+        currentDigest: installed ? qrScanner.digest : null,
+      });
+    }
 
     await pluginClient.inspect();
     expect(mocks.invoke).toHaveBeenLastCalledWith('inspect_plugin', {});

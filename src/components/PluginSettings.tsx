@@ -57,6 +57,11 @@ export default function PluginSettings({
   const locale = getLocale();
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [marketTag, setMarketTag] = useState('');
+  const [marketError, setMarketError] = useState('');
+  const refreshingRef = useRef(false);
+  const [downloading, setDownloading] = useState<string | null>(null);
   const [loadError, setLoadError] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [inspecting, setInspecting] = useState(false);
@@ -117,6 +122,24 @@ export default function PluginSettings({
       }
     }
   }, []);
+
+  const refreshMarket = useCallback(async () => {
+    if (refreshingRef.current) return;
+    refreshingRef.current = true;
+    setRefreshing(true);
+    setMarketError('');
+    try {
+      const tag = await pluginClient.refreshMarket();
+      if (!mountedRef.current) return;
+      setMarketTag(tag);
+      await loadPlugins();
+    } catch (error) {
+      if (mountedRef.current) setMarketError(pluginErrorMessageKey(error));
+    } finally {
+      refreshingRef.current = false;
+      if (mountedRef.current) setRefreshing(false);
+    }
+  }, [loadPlugins]);
 
   const persistShortcuts = useCallback(
     async (
@@ -251,7 +274,8 @@ export default function PluginSettings({
     if (!loadedRef.current) {
       void loadPlugins();
     }
-  }, [active, loadPlugins, stopRecording]);
+    void refreshMarket();
+  }, [active, loadPlugins, refreshMarket, stopRecording]);
 
   if (!active) return null;
 
@@ -259,7 +283,7 @@ export default function PluginSettings({
 
   async function runChange(
     plugin: PluginInfo,
-    operation: PluginChangeOperation,
+    operation: PluginChangeOperation | 'download',
     feedbackKey: string,
   ) {
     if (busy) return;
@@ -269,7 +293,11 @@ export default function PluginSettings({
     setGlobalFeedback(null);
     clearPluginMessage(id);
     try {
-      const updated = await pluginClient.change({ id, digest: plugin.digest, operation });
+      if (operation === 'download') setDownloading(id);
+      const updated =
+        operation === 'download'
+          ? await pluginClient.installMarket(plugin)
+          : await pluginClient.change({ id, digest: plugin.digest, operation });
       if (!mountedRef.current) return;
       setPlugins(updated);
       if (operation === 'import') {
@@ -287,7 +315,10 @@ export default function PluginSettings({
         setPluginMessage(id, 'error', errorKey);
       }
     } finally {
-      if (mountedRef.current) setBusyId(null);
+      if (mountedRef.current) {
+        setBusyId(null);
+        setDownloading(null);
+      }
     }
   }
 
@@ -343,6 +374,15 @@ export default function PluginSettings({
         <button
           type="button"
           className="secondary-button"
+          data-testid="plugin-market-refresh"
+          disabled={busy || refreshing || marketError === 'plugin_error_marketDisabled'}
+          onClick={() => void refreshMarket()}
+        >
+          {t(refreshing ? 'plugin_market_checking' : 'plugin_market_refresh')}
+        </button>
+        <button
+          type="button"
+          className="secondary-button"
           data-testid="plugin-import-btn"
           disabled={busy}
           onClick={() => void handleInspectLocal()}
@@ -356,6 +396,12 @@ export default function PluginSettings({
         <Icon name="shield" size={15} />
         <span>{t('plugin_offline_notice')}</span>
       </div>
+
+      {(marketError || marketTag) && (
+        <p className="settings-feedback" data-testid="plugin-market-status" role="status">
+          {marketError ? t(marketError) : t('plugin_market_verified', { 0: marketTag })}
+        </p>
+      )}
 
       {globalFeedback && (
         <p
@@ -474,6 +520,8 @@ export default function PluginSettings({
       <div className="plugin-card-list">
         {plugins.map((plugin) => {
           const id = plugin.manifest.id;
+          const offer = plugin.offer;
+          const onlineOnly = !plugin.installed && !plugin.bundled && !!offer;
           const name = localizedPluginLabel(plugin.manifest.name, locale);
           const description = localizedPluginLabel(plugin.manifest.description, locale);
           const author = sanitizePluginLabel(plugin.manifest.author);
@@ -495,7 +543,13 @@ export default function PluginSettings({
                     <strong className="plugin-name">{name}</strong>
                     <span className="plugin-badge">{t('plugin_version_0', { 0: version })}</span>
                     <span className="plugin-badge plugin-badge--muted">
-                      {t(plugin.bundled ? 'plugin_source_bundled' : 'plugin_source_local')}
+                      {t(
+                        plugin.release || onlineOnly
+                          ? 'plugin_market_source'
+                          : plugin.bundled
+                            ? 'plugin_source_bundled'
+                            : 'plugin_source_local',
+                      )}
                     </span>
                     {plugin.installed ? (
                       <span
@@ -513,7 +567,7 @@ export default function PluginSettings({
                 </div>
 
                 <div className="plugin-card-controls">
-                  {!plugin.installed ? (
+                  {onlineOnly ? null : !plugin.installed ? (
                     <button
                       type="button"
                       className="primary-button"
@@ -591,6 +645,50 @@ export default function PluginSettings({
                   {t('plugin_digest_0', { 0: shortDigest(plugin.digest) })}
                 </span>
               </div>
+
+              {offer && (
+                <div className="plugin-card-controls" data-testid={`plugin-offer-${id}`}>
+                  {!onlineOnly && (
+                    <div className="plugin-meta-row">
+                      <span>{localizedPluginLabel(offer.manifest.name, locale)}</span>
+                      <span>
+                        {t('plugin_author_0', { 0: sanitizePluginLabel(offer.manifest.author) })}
+                      </span>
+                      <span>{permissionLabel(offer.manifest)}</span>
+                      <span>
+                        {offer.manifest.actions
+                          .map((a) => localizedPluginLabel(a.name, locale))
+                          .join(' / ')}
+                      </span>
+                      <span className="plugin-mono" title={offer.digest}>
+                        {shortDigest(offer.digest)}
+                      </span>
+                    </div>
+                  )}
+                  {plugin.bundled && (
+                    <span className="plugin-description">{t('plugin_market_local_only')}</span>
+                  )}
+                  <button
+                    type="button"
+                    className="primary-button"
+                    data-testid={`plugin-download-${id}`}
+                    disabled={busy || refreshing}
+                    onClick={() =>
+                      void runChange(
+                        plugin,
+                        'download',
+                        plugin.installed ? 'plugin_updated_feedback' : 'plugin_installed_feedback',
+                      )
+                    }
+                  >
+                    {downloading === id
+                      ? t('plugin_market_downloading')
+                      : t(plugin.installed ? 'plugin_market_update' : 'plugin_market_install', {
+                          0: offer.manifest.version,
+                        })}
+                  </button>
+                </div>
+              )}
 
               {plugin.installed && (
                 <div className="plugin-shortcuts">

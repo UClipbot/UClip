@@ -134,6 +134,10 @@ The requested text (up to 64 KiB) goes to your configured service. Preview the t
 
 Open **Settings → Plugin Market** on the desktop to install, disable, or uninstall plugins. UClip includes an offline catalog and accepts local `.uclip-plugin` packages. Check the author, input scope, and actions before installing a package from a trusted source. Plugins run locally in a WebAssembly sandbox without network or history browsing access.
 
+When you open Plugin Market, builds with a verification key check the [latest stable GitHub release](https://github.com/UClipbot/uclip-plugin-market/releases/latest) in the background. Select **Check GitHub** to refresh. The request carries no clipboard content. Choose a download button to install a new plugin or a newer version. Bundled and installed plugins remain available offline and after verification failures. Online updates cannot replace local imports.
+
+Separately downloaded plugins run locally. Built-in AI actions require an exact match with the bundled package. For a custom build set `UCLIP_MARKET_PUBLIC_KEY` to the publisher's standard Base64-encoded 32-byte Ed25519 public key at build time. GitHub Actions reads the repository variable of the same name. Builds without a key use only the offline catalog.
+
 - **Copy as File** puts text or a color image on the clipboard as a pasteable TXT or PNG file.
 - **Text Cleanup** rejoins paragraphs or removes excess spaces, blank lines and duplicate lines.
 - **Table Converter** converts Excel clipboard text, CSV, Markdown tables and flat JSON object arrays.

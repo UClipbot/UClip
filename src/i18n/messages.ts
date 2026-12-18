@@ -759,6 +759,21 @@ export const english = {
   ai_error_clipboard: 'Could not copy the AI response to the system clipboard.',
   ai_error_unknown: 'AI request failed. Check your settings and try again.',
   plugin_market: 'Plugin Market',
+  plugin_market_refresh: 'Check GitHub',
+  plugin_market_checking: 'Checking GitHub…',
+  plugin_market_verified:
+    'Verified GitHub catalog {0}. Downloads start only when you choose a plugin.',
+  plugin_market_source: 'GitHub Release',
+  plugin_market_install: 'Download and install v{0}',
+  plugin_market_update: 'Update to v{0} from GitHub',
+  plugin_market_downloading: 'Downloading…',
+  plugin_market_local_only:
+    'This version runs locally. Built-in AI options require the bundled package.',
+  plugin_error_marketDisabled:
+    'This build has no market verification key. The offline catalog is available.',
+  plugin_error_offline:
+    'GitHub release unavailable. You can still use bundled and installed plugins.',
+  plugin_error_untrusted: 'Plugin signature or content verification failed. No changes were made.',
   plugin_import_local: 'Import local package',
   plugin_offline_notice:
     'Plugins run offline and locally in WebAssembly without network access or history browsing. Image plugins capture the screen only when you explicitly start screen scanning.',
@@ -1578,6 +1593,17 @@ export const chinese: Record<keyof typeof english, string> = {
   ai_error_clipboard: '无法将 AI 回复写入系统剪贴板。',
   ai_error_unknown: 'AI 请求失败，请检查配置后重试。',
   plugin_market: '插件商城',
+  plugin_market_refresh: '检查 GitHub 更新',
+  plugin_market_checking: '正在检查 GitHub…',
+  plugin_market_verified: '已验证 GitHub 商城索引 {0}。选择安装或更新后才会下载插件。',
+  plugin_market_source: 'GitHub 发布版',
+  plugin_market_install: '下载并安装 v{0}',
+  plugin_market_update: '从 GitHub 更新至 v{0}',
+  plugin_market_downloading: '正在下载…',
+  plugin_market_local_only: '此版本仅支持本地处理。内置 AI 选项需要使用随应用提供的插件包。',
+  plugin_error_marketDisabled: '此构建未配置商城验签公钥，可使用离线商城。',
+  plugin_error_offline: '暂时无法获取 GitHub 发布文件，可继续使用内置和已安装的插件。',
+  plugin_error_untrusted: '插件签名或内容校验失败，未更改本地数据。',
   plugin_import_local: '导入本地插件包',
   plugin_offline_notice:
     '插件在本地 WebAssembly 沙箱中离线运行，不联网、不读取历史列表。图片插件仅在你主动触发屏幕扫码时才会截取当前屏幕。',

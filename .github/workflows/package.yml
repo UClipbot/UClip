@@ -15,6 +15,7 @@ jobs:
     if: github.event_name != 'push' || github.ref == 'refs/heads/main'
     timeout-minutes: 60
     env:
+      UCLIP_MARKET_PUBLIC_KEY: ${{ vars.UCLIP_MARKET_PUBLIC_KEY }}
       BUILD_INSTALLERS: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Package UClip ')) }}
     strategy:
       fail-fast: false
