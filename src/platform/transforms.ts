@@ -9,7 +9,16 @@ export type TransformInput =
   | { kind: 'item'; clip: PluginRunClip; excerpt: string }
   | { kind: 'plugin'; clip: PluginRunClip; excerpt: string; plugin: PluginInfo };
 
-const tools = new Set(['app.uclip.text-cleanup', 'app.uclip.table', 'app.uclip.copy-file']);
+const tools = new Set([
+  'app.uclip.text-cleanup',
+  'app.uclip.table',
+  'app.uclip.copy-file',
+  'app.uclip.json',
+  'app.uclip.timestamp',
+  'app.uclip.naming',
+  'app.uclip.url',
+  'app.uclip.extract',
+]);
 
 export function hasTransformChoice(plugin: PluginInfo, type: string) {
   return (

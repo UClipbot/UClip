@@ -1,0 +1,55 @@
+import { readFileSync } from 'node:fs';
+import { expect, test } from 'vitest';
+import type { Manifest, PluginInfo } from './plugins';
+import { hasTransformChoice, transformSource } from './transforms';
+
+const catalog: { packages: { manifest: Manifest }[] } = JSON.parse(
+  readFileSync('src-tauri/plugin-market/index.json', 'utf8'),
+);
+
+function installed(name: string): PluginInfo {
+  const manifest = catalog.packages.find(
+    (entry) => entry.manifest.id === 'app.uclip.' + name,
+  )!.manifest;
+  return {
+    manifest,
+    digest: 'installed-digest',
+    installed: true,
+    bundled: true,
+    enabled: true,
+    update: null,
+    screenShortcut: null,
+    itemShortcut: null,
+    screenAvailable: false,
+  };
+}
+const clip = { id: 'r', expectedRevision: 'rev' };
+test('each shared text action sends identifiers and revision, never a clipped preview', () => {
+  for (const name of [
+    'copy-file',
+    'text-cleanup',
+    'table',
+    'json',
+    'url',
+    'timestamp',
+    'naming',
+    'extract',
+  ]) {
+    const plugin = installed(name);
+    expect(hasTransformChoice(plugin, 'text')).toBe(true);
+    expect(hasTransformChoice(plugin, 'image')).toBe(false);
+    const input = { kind: 'plugin' as const, plugin, clip, excerpt: 'truncated' };
+    for (const action of plugin.manifest.actions) {
+      expect(transformSource(input, 'auto', action.id)).toEqual({
+        kind: 'plugin',
+        clip,
+        plugin: { id: plugin.manifest.id, digest: plugin.digest, action: action.id },
+      });
+    }
+    expect(() => transformSource(input, 'auto', 'unknown')).toThrow();
+    for (const flag of ['bundled', 'enabled', 'installed']) {
+      expect(hasTransformChoice({ ...plugin, [flag]: false }, 'text')).toBe(false);
+    }
+  }
+  expect(hasTransformChoice(installed('base64'), 'text')).toBe(false);
+});
