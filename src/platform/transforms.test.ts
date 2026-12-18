@@ -64,3 +64,16 @@ test('privacy review uses only a preview token and cannot use the original recor
     plugin: { id: plugin.manifest.id, digest: plugin.digest, action: 'mask' },
   });
 });
+
+test('image recommendations bind to an image action without preview bytes', () => {
+  const plugin = installed('image');
+  expect(hasTransformChoice(plugin, 'image')).toBe(true);
+  expect(hasTransformChoice(plugin, 'text')).toBe(false);
+  const input = { kind: 'plugin' as const, plugin, clip, excerpt: 'private image filename' };
+  expect(transformSource(input, 'auto', 'half', undefined, 'print')).toEqual({
+    kind: 'image',
+    clip,
+    goal: 'print',
+    plugin: { id: plugin.manifest.id, digest: plugin.digest, action: 'half' },
+  });
+});

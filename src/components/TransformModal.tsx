@@ -41,6 +41,8 @@ export function TransformModal({
 }) {
   const plugin = input.kind === 'plugin' ? input.plugin : null;
   const file = plugin?.manifest.id === 'app.uclip.copy-file';
+  const image = plugin?.manifest.id === 'app.uclip.image';
+  const [goal, setGoal] = useState('');
   const redact = plugin?.manifest.id === 'app.uclip.redact';
   const [preview, setPreview] = useState<PluginRunResult>();
   const [previewError, setPreviewError] = useState('');
@@ -77,9 +79,15 @@ export function TransformModal({
       const text = await transformClient.run(
         id,
         snapshot.revision,
-        transformSource(input, target, action?.id ?? '', preview?.token),
+        transformSource(input, target, action?.id ?? '', preview?.token, goal),
       );
-      if (request.current === id) setResult(text);
+      if (request.current !== id) return;
+      if (image && plugin) {
+        const choice = plugin.manifest.actions.find((a) => a.id === text);
+        if (!choice) throw 'response';
+        setAction(choice);
+        setResult(t('image_recommendation', { 0: pluginActionLabel(plugin, choice, locale) }));
+      } else setResult(text);
     } catch (failure) {
       if (request.current === id) setError(aiErrorMessageKey(failure));
     } finally {
@@ -234,9 +242,27 @@ export function TransformModal({
             {t(previewError)}
           </span>
         )}
-        <div className="transform-source" data-testid="transform-source" dir="auto">
-          {redact ? (preview?.value ?? (previewError ? '' : t('plugin_running'))) : source}
-        </div>
+        {image ? (
+          <label className="transform-goal">
+            <span>{t('image_goal')}</span>
+            <input
+              data-testid="image-goal"
+              type="text"
+              value={goal}
+              maxLength={240}
+              disabled={busy}
+              placeholder={t('image_example')}
+              onChange={(event) => {
+                reset();
+                setGoal(event.target.value);
+              }}
+            />
+          </label>
+        ) : (
+          <div className="transform-source" data-testid="transform-source" dir="auto">
+            {redact ? (preview?.value ?? (previewError ? '' : t('plugin_running'))) : source}
+          </div>
+        )}
         {result && (
           <div className="transform-output" dir="auto" data-testid="transform-output">
             {result}
@@ -266,10 +292,17 @@ export function TransformModal({
               </p>
             ) : (
               <p>
-                {t(redact ? 'redact_disclosure' : 'transform_disclosure', {
-                  0: formatAiEndpoint(settings.baseUrl),
-                  1: settings.model,
-                })}
+                {t(
+                  image
+                    ? 'image_disclosure'
+                    : redact
+                      ? 'redact_disclosure'
+                      : 'transform_disclosure',
+                  {
+                    0: formatAiEndpoint(settings.baseUrl),
+                    1: settings.model,
+                  },
+                )}
               </p>
             )}
           </div>
@@ -295,12 +328,12 @@ export function TransformModal({
                 <button
                   type="button"
                   data-testid="transform-local"
-                  className={result ? 'secondary-button' : 'primary-button'}
+                  className={result && !image ? 'secondary-button' : 'primary-button'}
                   disabled={copying}
                   onClick={() => onLocal(input.plugin, action, input.clip)}
                 >
                   <Icon name="puzzle" size={15} />
-                  {t('transform_local')}
+                  {t(image && result ? 'image_apply' : 'transform_local')}
                 </button>
               )}
               {disabled || (!settings && error) ? (
@@ -319,15 +352,17 @@ export function TransformModal({
                   {t(
                     result
                       ? 'transform_again'
-                      : redact
-                        ? 'redact_review'
-                        : plugin
-                          ? 'transform_ai'
-                          : 'translate',
+                      : image
+                        ? 'image_recommend'
+                        : redact
+                          ? 'redact_review'
+                          : plugin
+                            ? 'transform_ai'
+                            : 'translate',
                   )}
                 </button>
               )}
-              {result && (
+              {result && !image && (
                 <button
                   type="button"
                   className="primary-button"

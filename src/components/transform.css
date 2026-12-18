@@ -63,3 +63,16 @@
 .translation-floating {
   margin-top: 12px;
 }
+
+.transform-goal {
+  display: grid;
+  gap: 6px;
+}
+.transform-goal input {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+  background: var(--background);
+  color: var(--text);
+}

@@ -21,10 +21,27 @@ pub(crate) struct Transform {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 enum Source {
-    Selection { text: String, target: Target },
-    Redacted { token: String, plugin: Action },
-    Item { clip: ClipVersion, target: Target },
-    Plugin { clip: ClipVersion, plugin: Action },
+    Selection {
+        text: String,
+        target: Target,
+    },
+    Redacted {
+        token: String,
+        plugin: Action,
+    },
+    Image {
+        clip: ClipVersion,
+        plugin: Action,
+        goal: String,
+    },
+    Item {
+        clip: ClipVersion,
+        target: Target,
+    },
+    Plugin {
+        clip: ClipVersion,
+        plugin: Action,
+    },
 }
 
 #[derive(Deserialize)]
@@ -117,6 +134,31 @@ impl Action {
     }
 }
 
+fn image_summary(image: uclip_core::ClipPayload, goal: &str) -> Result<String, AiError> {
+    let uclip_core::ClipPayload::Image {
+        width,
+        height,
+        rgba,
+    } = image
+    else {
+        return Err(AiError::Clip);
+    };
+    if width > 16384 || height > 16384 || u64::from(width) * u64::from(height) > 4194304 {
+        return Err(AiError::Limit);
+    }
+    let alpha = rgba.chunks_exact(4).any(|px| px[3] != 255);
+    Ok(format!(
+        "Size: {width}x{height}. Transparency: {alpha}. Goal: {goal}"
+    ))
+}
+
+fn image_preset(answer: &str) -> Result<&str, AiError> {
+    match answer.trim() {
+        id @ ("compress" | "half" | "jpeg" | "pdf") => Ok(id),
+        _ => Err(AiError::Response),
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn ai_transform(
     state: State<'_, AppState>,
@@ -129,7 +171,16 @@ pub(crate) async fn ai_transform(
         source,
     } = request;
     let ai = assistant(&state)?;
+    let mut image_goal = None;
     let (prompt, plugin, clip, selection) = match source {
+        Source::Image { clip, plugin, goal } => {
+            if plugin.id != "app.uclip.image" || goal.chars().count() > 240 {
+                return Err(AiError::Config);
+            }
+            plugin.check(&host)?;
+            image_goal = Some(goal);
+            ("Choose exactly one preset from the image metadata and user's goal. Return only its lowercase identifier. compress = smaller JPEG quality 65. half = PNG at half dimensions, preserves transparency. jpeg = full size JPEG quality 92. pdf = single page PDF. JPEG and PDF flatten alpha onto white. If no goal is given prioritize transparency, otherwise compact size.".to_owned(), Some(plugin), Some(clip),None)
+        }
         Source::Selection { text, target } => (target.instruction(), None, None, Some(text)),
         Source::Redacted { token, plugin } => {
             if plugin.id != "app.uclip.redact" || plugin.action != "mask" {
@@ -151,15 +202,28 @@ pub(crate) async fn ai_transform(
             Some((request_id.clone(), LastResult::Pending));
         let text = if let Some(clip) = clip {
             let core = state.core.as_ref().map_err(|_| AiError::Storage)?.clone();
-            let grants = ExtensionGrants {
-                selected_text: Some(clip),
-                ..Default::default()
-            };
-            ExtensionSession::open(core, VERSION, grants)
-                .map_err(|_| AiError::Config)?
-                .read_selected_text()
-                .await
-                .map_err(|_| AiError::Clip)?
+            if let Some(goal) = image_goal {
+                let grants = ExtensionGrants {
+                    selected_image: Some(clip),
+                    ..Default::default()
+                };
+                let image = ExtensionSession::open(core, VERSION, grants)
+                    .map_err(|_| AiError::Config)?
+                    .read_selected_image()
+                    .await
+                    .map_err(|_| AiError::Clip)?;
+                image_summary(image, &goal)?
+            } else {
+                let grants = ExtensionGrants {
+                    selected_text: Some(clip),
+                    ..Default::default()
+                };
+                ExtensionSession::open(core, VERSION, grants)
+                    .map_err(|_| AiError::Config)?
+                    .read_selected_text()
+                    .await
+                    .map_err(|_| AiError::Clip)?
+            }
         } else {
             selection.ok_or(AiError::Clip)?
         };
@@ -171,12 +235,18 @@ pub(crate) async fn ai_transform(
         }
         Ok(text)
     };
-    let text = ai
+    let mut text = ai
         .service
         .transform_with(request_id.clone(), revision.clone(), prompt, input)
         .await?;
     if let Some(action) = &plugin {
         action.check(&host)?;
+        if action.id == "app.uclip.image" {
+            text = image_preset(&text)?.to_owned();
+            if !host.allows_transform(&action.id, &action.digest, &text) {
+                return Err(AiError::Changed);
+            }
+        }
     }
     let mut last = ai.last.lock().map_err(|_| AiError::Storage)?;
     if ai.service.settings().revision != revision {
@@ -220,6 +290,9 @@ pub(crate) async fn copy_transform(
             return Err(AiError::Changed);
         }
         if let Some(action) = plugin {
+            if action.id == "app.uclip.image" {
+                return Err(AiError::Config);
+            }
             action.check(&host)?;
         }
         (
@@ -245,6 +318,21 @@ pub(crate) async fn copy_transform(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn image_request_uses_metadata_and_accepts_only_defined_presets() {
+        let image = uclip_core::ClipPayload::Image {
+            width: 1,
+            height: 1,
+            rgba: vec![151, 152, 153, 127],
+        };
+        assert_eq!(
+            image_summary(image, "print").unwrap(),
+            "Size: 1x1. Transparency: true. Goal: print"
+        );
+        assert_eq!(image_preset(" pdf\n"), Ok("pdf"));
+        assert_eq!(image_preset("jpeg;copy"), Err(AiError::Response));
+        assert_eq!(image_preset("unknown"), Err(AiError::Response));
+    }
     #[test]
     fn translation_and_tool_inputs_are_disjoint() {
         let source = |s| serde_json::from_str::<Source>(s);

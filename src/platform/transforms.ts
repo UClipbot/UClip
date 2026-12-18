@@ -23,11 +23,11 @@ const tools = new Set([
 
 export function hasTransformChoice(plugin: PluginInfo, type: string) {
   return (
-    type === 'text' &&
     plugin.installed &&
     plugin.enabled &&
     plugin.bundled &&
-    tools.has(plugin.manifest.id)
+    ((type === 'text' && tools.has(plugin.manifest.id)) ||
+      (type === 'image' && plugin.manifest.id === 'app.uclip.image'))
   );
 }
 
@@ -36,13 +36,19 @@ export function transformSource(
   target: Target,
   action: string,
   previewToken?: string,
+  goal = '',
 ) {
   if (input.kind === 'selection') return { kind: input.kind, text: input.text, target };
   if (input.kind === 'item') return { kind: input.kind, clip: input.clip, target };
   const { plugin, clip } = input;
-  if (!hasTransformChoice(plugin, 'text') || !plugin.manifest.actions.some((a) => a.id === action))
+  const image = plugin.manifest.id === 'app.uclip.image';
+  if (
+    !hasTransformChoice(plugin, image ? 'image' : 'text') ||
+    !plugin.manifest.actions.some((a) => a.id === action)
+  )
     throw 'changed';
   const ref = { id: plugin.manifest.id, digest: plugin.digest, action };
+  if (image) return { kind: 'image', clip, plugin: ref, goal };
   if (ref.id === 'app.uclip.redact') {
     if (!previewToken) throw 'changed';
     return { kind: 'redacted', token: previewToken, plugin: ref };
