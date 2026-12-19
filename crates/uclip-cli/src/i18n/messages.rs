@@ -82,41 +82,52 @@ pub const INTERACTIVE: Message = (
 );
 pub const INTERACTIVE_KEYS: Message = (
     concat!(
-        "Type or paste to search (←/→ move cursor, Ctrl+U clears). Return to the list to edit.\n",
-        "Use ↑/↓ to select or scroll, PgUp/PgDn to page, and Home/End to jump.\n",
-        "Tab toggles preview. Enter copies or prints the UUID (--print-id). Ctrl+R refreshes.\n",
-        "Esc closes preview, clears the search in the list, or quits when empty. Ctrl+C quits anytime.\n",
-        "F1 opens scrollable key help in any mode (? also opens help in preview or Vi normal mode).\n\n",
-        "Vi mode follows the library's History Vi mode setting (--vi / --no-vi override).\n",
-        "j/k move/scroll, h/l, ←/→, or Ctrl+B/F page, Ctrl+U/D move half a page, gg/G jump to ends.\n",
-        "/ starts a new search. Use i to edit the current query.\n",
-        "v previews, yy or Enter selects, q closes preview or quits from the list.\n",
-        "Esc cancels a pending g/y prefix first. In Vi search, Enter or Esc returns and keeps the query."
+        "Start in Vi normal mode by default. Use --no-vi to type a search directly.\n",
+        "j/k or ↑/↓ move/scroll, h/l, ←/→, or Ctrl+B/F page, Ctrl+U/D move half a page, gg/G or Home/End jump to ends.\n",
+        "/ starts a new search. i edits the query. Esc returns to the list and keeps the query.\n",
+        "In search, Enter selects the match with Zsh integration or --print-text. Otherwise it returns to the list.\n",
+        "v or Tab toggles preview. yy or Enter copies, prints the UUID (--print-id), or prints text (--print-text).\n",
+        "Esc cancels a pending g/y prefix, closes preview, clears the search, or quits when empty. q closes preview or quits.\n",
+        "With --no-vi, type or paste directly in the list (←/→ move cursor, Ctrl+U clears, PgUp/PgDn page).\n",
+        "Ctrl+R refreshes. Ctrl+C quits anytime. F1 opens scrollable key help (? also works in preview or Vi normal mode).\n",
+        "Run source <(command uclip shell zsh) to insert the selection into the Zsh prompt."
     ),
     concat!(
-        "在列表中输入或粘贴搜索词，←/→ 移动光标，Ctrl+U 清空。\n",
-        "用 ↑/↓ 选择或滚动，PgUp/PgDn 翻页，Home/End 跳到首尾。\n",
-        "Tab 切换预览，Enter 复制或输出 UUID（--print-id），Ctrl+R 刷新。\n",
-        "Esc 依次关闭预览、清空列表搜索词，搜索为空时退出。Ctrl+C 随时退出。\n",
-        "F1 在所有模式打开可滚动快捷键帮助（预览与 Vi 普通模式也支持 ?）。\n\n",
-        "Vi 模式默认跟随当前库的「历史列表 Vi 模式」设置（可用 --vi / --no-vi 覆盖）。\n",
-        "j/k 移动或滚动，h/l、←/→ 或 Ctrl+B/F 翻页，Ctrl+U/D 翻半页，gg/G 跳到首尾。\n",
-        "/ 开始新搜索，i 编辑当前搜索词。\n",
-        "v 预览，yy 或 Enter 选择，q 关闭预览或在列表中退出。\n",
-        "Esc 优先取消等待中的 g/y。Vi 搜索中按 Enter 或 Esc 返回列表并保留搜索词。"
+        "默认进入 Vi 普通模式。使用 --no-vi 可以直接输入搜索词。\n",
+        "j/k 或 ↑/↓ 移动或滚动，h/l、←/→ 或 Ctrl+B/F 翻页，Ctrl+U/D 翻半页，gg/G 或 Home/End 跳到首尾。\n",
+        "/ 开始新搜索，i 编辑当前搜索词。按 Esc 保留搜索词并返回列表。\n",
+        "启用 Zsh 集成或使用 --print-text 时，Vi 搜索中按 Enter 直接选中并退出。其他情况下按 Enter 返回列表。\n",
+        "v 或 Tab 切换预览。yy 或 Enter 复制、输出 UUID（--print-id）或输出文本（--print-text）。\n",
+        "Esc 依次取消等待中的 g/y、关闭预览、清空搜索词，搜索为空时退出。q 关闭预览或在列表中退出。\n",
+        "使用 --no-vi 时在列表中直接输入或粘贴搜索词（←/→ 移动光标，Ctrl+U 清空，PgUp/PgDn 翻页）。\n",
+        "Ctrl+R 刷新，Ctrl+C 随时退出，F1 在所有模式打开可滚动快捷键帮助（预览与 Vi 普通模式也支持 ?）。\n",
+        "在 Zsh 中运行 source <(command uclip shell zsh) 即可启用命令行回填。"
     ),
 );
-pub const INTERACTIVE_VI: Message = ("Enable Vi keys for this session.", "本次使用 Vi 快捷键。");
-pub const INTERACTIVE_NO_VI: Message =
-    ("Disable Vi keys for this session.", "本次关闭 Vi 快捷键。");
+pub const INTERACTIVE_VI: Message = (
+    "Use Vi normal mode (default).",
+    "使用 Vi 普通模式（默认）。",
+);
+pub const INTERACTIVE_NO_VI: Message = (
+    "Use direct search input instead of Vi normal mode.",
+    "切换为直接输入搜索，关闭 Vi 普通模式。",
+);
 pub const VI_NORMAL: Message = ("Vi [NORMAL]", "Vi [普通]");
 pub const VI_SEARCH: Message = ("Vi [SEARCH]", "Vi [搜索]");
 pub const VI_PENDING_G: Message = ("g… (gg top, Esc cancel)", "g… (gg 顶部，Esc 取消)");
 pub const VI_PENDING_Y_COPY: Message = ("y… (yy copy, Esc cancel)", "y… (yy 复制，Esc 取消)");
 pub const VI_PENDING_Y_PRINT: Message = ("y… (yy ID, Esc cancel)", "y… (yy 输出 ID，Esc 取消)");
+pub const VI_PENDING_Y_TEXT: Message = (
+    "y… (yy select text, Esc cancel)",
+    "y… (yy 选择文本，Esc 取消)",
+);
 pub const VI_SEARCH_HINT: Message = (
     "Enter/Esc List  ^U Clear  ^C Quit  F1 Help",
     "Enter/Esc 返回  ^U 清空  ^C 退出  F1 帮助",
+);
+pub const VI_SEARCH_TEXT_HINT: Message = (
+    "Enter Select  Esc List  ^C Quit  F1 Help  ^U Clear",
+    "Enter 选中  Esc 返回  ^C 退出  F1 帮助  ^U 清空",
 );
 pub const VI_COMPACT_COPY: Message = (
     "yy Copy  / Search  v Preview  q Quit  ? Help",
@@ -126,6 +137,10 @@ pub const VI_COMPACT_PRINT: Message = (
     "yy ID  / Search  v Preview  q Quit  ? Help",
     "yy 输出 ID  / 搜索  v 预览  q 退出  ? 帮助",
 );
+pub const VI_COMPACT_TEXT: Message = (
+    "yy Text  / Search  v Preview  q Quit  ? Help",
+    "yy 选文本  / 搜索  v 预览  q 退出  ? 帮助",
+);
 pub const VI_NORMAL_COPY: Message = (
     "yy/Enter Copy  v Preview  q Quit  ? Help  / Search  i Edit  j/k Move  h/l Page  gg/G Ends",
     "yy/Enter 复制  v 预览  q 退出  ? 帮助  / 搜索  i 编辑  j/k 移动  h/l 翻页  gg/G 首尾",
@@ -133,6 +148,10 @@ pub const VI_NORMAL_COPY: Message = (
 pub const VI_NORMAL_PRINT: Message = (
     "yy/Enter ID  v Preview  q Quit  ? Help  / Search  i Edit  j/k Move  h/l Page  gg/G Ends",
     "yy/Enter 输出 ID  v 预览  q 退出  ? 帮助  / 搜索  i 编辑  j/k 移动  h/l 翻页  gg/G 首尾",
+);
+pub const VI_NORMAL_TEXT: Message = (
+    "yy/Enter Text  v Preview  q Quit  ? Help  / Search  i Edit  j/k Move  h/l Page  gg/G Ends",
+    "yy/Enter 选文本  v 预览  q 退出  ? 帮助  / 搜索  i 编辑  j/k 移动  h/l 翻页  gg/G 首尾",
 );
 pub const VI_PREVIEW_COPY: Message = (
     "yy/Enter Copy  q/Esc Back  ^C Quit  ? Help  v List  j/k Scroll  h/l Page  gg/G Ends",
@@ -142,14 +161,26 @@ pub const VI_PREVIEW_PRINT: Message = (
     "yy/Enter ID  q/Esc Back  ^C Quit  ? Help  v List  j/k Scroll  h/l Page  gg/G Ends",
     "yy/Enter 输出 ID  q 返回  ^C 退出  ? 帮助  Esc/v 列表  j/k 滚动  h/l 翻页  gg/G 首尾",
 );
+pub const VI_PREVIEW_TEXT: Message = (
+    "yy/Enter Text  q/Esc Back  ^C Quit  ? Help  v List  j/k Scroll  h/l Page  gg/G Ends",
+    "yy/Enter 选文本  q 返回  ^C 退出  ? 帮助  Esc/v 列表  j/k 滚动  h/l 翻页  gg/G 首尾",
+);
 pub const INTERACTIVE_QUERY: Message = ("Optional initial search query.", "可选的初始搜索词。");
 pub const PRINT_ID: Message = (
     "Print the selected record UUID to stdout instead of copying.",
     "仅将所选记录的 UUID 输出到标准输出，不写入剪贴板。",
 );
+pub const PRINT_TEXT: Message = (
+    "List text records only and print the selected text to redirected stdout without copying.",
+    "仅列出文本记录，将所选完整文本原样输出到已重定向的标准输出，不写入剪贴板。",
+);
 pub const INTERACTIVE_TTY_REQUIRED: Message = (
     "interactive mode requires stdin and stderr to be terminals",
     "交互模式要求标准输入和标准错误均为终端",
+);
+pub const INTERACTIVE_PRINT_TEXT_REDIRECT_REQUIRED: Message = (
+    "--print-text requires stdout to be redirected",
+    "--print-text 要求标准输出已重定向",
 );
 pub const INTERACTIVE_PROMPT: Message = ("Search", "搜索");
 pub const INTERACTIVE_REGEX_TAG: Message = ("[regex]", "[正则]");
@@ -202,6 +233,10 @@ pub const INTERACTIVE_HINTS_LIST_PRINT: Message = (
     "Enter ID  Tab Preview  ^C Quit  F1 Help  ↑↓ Move  PgUp/Dn Page  ^U Clear  ^R Refresh",
     "Enter 输出 ID  Tab 预览  ^C 退出  F1 帮助  ↑↓ 移动  PgUp/Dn 翻页  ^U 清空  ^R 刷新",
 );
+pub const INTERACTIVE_HINTS_LIST_TEXT: Message = (
+    "Enter Text  Tab Preview  ^C Quit  F1 Help  ↑↓ Move  PgUp/Dn Page  ^U Clear  ^R Refresh",
+    "Enter 选文本  Tab 预览  ^C 退出  F1 帮助  ↑↓ 移动  PgUp/Dn 翻页  ^U 清空  ^R 刷新",
+);
 pub const INTERACTIVE_HINTS_DETAIL_COPY: Message = (
     "Enter Copy  Esc Back  ^C Quit  ? Help  Tab List  ↑↓ Scroll  PgUp/Dn Page  Home/End Ends",
     "Enter 复制  Esc 返回  ^C 退出  ? 帮助  Tab 列表  ↑↓ 滚动  PgUp/Dn 翻页  Home/End 首尾",
@@ -209,6 +244,10 @@ pub const INTERACTIVE_HINTS_DETAIL_COPY: Message = (
 pub const INTERACTIVE_HINTS_DETAIL_PRINT: Message = (
     "Enter ID  Esc Back  ^C Quit  ? Help  Tab List  ↑↓ Scroll  PgUp/Dn Page  Home/End Ends",
     "Enter 输出 ID  Esc 返回  ^C 退出  ? 帮助  Tab 列表  ↑↓ 滚动  PgUp/Dn 翻页  Home/End 首尾",
+);
+pub const INTERACTIVE_HINTS_DETAIL_TEXT: Message = (
+    "Enter Text  Esc Back  ^C Quit  ? Help  Tab List  ↑↓ Scroll  PgUp/Dn Page  Home/End Ends",
+    "Enter 选文本  Esc 返回  ^C 退出  ? 帮助  Tab 列表  ↑↓ 滚动  PgUp/Dn 翻页  Home/End 首尾",
 );
 pub const INTERACTIVE_HELP_TITLE_DIRECT: Message =
     ("Shortcuts · Direct input", "快捷键 · 直接输入");
@@ -220,6 +259,8 @@ pub const INTERACTIVE_HELP_HINT: Message = (
 );
 pub const HELP_COPY: Message = ("Copy and exit", "复制并退出");
 pub const HELP_PRINT: Message = ("Print UUID and exit", "输出 UUID 并退出");
+pub const HELP_PRINT_TEXT: Message = ("Select text and exit", "选择文本并退出");
+pub const HELP_KEEP_QUERY: Message = ("Keep query and return", "保留搜索词并返回列表");
 pub const HELP_DIRECT: &[(&str, Message)] = &[
     ("Tab", ("Toggle preview", "切换预览")),
     ("↑/↓", ("Select or scroll", "选择或滚动")),
@@ -243,10 +284,7 @@ pub const HELP_VI: &[(&str, Message)] = &[
     ("Esc", ("Back, clear, then quit", "返回、清空搜索、退出")),
     ("?", ("Show help", "打开帮助")),
     ("", ("While searching", "搜索中")),
-    (
-        "Enter, Esc",
-        ("Keep query and return", "保留搜索词并返回列表"),
-    ),
+    ("Esc", HELP_KEEP_QUERY),
     ("Tab", ("Preview selection", "预览选中项")),
 ];
 pub const HELP_EDIT: &[(&str, Message)] = &[
@@ -291,6 +329,26 @@ pub const IMPORT_SKIP_INVALID: Message = (
 );
 pub const ARCHIVE_SKIPPED: Message = ("skipped", "已跳过");
 pub const COMPLETION: Message = ("Generate shell completions.", "生成 Shell 补全脚本。");
+pub const SHELL_INTEGRATION: Message = (
+    "Print shell integration that loads a selected item into the prompt.",
+    "输出 Shell 集成脚本，将所选文本填入下一个命令提示符。",
+);
+pub const SHELL_INTEGRATION_TARGET: Message = (
+    "Shell to generate integration for.",
+    "要生成集成脚本的 Shell。",
+);
+pub const SHELL_INTEGRATION_HELP: Message = (
+    concat!(
+        "Run source <(command uclip shell zsh) in Zsh or add it to ~/.zshrc.\n",
+        "Afterward, run 'uclip i' and press Enter to exit the picker with the selected text left in your prompt for editing (press Enter again to run).\n",
+        "Run 'command uclip i' to copy to the system clipboard."
+    ),
+    concat!(
+        "在 Zsh 中运行 source <(command uclip shell zsh) 即可启用。写入 ~/.zshrc 可让新终端自动启用。\n",
+        "启用后直接运行 uclip i，按回车退出选择器并将所选文本留在提示符中供编辑，需再次回车才会执行。\n",
+        "需要写入系统剪贴板时，运行 command uclip i。"
+    ),
+);
 pub const SYNC: Message = ("Configure a synchronization group.", "配置同步组。");
 pub const SERVE: Message = (
     "Run encrypted synchronization without a desktop.",

@@ -246,50 +246,63 @@ uclip delete <UUID>
 
 ### Pick a history item in the terminal
 
-Run `uclip interactive` (short form `uclip i`) to browse history. Type to search text records and clear the query to see all types again. In Vi mode, press `/` first. You can also start with a query or use `--collection` to limit results to a collection by name or UUID.
+Run `uclip interactive` (short form `uclip i`) to browse history. It starts in **Vi normal mode** regardless of the desktop setting. Pass `--no-vi` to type a search directly. You can also start with a query or use `--collection` to limit results to a collection by name or UUID.
 
 ```bash
 uclip i
-uclip i --vi
+uclip i --no-vi
 uclip i 'meeting' --collection 'Work'
 uclip i --regex 'https?://'
 ```
 
-| Direct input | Action |
-| --- | --- |
-| ↑ / ↓, PgUp / PgDn | Move by item or page |
-| Home / End | Jump to the first or last result |
-| Tab | Open or close the preview. Scroll with ↑ / ↓ or the page keys. Images show dimensions. Return to the list to edit the query |
-| ← / →, Backspace / Delete | Move the search cursor or delete the previous or next character |
-| Ctrl+U, Ctrl+R | Clear the query or refresh history |
-| Enter | Copy the selected record to the system clipboard and exit |
-| Esc | Close the preview. In the list, clear the query or exit if it is empty |
-| Ctrl+C | Cancel and exit at any time |
-
-**Vi mode** follows the current library’s **History Vi mode** setting. Use `--vi` or `--no-vi` to override it for one session. Vi starts in normal mode. Arrow keys, page keys, Tab, and Ctrl+R still work.
-
-| Vi keys | Action |
+| Vi keys (default) | Action |
 | --- | --- |
 | `j` / `k`, `gg` / `G` | Move down or up, jump to the first or last result |
 | `h` / `l`, ← / → or Ctrl+B / Ctrl+F | Page backward or forward |
 | Ctrl+U / Ctrl+D | Move up or down half a page |
 | `/` | Clear the previous query and start a new search |
-| `i` | Edit the existing query. While searching, ← / → move the cursor, Ctrl+U clears the query, and Enter or Esc returns to the list and keeps the query |
+| `i` | Edit the existing query. While searching, ← / → move the cursor, Ctrl+U clears the query, and Esc returns to the list and keeps the query |
 | `v` or Tab | Toggle preview. Use the same movement keys to scroll, or Esc or `q` to return to the list |
-| `yy` or Enter | In normal mode, copy and exit. With `--print-id`, print the UUID only |
+| `yy` or Enter | Select and exit. Zsh integration puts the text on the command line. The standalone picker copies to the system clipboard |
 | Esc | Cancel a pending `g` or `y` first. In the normal-mode list, clear the query or exit if it is empty |
 | `q` | Quit from the normal-mode list. Ctrl+C cancels at any time |
 
+Arrow keys, PgUp / PgDn, Home / End, Tab, and Ctrl+R also work in Vi mode.
+
+| Direct input (`--no-vi`) | Action |
+| --- | --- |
+| Type / paste, ← / →, Backspace / Delete | Edit the search query in the list. Searches show text records only |
+| ↑ / ↓, PgUp / PgDn, Home / End | Move by item, page, or jump to ends |
+| Tab | Open or close the preview. Scroll with ↑ / ↓ or the page keys. Return to the list to edit the query |
+| Ctrl+U, Ctrl+R | Clear the query or refresh history |
+| Enter | Select and exit as in Vi normal mode |
+| Esc, Ctrl+C | Esc closes the preview, clears the query, or quits. Ctrl+C cancels at any time |
+
 Press F1 for keyboard shortcuts. In Vi normal mode or a preview, you can also press `?`. When editing a query, `?` enters a literal question mark. Esc closes help and restores your place.
 
-After a search, previews open near the match. Previews show up to 128 KiB of text and 4,096 lines. Copying uses the full record.
+After a search, previews open near the match. Previews show up to 128 KiB of text and 4,096 lines. Selecting uses the full record.
 
 Ctrl+R refreshes the list and finds the selected record by UUID. If history changes while you browse, the next page change, preview, or confirmation refreshes the list. Check the selection and confirm again. If the record has left the results, use the arrow keys to select another one first.
 
-For sessions without a desktop clipboard, such as SSH, use `--print-id` to have Enter print just the UUID. The interface requires a terminal on stdin and stderr, leaving stdout available for redirection. Canceling produces no output.
+#### Insert selected text back into your Zsh prompt
+
+Run this command in Zsh to enable integration. Add it to `~/.zshrc` to enable it in new terminals.
+
+```zsh
+source <(command uclip shell zsh)
+```
+
+Run `uclip i` at the Zsh prompt. Use `j` / `k` to choose a text record or `/` to search. Press Enter, even during a search, to exit and put the full text on the next command line for editing. Press Enter again to run it. You can also select with `yy` in normal mode.
+
+Run `command uclip i` to browse all record types and copy to the system clipboard. Scripts, pipes, redirections, help, and explicit output flags keep their usual behavior.
+
+#### Output without touching the system clipboard
+
+Use `--print-id` to print the UUID. With `--print-text`, the picker lists only text records and writes the exact text, including trailing newlines, to redirected stdout. During a Vi search, Enter selects the current match with `--print-text` and returns to the list for clipboard copy or `--print-id`. Both stdin and stderr must be terminals. Canceling produces no output.
 
 ```bash
 id=$(uclip i --print-id)
+uclip i --print-text > selection.txt
 ```
 
 ### Headless Encrypted Sync Peer

@@ -66,6 +66,14 @@ enum Command {
         #[arg(help = text(messages::SHELL))]
         shell: CompletionShell,
     },
+    #[command(
+        about = text(messages::SHELL_INTEGRATION),
+        after_help = text(messages::SHELL_INTEGRATION_HELP)
+    )]
+    Shell {
+        #[arg(help = text(messages::SHELL_INTEGRATION_TARGET))]
+        shell: IntegrationShell,
+    },
     #[command(about = text(messages::SYNC))]
     Sync {
         #[command(subcommand)]
@@ -81,6 +89,11 @@ enum Command {
 #[derive(Clone, ValueEnum)]
 enum CompletionShell {
     Bash,
+    Zsh,
+}
+
+#[derive(Clone, ValueEnum)]
+enum IntegrationShell {
     Zsh,
 }
 
@@ -113,12 +126,18 @@ fn run(cli: Cli) -> Result<(), AppError> {
             clap_complete::generate(shell, &mut Cli::command(), "uclip", &mut io::stdout());
             return Ok(());
         }
+        Command::Shell { shell } => {
+            let script = match shell {
+                IntegrationShell::Zsh => include_str!("shell/zsh.zsh"),
+            };
+            return history::output(script.as_bytes(), false);
+        }
         #[cfg(target_os = "linux")]
         Command::ClipboardOwner => return clipboard::hold_selection(),
         Command::Copy(args) if args.id.is_none() && !args.save => {
             return clipboard::publish(args.input.read()?);
         }
-        Command::Interactive(_) => interactive::ensure_terminal()?,
+        Command::Interactive(ref args) => interactive::ensure_terminal(args)?,
         _ => {}
     }
 
@@ -157,7 +176,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
             Command::Import(_) | Command::Export(_) => unreachable!(),
             Command::Sync { command } => server::configure(&core, &location.path, command).await,
             Command::Serve => return server::serve(&core, &location.path).await,
-            Command::Completion { .. } => unreachable!(),
+            Command::Completion { .. } | Command::Shell { .. } => unreachable!(),
             #[cfg(target_os = "linux")]
             Command::ClipboardOwner => unreachable!(),
         };

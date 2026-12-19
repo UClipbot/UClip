@@ -57,7 +57,7 @@ fn picker(query: &str) -> PickerState {
         InputMode::Direct,
         query.into(),
         false,
-        true,
+        SelectAction::PrintId,
         None,
         None,
         (80, 8),
@@ -201,7 +201,7 @@ async fn fast_edits_and_paste_are_applied_before_confirm() {
     );
 
     let mut state = picker("");
-    state.print_id = false;
+    state.action = SelectAction::Copy;
     let events = [
         key(KeyCode::Char('中')),
         key_release(KeyCode::Char('中')),
@@ -277,17 +277,18 @@ async fn stale_pages_preview_and_confirmation_restore_the_original_record() {
     let mut state = picker("");
     state.load(&core).await.unwrap();
     let original = state.selected_item().unwrap().id.clone();
-    for (idx, (print, action)) in [
-        (false, KeyCode::PageDown),
-        (false, KeyCode::Tab),
-        (false, KeyCode::Enter),
-        (true, KeyCode::Enter),
+    for (idx, (action_mode, action)) in [
+        (SelectAction::Copy, KeyCode::PageDown),
+        (SelectAction::Copy, KeyCode::Tab),
+        (SelectAction::Copy, KeyCode::Enter),
+        (SelectAction::PrintId, KeyCode::Enter),
+        (SelectAction::PrintText, KeyCode::Enter),
     ]
     .into_iter()
     .enumerate()
     {
-        state.print_id = print;
-        core.create_text(format!("new clip {print} {action:?}"))
+        state.action = action_mode;
+        core.create_text(format!("new clip {action_mode:?} {action:?}"))
             .await
             .unwrap();
         let error = state.handle(&core, key(action)).await.unwrap_err();
@@ -422,7 +423,7 @@ async fn detail_preview_locates_first_search_match_within_bounds() {
     );
     let deep_id = core.create_text(deep_body.clone()).await.unwrap();
     let mut state = picker("deep_needle_token");
-    state.print_id = false;
+    state.action = SelectAction::Copy;
     state.load(&core).await.unwrap();
     state.toggle_detail(&core).await.unwrap();
     assert!(screen(&state).contains("DEEP_NEEDLE_TOKEN"));
@@ -575,10 +576,9 @@ fn chars(value: &str) -> impl Iterator<Item = Event> + '_ {
     value.chars().map(|c| key(KeyCode::Char(c)))
 }
 
-#[tokio::test]
-async fn vi_follows_the_library_unless_overridden_for_one_session() {
+#[test]
+fn vi_is_default_and_picker_flags_select_the_output() {
     use clap::Parser;
-    let (_dir, core) = open_temp_core().await;
     let args = |flags: &[&str]| {
         let cli = crate::Cli::parse_from(["uclip", "i"].into_iter().chain(flags.iter().copied()));
         let crate::Command::Interactive(args) = cli.command else {
@@ -586,32 +586,73 @@ async fn vi_follows_the_library_unless_overridden_for_one_session() {
         };
         args
     };
-    let setting = core.keyboard_bindings().await.unwrap();
-    assert!(matches!(
-        args(&[]).input_mode(&core).await.unwrap(),
-        InputMode::Direct
-    ));
-    assert!(matches!(
-        args(&["--vi"]).input_mode(&core).await.unwrap(),
-        InputMode::Normal(_)
-    ));
-    let saved = core
-        .update_key_bindings(uclip_core::UpdateKeyBindings {
-            bindings: setting.bindings,
-            vi_mode: Some(true),
-            expected_revision: setting.revision,
-        })
-        .await
-        .unwrap();
-    assert!(matches!(
-        args(&["--no-vi"]).input_mode(&core).await.unwrap(),
-        InputMode::Direct
-    ));
-    assert!(matches!(
-        args(&[]).input_mode(&core).await.unwrap(),
-        InputMode::Normal(_)
-    ));
-    assert_eq!(core.keyboard_bindings().await.unwrap(), saved);
+    assert!(matches!(args(&[]).input_mode(), InputMode::Normal(_)));
+    assert!(matches!(args(&["--vi"]).input_mode(), InputMode::Normal(_)));
+    assert!(matches!(args(&["--no-vi"]).input_mode(), InputMode::Direct));
+    assert_eq!(args(&[]).select_action(), SelectAction::Copy);
+    assert_eq!(args(&["--print-id"]).select_action(), SelectAction::PrintId);
+    assert_eq!(
+        args(&["--print-text"]).select_action(),
+        SelectAction::PrintText
+    );
+}
+
+#[tokio::test]
+async fn print_text_lists_only_text_preserves_full_text_and_labels() {
+    let (dir, core) = open_temp_core().await;
+    let body = "echo 'hi'\nsecond line\x1b[31m\n\n";
+    core.create_text(body.into()).await.unwrap();
+    let file = dir.path().join("doc.txt");
+    std::fs::write(&file, b"content").unwrap();
+    core.create_clip_version(
+        ClipPayload::Files(vec![file.to_str().unwrap().to_owned()]),
+        None,
+    )
+    .await
+    .unwrap();
+    core.create_clip_version(
+        ClipPayload::Image {
+            width: 2,
+            height: 2,
+            rgba: vec![0xff; 2 * 2 * 4],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut state = vi_picker("");
+    state.action = SelectAction::PrintText;
+    let revision = core.history_revision().await.unwrap();
+    state.load(&core).await.unwrap();
+    assert_eq!(state.page.as_ref().unwrap().total, 1);
+    assert_eq!(state.selected_item().unwrap().kind, ClipKind::Text);
+    assert!(!state.hints().contains("Copy") && !state.hints().contains("复制"));
+
+    state.handle(&core, key(KeyCode::Char('y'))).await.unwrap();
+    assert!(state.status().contains("y…"));
+    assert!(!state.status().contains("copy") && !state.status().contains("复制"));
+    state.handle(&core, key(KeyCode::Esc)).await.unwrap();
+
+    state.handle(&core, key(KeyCode::F(1))).await.unwrap();
+    assert!(screen(&state).contains(text(messages::HELP_PRINT_TEXT)));
+    assert!(!screen(&state).contains(text(messages::HELP_COPY)));
+    state.handle(&core, key(KeyCode::Esc)).await.unwrap();
+
+    let outcome = select(
+        &core,
+        &mut state,
+        chars("/echo").chain([key(KeyCode::Enter)]),
+    )
+    .await;
+    assert_eq!(outcome, Outcome::PrintText(body.into()));
+    let mut state = vi_picker("");
+    state.action = SelectAction::PrintText;
+    let events = chars("/echo").chain([key(KeyCode::Esc)]).chain(chars("yy"));
+    assert_eq!(select(&core, &mut state, events).await, outcome);
+    assert_eq!(core.history_revision().await.unwrap(), revision);
+    state.load(&core).await.unwrap();
+    assert!(state.selected_item().unwrap().last_used_at.is_none());
     core.shutdown().await.unwrap();
 }
 
@@ -707,7 +748,7 @@ async fn vi_navigation_scrolls_preview_and_yanks_the_selected_record() {
     let value = "line\n".repeat(20);
     let id = core.create_text(value.clone()).await.unwrap();
     let mut state = vi_picker("");
-    state.print_id = false;
+    state.action = SelectAction::Copy;
     state.load(&core).await.unwrap();
     for (event, position) in [
         (key(KeyCode::Char('l')), 5),

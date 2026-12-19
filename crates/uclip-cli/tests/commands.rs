@@ -816,6 +816,7 @@ fn interactive_help_alias_and_non_tty_errors_preserve_cli_contract() {
         let help = |args: &[&str]| String::from_utf8(successful(localized(args))).unwrap();
         let root_help = help(&["--help"]);
         assert!(root_help.contains("interactive") && root_help.contains(alias));
+        assert!(root_help.contains("shell"));
 
         let sub_help = help(&["interactive", "--help"]);
         assert_eq!(sub_help, help(&["i", "--help"]));
@@ -823,6 +824,7 @@ fn interactive_help_alias_and_non_tty_errors_preserve_cli_contract() {
             "--collection",
             "--regex",
             "--print-id",
+            "--print-text",
             "--vi",
             "--no-vi",
             "gg/G",
@@ -833,23 +835,95 @@ fn interactive_help_alias_and_non_tty_errors_preserve_cli_contract() {
             "Esc",
             "F1",
             "?",
+            "source <(command uclip shell zsh)",
         ] {
-            assert!(sub_help.contains(keyword));
+            assert!(sub_help.contains(keyword), "missing {keyword} in {lang}");
         }
-        let output = localized(&["i", "--print-id"]);
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains(diagnostic) && stderr.contains("uclip: invalid_input"));
-        let conflict = localized(&["i", "--vi", "--no-vi"]);
-        assert_eq!(conflict.status.code(), Some(2));
-        assert!(!String::from_utf8_lossy(&conflict.stderr).contains(diagnostic));
+        let shell_help = help(&["shell", "--help"]);
+        assert!(shell_help.contains("source <(command uclip shell zsh)"));
+        assert!(shell_help.contains("command uclip i"));
+
+        for flag in ["--print-id", "--print-text"] {
+            let output = localized(&["i", flag]);
+            assert_eq!(output.status.code(), Some(2));
+            assert!(output.stdout.is_empty());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains(diagnostic) && stderr.contains("uclip: invalid_input"));
+        }
+        for flags in [["--vi", "--no-vi"], ["--print-id", "--print-text"]] {
+            let conflict = localized(&["i", flags[0], flags[1]]);
+            assert_eq!(conflict.status.code(), Some(2));
+            assert!(!String::from_utf8_lossy(&conflict.stderr).contains(diagnostic));
+        }
     }
 
+    assert!(!successful(run(&library, &["shell", "zsh"], b"")).is_empty());
     for shell in ["bash", "zsh"] {
         let completion =
             String::from_utf8(successful(run(&library, &["completion", shell], b""))).unwrap();
         assert!(completion.contains("interactive"));
+        assert!(completion.contains("shell"));
+        assert!(completion.contains("print-text"));
     }
     assert!(!library.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn zsh_picker_returns_an_editable_line_without_executing_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let library = temp.path().join("profile");
+    let body = "  echo '中文' $(touch executed) \\n\n\n";
+    successful(run(&library, &["save"], body.as_bytes()));
+
+    // Run the generated integration and the real picker under Zsh's own PTY.
+    // Capture the next editable line before accepting any more input.
+    let probe = r#"
+        set -eu
+        zmodload zsh/zpty || exit 77
+        path=("$1" $path)
+        export TERM=xterm-256color
+        zpty -b picker zsh -f -i
+        trap 'zpty -d picker' EXIT
+        zpty -w picker 'stty rows 30 cols 100; setopt nounset; source <(command uclip shell zsh)'
+        zpty -w picker 'uclip i --print-text; print -r -- $? >raw-status'
+        zpty -w picker 'zle-line-init() { print -rn -- "$BUFFER" >buffer; BUFFER=""; : >done; }; zle -N zle-line-init; uclip i'
+        screen=''
+        until [[ -f done ]]; do
+            (( SECONDS < 10 )) || { print -ru2 -- "${(V)screen}"; exit 1; }
+            if zpty -r picker chunk; then
+                screen+=$chunk
+                if [[ $screen == *'Vi [NORMAL]'* ]]; then
+                    zpty -w -n picker $'\r'
+                    screen=''
+                fi
+            else
+                sleep 0.02
+            fi
+        done
+    "#;
+    let result = Command::new("zsh")
+        .args(["-f", "-c", probe, "zsh"])
+        .arg(Path::new(UCLIP).parent().unwrap())
+        .current_dir(temp.path())
+        .env("HOME", temp.path())
+        .env("UCLIP_DATA_DIR", &library)
+        .env("UCLIP_LANG", "en")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output();
+    match result {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Ok(out) if out.status.code() == Some(77) => return,
+        output => successful(output.unwrap()),
+    };
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("raw-status")).unwrap(),
+        "2\n"
+    );
+    assert!(!temp.path().join("executed").exists());
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("buffer")).unwrap(),
+        body
+    );
 }

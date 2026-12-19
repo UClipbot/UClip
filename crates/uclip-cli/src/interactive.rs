@@ -42,12 +42,21 @@ pub struct Args {
     collection: Option<String>,
     #[arg(long, help = text(messages::REGEX))]
     regex: bool,
-    #[arg(long, help = text(messages::PRINT_ID))]
+    #[arg(long, conflicts_with = "print_text", help = text(messages::PRINT_ID))]
     print_id: bool,
+    #[arg(long, help = text(messages::PRINT_TEXT))]
+    print_text: bool,
     #[arg(long, conflicts_with = "no_vi", help = text(messages::INTERACTIVE_VI))]
     vi: bool,
     #[arg(long, help = text(messages::INTERACTIVE_NO_VI))]
     no_vi: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectAction {
+    Copy,
+    PrintId,
+    PrintText,
 }
 
 enum InputMode {
@@ -57,25 +66,40 @@ enum InputMode {
 }
 
 impl Args {
-    async fn input_mode(&self, core: &CoreService) -> Result<InputMode, AppError> {
-        if self.vi || (!self.no_vi && core.keyboard_bindings().await?.vi_mode) {
-            Ok(InputMode::Normal(ViKeys::default()))
+    fn input_mode(&self) -> InputMode {
+        if self.no_vi {
+            InputMode::Direct
         } else {
-            Ok(InputMode::Direct)
+            InputMode::Normal(ViKeys::default())
+        }
+    }
+
+    fn select_action(&self) -> SelectAction {
+        if self.print_id {
+            SelectAction::PrintId
+        } else if self.print_text {
+            SelectAction::PrintText
+        } else {
+            SelectAction::Copy
         }
     }
 }
 
-pub fn ensure_terminal() -> Result<(), AppError> {
+pub fn ensure_terminal(args: &Args) -> Result<(), AppError> {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         i18n::notice(messages::INTERACTIVE_TTY_REQUIRED);
+        return Err(crate::invalid());
+    }
+    if args.print_text && io::stdout().is_terminal() {
+        i18n::notice(messages::INTERACTIVE_PRINT_TEXT_REDIRECT_REQUIRED);
         return Err(crate::invalid());
     }
     Ok(())
 }
 
 pub async fn run(core: &CoreService, args: Args) -> Result<(), AppError> {
-    let mode = args.input_mode(core).await?;
+    let mode = args.input_mode();
+    let action = args.select_action();
     let collection_label = args.collection.as_deref().map(sanitize_single_line);
     let collection_id = history::collection_id(core, args.collection).await?;
     let initial_size = terminal_size();
@@ -86,7 +110,7 @@ pub async fn run(core: &CoreService, args: Args) -> Result<(), AppError> {
             mode,
             args.query.unwrap_or_default(),
             args.regex,
-            args.print_id,
+            action,
             collection_id,
             collection_label,
             initial_size,
@@ -101,6 +125,7 @@ pub async fn run(core: &CoreService, args: Args) -> Result<(), AppError> {
     match outcome {
         Outcome::Cancel => Ok(()),
         Outcome::PrintId(id) => history::output(id.as_bytes(), true),
+        Outcome::PrintText(text) => history::output(text.as_bytes(), false),
         Outcome::Copy { id, payload } => history::publish_record(core, id, payload).await,
     }
 }
@@ -160,6 +185,7 @@ impl EventSource for CrosstermEvents {
 enum Outcome {
     Cancel,
     PrintId(String),
+    PrintText(String),
     Copy { id: String, payload: ClipPayload },
 }
 
@@ -195,7 +221,7 @@ struct PickerState {
     query: String,
     cursor: usize, // byte offset, always on a UTF-8 boundary
     regex: bool,
-    print_id: bool,
+    action: SelectAction,
     collection_id: Option<String>,
     collection_label: Option<String>,
     size: (u16, u16),
@@ -213,7 +239,7 @@ impl PickerState {
         mode: InputMode,
         query: String,
         regex: bool,
-        print_id: bool,
+        action: SelectAction,
         collection_id: Option<String>,
         collection_label: Option<String>,
         size: (u16, u16),
@@ -223,7 +249,7 @@ impl PickerState {
             cursor: query.len(),
             query,
             regex,
-            print_id,
+            action,
             collection_id,
             collection_label,
             size,
@@ -257,7 +283,8 @@ impl PickerState {
         HistoryQuery {
             query: self.query.clone(),
             regex: self.regex,
-            kind: (!self.query.is_empty()).then_some(ClipKind::Text),
+            kind: (self.action == SelectAction::PrintText || !self.query.is_empty())
+                .then_some(ClipKind::Text),
             pinned_only: false,
             collection_id: self.collection_id.clone(),
             offset,
@@ -429,7 +456,7 @@ impl PickerState {
             return Ok(None);
         };
         let id = item.id.clone();
-        if self.print_id {
+        if self.action == SelectAction::PrintId {
             verify_revision(core, page).await?;
             return Ok(Some(Outcome::PrintId(id)));
         }
@@ -441,6 +468,12 @@ impl PickerState {
                 Vec::new(),
             )
             .await?;
+        if self.action == SelectAction::PrintText {
+            let ClipPayload::Text(text) = payload else {
+                return Err(AppError::new(ErrorCode::Conflict));
+            };
+            return Ok(Some(Outcome::PrintText(text)));
+        }
         Ok(Some(Outcome::Copy { id, payload }))
     }
 }
@@ -512,7 +545,7 @@ impl PickerState {
         self.clear_vi_prefix();
         self.help = Some(TextView::help(
             &self.mode,
-            self.print_id,
+            self.action,
             self.size.0,
             self.page_size(),
         ));
@@ -704,11 +737,10 @@ impl PickerState {
                     step = (step / 2).max(1);
                 }
             },
+            // In the shell, Enter accepts the current match directly. No match keeps search open.
             InputMode::Search
-                if matches!(
-                    code,
-                    KeyCode::Enter | KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab
-                ) =>
+                if matches!(code, KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab)
+                    || (code == KeyCode::Enter && self.action != SelectAction::PrintText) =>
             {
                 self.mode = InputMode::Normal(ViKeys::default());
                 if matches!(code, KeyCode::Enter | KeyCode::Esc) {

@@ -14,6 +14,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{
     history, i18n, messages, text, ClipKind, ClipPayload, HistoryItem, InputMode, PickerState,
+    SelectAction,
 };
 
 const MAX_DETAIL_BYTES: usize = 128 * 1024;
@@ -135,18 +136,27 @@ pub(super) struct TextView {
 }
 
 impl TextView {
-    pub(super) fn help(mode: &InputMode, print_id: bool, cols: u16, height: u32) -> Self {
+    pub(super) fn help(mode: &InputMode, action: SelectAction, cols: u16, height: u32) -> Self {
         let (select, shortcuts) = match mode {
             InputMode::Direct => ("Enter", messages::HELP_DIRECT),
             _ => ("yy, Enter", messages::HELP_VI),
         };
-        let action = if print_id {
-            messages::HELP_PRINT
-        } else {
-            messages::HELP_COPY
+        let label = match action {
+            SelectAction::Copy => messages::HELP_COPY,
+            SelectAction::PrintId => messages::HELP_PRINT,
+            SelectAction::PrintText => messages::HELP_PRINT_TEXT,
         };
-        let mut content = format!("{select:15}{}", text(action));
-        for &(keys, label) in shortcuts.iter().chain(messages::HELP_EDIT) {
+        let mut content = format!("{select:15}{}", text(label));
+        let search_enter = match (mode, action) {
+            (InputMode::Direct, _) => None,
+            (_, SelectAction::PrintText) => Some(("Enter", messages::HELP_PRINT_TEXT)),
+            _ => Some(("Enter", messages::HELP_KEEP_QUERY)),
+        };
+        for &(keys, label) in shortcuts
+            .iter()
+            .chain(&search_enter)
+            .chain(messages::HELP_EDIT)
+        {
             if keys.is_empty() {
                 content.push_str("\n\n");
             } else {
@@ -430,10 +440,11 @@ impl PickerState {
             }
         };
         if let Some(pending) = self.pending_vi_key() {
-            let tag = match (pending, self.print_id) {
+            let tag = match (pending, self.action) {
                 ('g', _) => text(messages::VI_PENDING_G),
-                (_, false) => text(messages::VI_PENDING_Y_COPY),
-                (_, true) => text(messages::VI_PENDING_Y_PRINT),
+                (_, SelectAction::Copy) => text(messages::VI_PENDING_Y_COPY),
+                (_, SelectAction::PrintId) => text(messages::VI_PENDING_Y_PRINT),
+                (_, SelectAction::PrintText) => text(messages::VI_PENDING_Y_TEXT),
             };
             format!("{tag}  |  {base}")
         } else {
@@ -445,22 +456,42 @@ impl PickerState {
         let raw = if self.help.is_some() {
             messages::INTERACTIVE_HELP_HINT
         } else {
-            match (&self.mode, self.detail.is_some(), self.print_id) {
+            match (&self.mode, self.detail.is_some(), self.action) {
+                (InputMode::Search, _, SelectAction::PrintText) => messages::VI_SEARCH_TEXT_HINT,
                 (InputMode::Search, _, _) => messages::VI_SEARCH_HINT,
-                (InputMode::Normal(_), true, false) => messages::VI_PREVIEW_COPY,
-                (InputMode::Normal(_), true, true) => messages::VI_PREVIEW_PRINT,
-                (InputMode::Normal(_), false, false) if self.size.0 < 50 => {
+                (InputMode::Normal(_), true, SelectAction::Copy) => messages::VI_PREVIEW_COPY,
+                (InputMode::Normal(_), true, SelectAction::PrintId) => messages::VI_PREVIEW_PRINT,
+                (InputMode::Normal(_), true, SelectAction::PrintText) => messages::VI_PREVIEW_TEXT,
+                (InputMode::Normal(_), false, SelectAction::Copy) if self.size.0 < 50 => {
                     messages::VI_COMPACT_COPY
                 }
-                (InputMode::Normal(_), false, true) if self.size.0 < 50 => {
+                (InputMode::Normal(_), false, SelectAction::PrintId) if self.size.0 < 50 => {
                     messages::VI_COMPACT_PRINT
                 }
-                (InputMode::Normal(_), false, false) => messages::VI_NORMAL_COPY,
-                (InputMode::Normal(_), false, true) => messages::VI_NORMAL_PRINT,
-                (InputMode::Direct, false, false) => messages::INTERACTIVE_HINTS_LIST_COPY,
-                (InputMode::Direct, false, true) => messages::INTERACTIVE_HINTS_LIST_PRINT,
-                (InputMode::Direct, true, false) => messages::INTERACTIVE_HINTS_DETAIL_COPY,
-                (InputMode::Direct, true, true) => messages::INTERACTIVE_HINTS_DETAIL_PRINT,
+                (InputMode::Normal(_), false, SelectAction::PrintText) if self.size.0 < 50 => {
+                    messages::VI_COMPACT_TEXT
+                }
+                (InputMode::Normal(_), false, SelectAction::Copy) => messages::VI_NORMAL_COPY,
+                (InputMode::Normal(_), false, SelectAction::PrintId) => messages::VI_NORMAL_PRINT,
+                (InputMode::Normal(_), false, SelectAction::PrintText) => messages::VI_NORMAL_TEXT,
+                (InputMode::Direct, false, SelectAction::Copy) => {
+                    messages::INTERACTIVE_HINTS_LIST_COPY
+                }
+                (InputMode::Direct, false, SelectAction::PrintId) => {
+                    messages::INTERACTIVE_HINTS_LIST_PRINT
+                }
+                (InputMode::Direct, false, SelectAction::PrintText) => {
+                    messages::INTERACTIVE_HINTS_LIST_TEXT
+                }
+                (InputMode::Direct, true, SelectAction::Copy) => {
+                    messages::INTERACTIVE_HINTS_DETAIL_COPY
+                }
+                (InputMode::Direct, true, SelectAction::PrintId) => {
+                    messages::INTERACTIVE_HINTS_DETAIL_PRINT
+                }
+                (InputMode::Direct, true, SelectAction::PrintText) => {
+                    messages::INTERACTIVE_HINTS_DETAIL_TEXT
+                }
             }
         };
         fit_hints(text(raw), usize::from(self.size.0))
@@ -634,6 +665,11 @@ mod tests {
                 &["输出 ID", "预览", "退出", "帮助"],
             ),
             (
+                messages::INTERACTIVE_HINTS_LIST_TEXT,
+                &["Text", "Preview", "Quit", "Help"],
+                &["选文本", "预览", "退出", "帮助"],
+            ),
+            (
                 messages::INTERACTIVE_HINTS_DETAIL_COPY,
                 &["Copy", "Back", "Quit", "Help"],
                 &["复制", "返回", "退出", "帮助"],
@@ -642,6 +678,11 @@ mod tests {
                 messages::INTERACTIVE_HINTS_DETAIL_PRINT,
                 &["ID", "Back", "Quit", "Help"],
                 &["输出 ID", "返回", "退出", "帮助"],
+            ),
+            (
+                messages::INTERACTIVE_HINTS_DETAIL_TEXT,
+                &["Text", "Back", "Quit", "Help"],
+                &["选文本", "返回", "退出", "帮助"],
             ),
             (
                 messages::VI_COMPACT_COPY,
@@ -654,6 +695,11 @@ mod tests {
                 &["输出 ID", "/ 搜索", "预览", "退出", "帮助"],
             ),
             (
+                messages::VI_COMPACT_TEXT,
+                &["Text", "/ Search", "Preview", "Quit", "Help"],
+                &["选文本", "/ 搜索", "预览", "退出", "帮助"],
+            ),
+            (
                 messages::VI_NORMAL_COPY,
                 &["Copy", "Preview", "Quit", "Help"],
                 &["复制", "预览", "退出", "帮助"],
@@ -664,6 +710,11 @@ mod tests {
                 &["输出 ID", "预览", "退出", "帮助"],
             ),
             (
+                messages::VI_NORMAL_TEXT,
+                &["Text", "Preview", "Quit", "Help"],
+                &["选文本", "预览", "退出", "帮助"],
+            ),
+            (
                 messages::VI_PREVIEW_COPY,
                 &["Copy", "Back", "Quit", "Help"],
                 &["复制", "返回", "退出", "帮助"],
@@ -672,6 +723,16 @@ mod tests {
                 messages::VI_PREVIEW_PRINT,
                 &["ID", "Back", "Quit", "Help"],
                 &["输出 ID", "返回", "退出", "帮助"],
+            ),
+            (
+                messages::VI_PREVIEW_TEXT,
+                &["Text", "Back", "Quit", "Help"],
+                &["选文本", "返回", "退出", "帮助"],
+            ),
+            (
+                messages::VI_SEARCH_TEXT_HINT,
+                &["Select", "List", "Quit", "Help"],
+                &["选中", "返回", "退出", "帮助"],
             ),
             (
                 messages::VI_SEARCH_HINT,
