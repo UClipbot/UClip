@@ -72,6 +72,8 @@ fn parse_tags(value: &str) -> Result<Vec<String>, AppError> {
 const ACTIVE: &str =
     "FROM image_insights i JOIN clips c ON c.id=i.id AND c.fingerprint=i.fingerprint
     WHERE c.deleted=0 AND c.kind='image'";
+const MAX_RECENT_AI_SEARCHES: i64 = 12;
+const MAX_AI_SEARCH_BYTES: usize = 64 * 1024;
 
 impl CoreService {
     pub async fn image_insight(&self, id: String) -> Result<Option<ImageInsight>, AppError> {
@@ -143,17 +145,109 @@ impl CoreService {
         .await
     }
 
+    pub async fn remember_ai_search(&self, filters: String) -> Result<i64, AppError> {
+        if filters.trim().is_empty()
+            || filters.len() > MAX_AI_SEARCH_BYTES
+            || filters.contains('\0')
+        {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        self.operation(move |storage| {
+            let tx = storage.connection.transaction()?;
+            let id: i64 = tx.query_row(
+                "INSERT INTO ai_searches(filters,touched)
+                 VALUES(?1,COALESCE((SELECT MAX(touched) FROM ai_searches),0)+1)
+                 ON CONFLICT(filters) DO UPDATE SET touched=excluded.touched
+                 RETURNING id",
+                [&filters],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "DELETE FROM ai_searches WHERE id NOT IN
+                 (SELECT id FROM ai_searches ORDER BY touched DESC,id DESC LIMIT ?1)",
+                [MAX_RECENT_AI_SEARCHES],
+            )?;
+            tx.commit()?;
+            Ok(id)
+        })
+        .await
+    }
+
+    pub async fn recent_ai_searches(&self) -> Result<Vec<(i64, String)>, AppError> {
+        self.history_read_only(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT id,filters FROM ai_searches ORDER BY touched DESC,id DESC LIMIT ?1",
+            )?;
+            let mut rows = statement.query([MAX_RECENT_AI_SEARCHES])?;
+            let mut searches = Vec::new();
+            while let Some(row) = rows.next()? {
+                searches.push((row.get(0)?, row.get(1)?));
+            }
+            Ok(searches)
+        })
+        .await
+    }
+
+    pub async fn clear_ai_searches(&self) -> Result<(), AppError> {
+        self.operation(|storage| {
+            storage.connection.execute("DELETE FROM ai_searches", [])?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn checked_images(&self, search_id: i64) -> Result<HashSet<String>, AppError> {
+        self.history_read_only(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT ch.clip_id
+                 FROM ai_image_checks ch
+                 JOIN image_insights i ON i.id=ch.clip_id
+                 JOIN clips c ON c.id=i.id AND c.fingerprint=i.fingerprint
+                 WHERE ch.search_id=?1 AND c.deleted=0 AND c.kind='image'",
+            )?;
+            let mut rows = statement.query([search_id])?;
+            let mut ids = HashSet::new();
+            while let Some(row) = rows.next()? {
+                ids.insert(row.get(0)?);
+            }
+            Ok(ids)
+        })
+        .await
+    }
+
     /// Return the merged records so a combined search sees the same evidence
     /// now and on a later lookup, even when OCR improves across scans.
     pub async fn save_image_insights(
         &self,
         items: Vec<(ClipVersion, ImageInsight)>,
     ) -> Result<Vec<(String, ImageInsight)>, AppError> {
+        self.save_scanned_images(items, None).await
+    }
+
+    pub async fn save_scanned_images(
+        &self,
+        items: Vec<(ClipVersion, ImageInsight)>,
+        search_id: Option<i64>,
+    ) -> Result<Vec<(String, ImageInsight)>, AppError> {
         self.operation(move |storage| {
             let tx = storage.connection.transaction()?;
+            let active_search = match search_id {
+                Some(id) => tx
+                    .query_row("SELECT 1 FROM ai_searches WHERE id=?1", [id], |_| Ok(()))
+                    .optional()?
+                    .map(|()| id),
+                None => None,
+            };
             let mut saved = Vec::with_capacity(items.len());
             for (clip, insight) in items {
-                saved.push(save_one(&tx, clip, insight)?);
+                let (id, insight) = save_one(&tx, clip, insight)?;
+                if let Some(search_id) = active_search {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO ai_image_checks(search_id,clip_id) VALUES(?1,?2)",
+                        params![search_id, id],
+                    )?;
+                }
+                saved.push((id, insight));
             }
             tx.commit()?;
             Ok(saved)
@@ -219,9 +313,14 @@ fn save_one(
     let tags =
         serde_json::to_string(&insight.tags).map_err(|_| AppError::new(ErrorCode::Storage))?;
     let changed = tx.execute(
-        "INSERT OR REPLACE INTO image_insights(id,fingerprint,description,visible_text,tags)
+        "INSERT INTO image_insights(id,fingerprint,description,visible_text,tags)
          SELECT id,fingerprint,?3,?4,?5 FROM clips
-         WHERE id=?1 AND revision=?2 AND kind='image' AND deleted=0",
+         WHERE id=?1 AND revision=?2 AND kind='image' AND deleted=0
+         ON CONFLICT(id) DO UPDATE SET
+             fingerprint=excluded.fingerprint,
+             description=excluded.description,
+             visible_text=excluded.visible_text,
+             tags=excluded.tags",
         params![
             clip.id,
             clip.expected_revision,
@@ -359,6 +458,209 @@ mod tests {
                 .get::<_, u32>(0))
                 .unwrap(),
             0
+        );
+    }
+
+    async fn capture_image(db: &CoreService, pixel: u8) -> String {
+        db.capture(ClipPayload::Image {
+            width: 1,
+            height: 1,
+            rgba: vec![pixel, 2, 3, 255],
+        })
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn recent_ai_searches_dedup_evict_survive_restart_and_clear_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("searches.db");
+        let db = CoreService::open(path.clone()).await.unwrap();
+        for bad in ["", "   ", "\0", &"x".repeat(MAX_AI_SEARCH_BYTES + 1)] {
+            assert_eq!(
+                db.remember_ai_search(bad.into()).await.unwrap_err().code,
+                ErrorCode::InvalidInput
+            );
+        }
+        let img_hit = capture_image(&db, 1).await;
+        let img_miss = capture_image(&db, 2).await;
+        let revision = db.history_revision().await.unwrap();
+
+        let mut ids = Vec::new();
+        for i in 0..12 {
+            ids.push(
+                db.remember_ai_search(format!(r#"{{"i":{i}}}"#))
+                    .await
+                    .unwrap(),
+            );
+        }
+        db.save_scanned_images(
+            vec![
+                entry(&img_hit, "0", "cat", "meow"),
+                (
+                    ClipVersion {
+                        id: img_miss.clone(),
+                        expected_revision: "0".into(),
+                    },
+                    ImageInsight {
+                        description: String::new(),
+                        visible_text: String::new(),
+                        tags: Vec::new(),
+                    },
+                ),
+            ],
+            Some(ids[0]),
+        )
+        .await
+        .unwrap();
+        // Touching the oldest keeps its id and check marks, then adding #12 evicts ids[1].
+        assert_eq!(
+            db.remember_ai_search(r#"{"i":0}"#.into()).await.unwrap(),
+            ids[0]
+        );
+        db.save_scanned_images(vec![entry(&img_hit, "0", "desk", "")], Some(ids[1]))
+            .await
+            .unwrap();
+        let newest = db.remember_ai_search(r#"{"i":12}"#.into()).await.unwrap();
+        let recent = db.recent_ai_searches().await.unwrap();
+        assert_eq!(recent.len(), 12);
+        assert_eq!(recent[0], (newest, r#"{"i":12}"#.into()));
+        assert_eq!(recent[1], (ids[0], r#"{"i":0}"#.into()));
+        assert!(!recent.iter().any(|(id, _)| *id == ids[1]));
+        // Updating image_insights via ids[1] must not have wiped ids[0]'s check marks.
+        assert_eq!(
+            db.checked_images(ids[0]).await.unwrap(),
+            HashSet::from([img_hit.clone(), img_miss.clone()])
+        );
+        assert!(db.checked_images(ids[1]).await.unwrap().is_empty());
+        // Scanning against an evicted search saves insights without resurrecting the search.
+        db.save_scanned_images(vec![entry(&img_miss, "0", "plain", "")], Some(ids[1]))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.image_matches(object("plain")).await.unwrap(),
+            HashSet::from([img_miss.clone()])
+        );
+        assert!(db.checked_images(ids[1]).await.unwrap().is_empty());
+        assert_eq!(db.recent_ai_searches().await.unwrap(), recent);
+        assert_eq!(db.history_revision().await.unwrap(), revision);
+
+        // Survives restart.
+        db.shutdown().await.unwrap();
+        let db = CoreService::open(path.clone()).await.unwrap();
+        assert_eq!(db.recent_ai_searches().await.unwrap(), recent);
+        assert_eq!(
+            db.checked_images(ids[0]).await.unwrap(),
+            HashSet::from([img_hit.clone(), img_miss.clone()])
+        );
+
+        // Clearing searches drops checks, keeps standalone insights, and does not reuse ids.
+        db.clear_ai_searches().await.unwrap();
+        assert!(db.recent_ai_searches().await.unwrap().is_empty());
+        assert!(db.checked_images(ids[0]).await.unwrap().is_empty());
+        assert!(db.image_insight(img_hit.clone()).await.unwrap().is_some());
+        let recreated = db.remember_ai_search(r#"{"i":0}"#.into()).await.unwrap();
+        assert!(recreated > newest);
+        db.save_scanned_images(vec![entry(&img_hit, "0", "after", "")], Some(ids[0]))
+            .await
+            .unwrap();
+        assert_eq!(db.recent_ai_searches().await.unwrap().len(), 1);
+        assert_eq!(
+            db.image_matches(object("after")).await.unwrap(),
+            HashSet::from([img_hit])
+        );
+    }
+
+    #[tokio::test]
+    async fn ai_image_checks_invalidate_with_insights_and_migrate_from_v29() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalidate.db");
+        let db = CoreService::open(path.clone()).await.unwrap();
+        let cleared_img = capture_image(&db, 10).await;
+        let deleted_img = capture_image(&db, 20).await;
+        let mutated_img = capture_image(&db, 30).await;
+        db.save_image_insights(vec![entry(&cleared_img, "0", "keep", "")])
+            .await
+            .unwrap();
+        db.shutdown().await.unwrap();
+
+        // Simulate opening a v29 database and verify transactional migration to v30.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE ai_image_checks; DROP TABLE ai_searches; PRAGMA user_version = 29;",
+            )
+            .unwrap();
+        }
+        let db = CoreService::open(path.clone()).await.unwrap();
+        assert!(db
+            .image_insight(cleared_img.clone())
+            .await
+            .unwrap()
+            .is_some());
+
+        let search_id = db
+            .remember_ai_search(r#"{"object":"cat"}"#.into())
+            .await
+            .unwrap();
+        db.save_scanned_images(
+            vec![
+                entry(&cleared_img, "0", "cat", ""),
+                entry(&deleted_img, "0", "cat", ""),
+                entry(&mutated_img, "0", "cat", ""),
+            ],
+            Some(search_id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.checked_images(search_id).await.unwrap().len(), 3);
+
+        // Clearing an image insight cascades to its check mark.
+        db.clear_image_insight(cleared_img.clone()).await.unwrap();
+        assert!(!db
+            .checked_images(search_id)
+            .await
+            .unwrap()
+            .contains(&cleared_img));
+
+        // Soft-deleting hides immediately; purging removes cascaded rows.
+        db.delete_clip(deleted_img.clone()).await.unwrap();
+        assert!(!db
+            .checked_images(search_id)
+            .await
+            .unwrap()
+            .contains(&deleted_img));
+        db.purge_trash(PurgeTrash::All(EmptyTrash {
+            expected_revision: db.history_revision().await.unwrap(),
+        }))
+        .await
+        .unwrap();
+
+        // Changing clip fingerprint invalidates insight and cascades to check mark.
+        db.shutdown().await.unwrap();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.pragma_update(None, "foreign_keys", true).unwrap();
+            conn.execute(
+                "UPDATE clips SET fingerprint=?1 WHERE id=?2",
+                params![vec![9u8; 32], mutated_img],
+            )
+            .unwrap();
+            let checks: u32 = conn
+                .query_row("SELECT count(*) FROM ai_image_checks", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(checks, 0);
+            let version: u32 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, crate::SCHEMA_VERSION);
+        }
+        let db = CoreService::open(path).await.unwrap();
+        assert!(db.checked_images(search_id).await.unwrap().is_empty());
+        assert_eq!(
+            db.recent_ai_searches().await.unwrap(),
+            vec![(search_id, r#"{"object":"cat"}"#.into())]
         );
     }
 }

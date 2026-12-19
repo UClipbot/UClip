@@ -14,34 +14,47 @@ export function ImageScanOffer({
   onConfirm: (count: number) => void;
   onSkip: () => void;
 }) {
-  const sizes = [...new Set([12, 48, offer.remaining].filter((n) => n <= offer.remaining))];
-  const [count, setCount] = useState(sizes[0]!);
+  const remaining = Math.max(0, offer.remaining);
+  const total = Math.max(offer.total, remaining);
+  const checked = total - remaining;
+  const sizes = [...new Set([12, 48, remaining].filter((n) => n > 0 && n <= remaining))];
+  const [count, setCount] = useState(sizes[0] ?? remaining);
+  const selected = sizes.includes(count) ? count : (sizes[0] ?? remaining);
+  const nextStart = checked + 1;
+  const nextEnd = checked + selected;
   return (
     <div className="ai-scan" data-testid="ai-image-scan">
-      <strong>{t('ai_scan_more', { 0: offer.remaining })}</strong>
+      <strong>{t('ai_scan_more', { 0: checked, 1: total, 2: remaining })}</strong>
       <p>{t('ai_scan_notice', { 0: destination })}</p>
       {sizes.length > 1 && (
         <select
           className="ai-chip"
           aria-label={t('ai_scan_scope')}
-          value={count}
+          value={selected}
           onChange={(event) => setCount(Number(event.target.value))}
         >
           {sizes.map((n) => (
             <option key={n} value={n}>
-              {t(n === offer.remaining ? 'ai_scan_all' : 'ai_scan_first', { 0: n })}
+              {t(n === remaining ? 'ai_scan_all' : 'ai_scan_next', { 0: n })}
             </option>
           ))}
         </select>
+      )}
+      {selected > 0 && (
+        <p>
+          {nextStart === nextEnd
+            ? t('ai_scan_range_single', { 0: nextStart, 1: total })
+            : t('ai_scan_range', { 0: nextStart, 1: nextEnd, 2: total })}
+        </p>
       )}
       <div className="ai-result-actions">
         <button
           className="primary-button ai-result-btn"
           type="button"
           data-testid="ai-scan-confirm"
-          onClick={() => onConfirm(count)}
+          onClick={() => onConfirm(selected)}
         >
-          {t('ai_scan_confirm', { 0: count })}
+          {t(selected === 1 ? 'ai_scan_confirm_one' : 'ai_scan_confirm', { 0: selected })}
         </button>
         <button
           className="secondary-button ai-result-btn"

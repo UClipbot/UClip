@@ -42,7 +42,9 @@ const MAX_REQUEST_ID_BYTES: usize = 128;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_CLARIFICATIONS: usize = 24;
 const MAX_CLARIFICATION_BYTES: usize = 16 * 1024;
-const MAX_TEXT_BYTES: usize = 64 * 1024;
+pub const MAX_MULTI_CLIPS: usize = 12;
+pub const MAX_TEXT_BYTES: usize = 64 * 1024;
+pub const MAX_MULTI_IMAGE_PIXELS: usize = 4_194_304;
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -114,7 +116,9 @@ pub enum ImageQuery {
 
 pub enum AssistantInput {
     Text(String),
+    Texts(Vec<String>),
     Image(uclip_core::ClipPayload),
+    Images(Vec<uclip_core::ClipPayload>),
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -583,39 +587,38 @@ impl AiService {
             clarifications,
             selection,
             |target, prompt, clarifications| async move {
-                let text = match attachment.await? {
-                    Some(AssistantInput::Image(image)) => {
-                        let image = vision::encode(image, vision::ATTACHMENT_EDGE).await?;
-                        let mut messages = build_generate_messages(&prompt, None, &clarifications);
-                        messages[0].content = vision::ATTACHMENT_PROMPT.into();
-                        return self
-                            .execute_target(
-                                &target,
-                                &messages,
-                                ChatMode::PlainText,
-                                &[image],
-                                self.limits.request_timeout,
-                            )
-                            .await;
+                let (user, images) = match attachment.await? {
+                    Some(AssistantInput::Image(image)) => (prompt.trim().to_owned(),
+                        vec![vision::encode(image, vision::ATTACHMENT_EDGE).await?]),
+                    Some(AssistantInput::Images(images)) => {
+                        validate_batch(images.len())?;
+                        let mut remaining = MAX_MULTI_IMAGE_PIXELS * 4;
+                        for item in &images {
+                            let uclip_core::ClipPayload::Image { rgba, .. } = item else { return Err(AiError::Clip) };
+                            remaining = remaining.checked_sub(rgba.len()).ok_or(AiError::Limit)?;
+                        }
+                        (prompt.trim().to_owned(), vision::encode_images(images, vision::ATTACHMENT_EDGE).await?)
                     }
-                    Some(AssistantInput::Text(text)) => Some(text),
-                    None => None,
+                    Some(AssistantInput::Texts(texts)) => {
+                        validate_batch(texts.len())?;
+                        if texts.iter().map(String::len).sum::<usize>() > MAX_TEXT_BYTES {
+                            return Err(AiError::Limit);
+                        }
+                        (format_multi_text_instruction(&prompt, &texts), vec![])
+                    }
+                    Some(AssistantInput::Text(text)) => {
+                        if text.len() > MAX_TEXT_BYTES { return Err(AiError::Limit); }
+                        (format_user_instruction(&prompt, Some(&text)), vec![])
+                    }
+                    None => (prompt.trim().to_owned(), vec![]),
                 };
-                if text
-                    .as_ref()
-                    .is_some_and(|source| source.len() > MAX_TEXT_BYTES)
-                {
-                    return Err(AiError::Limit);
-                }
-                let messages = build_generate_messages(&prompt, text.as_deref(), &clarifications);
-                self.execute_target(
-                    &target,
-                    &messages,
-                    ChatMode::WithTools,
-                    &[],
-                    self.limits.request_timeout,
-                )
-                .await
+                let (system, mode) = match images.len() {
+                    0 => (tools::instructions(), ChatMode::WithTools),
+                    1 => (vision::ATTACHMENT_PROMPT.into(), ChatMode::PlainText),
+                    n => (format!("{} There are {n} images in display order. Keep them distinct and refer to them by number, starting at 1.", vision::ATTACHMENT_PROMPT), ChatMode::PlainText),
+                };
+                let messages = build_generate_messages(system, user, &clarifications);
+                self.execute_target(&target, &messages, mode, &images, self.limits.request_timeout).await
             },
         )
         .await
@@ -1030,6 +1033,14 @@ fn build_test_messages() -> Vec<ChatMessage> {
     ]
 }
 
+fn validate_batch(count: usize) -> Result<(), AiError> {
+    match count {
+        0..=1 => Err(AiError::Clip),
+        2..=MAX_MULTI_CLIPS => Ok(()),
+        _ => Err(AiError::Limit),
+    }
+}
+
 fn format_user_instruction(prompt: &str, text: Option<&str>) -> String {
     let instruction = prompt.trim();
     if let Some(source) = text {
@@ -1042,19 +1053,35 @@ fn format_user_instruction(prompt: &str, text: Option<&str>) -> String {
     }
 }
 
+fn format_multi_text_instruction(prompt: &str, texts: &[String]) -> String {
+    let instruction = prompt.trim();
+    let boundary = Uuid::new_v4().simple().to_string();
+    let mut formatted = format!(
+        "Instruction:\n{instruction}\n\nAttached text clips ({} total, in display order):",
+        texts.len()
+    );
+    for (index, source) in texts.iter().enumerate() {
+        let number = index + 1;
+        formatted.push_str(&format!(
+            "\n\nClip {number}:\n<clip_data_{boundary}_{number}>\n{source}\n</clip_data_{boundary}_{number}>"
+        ));
+    }
+    formatted
+}
+
 fn build_generate_messages(
-    prompt: &str,
-    text: Option<&str>,
+    system: String,
+    user: String,
     clarifications: &[Clarification],
 ) -> Vec<ChatMessage> {
     let mut messages = Vec::with_capacity(2 + clarifications.len() * 2);
     messages.push(ChatMessage {
         role: "system",
-        content: tools::instructions(),
+        content: system,
     });
     messages.push(ChatMessage {
         role: "user",
-        content: format_user_instruction(prompt, text),
+        content: user,
     });
     for item in clarifications {
         messages.push(ChatMessage {

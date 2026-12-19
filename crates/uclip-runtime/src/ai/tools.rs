@@ -320,6 +320,25 @@ pub(super) fn parse_call(calls: &Value) -> Result<Reply, AiError> {
 }
 
 impl Filters {
+    /// Retain only search arguments. Local match IDs, chat content and approvals never enter this key.
+    pub fn search_key(&self) -> Result<String, AiError> {
+        let mut value = serde_json::to_value(self).map_err(|_| AiError::Storage)?;
+        value
+            .as_object_mut()
+            .ok_or(AiError::Storage)?
+            .retain(|_, v| !v.is_null());
+        Ok(value.to_string())
+    }
+
+    pub fn from_search_key(key: &str) -> Result<Self, AiError> {
+        let call = json!([{"function":{"name":"search_history","arguments":key}}]);
+        let Reply::Search(filters) = parse_call(&call)? else {
+            return Err(AiError::Response);
+        };
+        filters.history_filter()?;
+        Ok(filters)
+    }
+
     pub(super) fn image_query(query: super::ImageQuery, term: &str) -> Result<Self, AiError> {
         if term.len() > 1024 {
             return Err(AiError::Limit);

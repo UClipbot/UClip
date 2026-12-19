@@ -10,11 +10,12 @@ use std::{
 use tauri::{Emitter, State};
 use uclip_core::{
     AppError, ClipKind, ClipPayload, ClipVersion, CoreService, EditableContent, ErrorCode,
-    HistoryFilter, HistoryItem,
+    HistoryFilter, HistoryItem, HistoryPage,
 };
 use uclip_runtime::ai::{
     AiConfig, AiError, AiService, AiSettings, AssistantInput, Clarification, Filters, ImageQuery,
-    ImageScan, ModelChoice, ModelOptions, Question, Reply,
+    ImageScan, ModelChoice, ModelOptions, Question, Reply, MAX_MULTI_CLIPS, MAX_MULTI_IMAGE_PIXELS,
+    MAX_TEXT_BYTES,
 };
 
 const PREVIEW_LIMIT: u32 = 100;
@@ -54,6 +55,7 @@ pub(crate) struct Generate {
     revision: String,
     prompt: String,
     clip: Option<Attachment>,
+    clips: Option<Vec<Attachment>>,
     image_search: Option<ImageQuery>,
     options: Option<ModelOptions>,
     #[serde(default)]
@@ -71,6 +73,7 @@ struct Attachment {
 #[derive(Serialize)]
 pub(crate) struct ScanOffer {
     token: String,
+    total: usize,
     remaining: usize,
 }
 
@@ -107,6 +110,7 @@ impl Assistant {
     async fn generate(&self, core: &CoreService, request: Generate) -> Result<Output, AiError> {
         let reply = if let Some(query) = request.image_search {
             if request.clip.is_some()
+                || request.clips.is_some()
                 || request
                     .clarifications
                     .as_ref()
@@ -124,38 +128,14 @@ impl Assistant {
             *slot = Some((request.request_id.clone(), LastResult::Pending));
             Reply::Search(filters)
         } else {
+            if request.clip.is_some() && request.clips.is_some() {
+                return Err(AiError::Config);
+            }
             let attachment = async {
                 // Discard the previous answer or approval as soon as the request is admitted.
                 *self.last.lock().map_err(|_| AiError::Storage)? =
                     Some((request.request_id.clone(), LastResult::Pending));
-                Ok(if let Some(clip) = request.clip {
-                    if clip.kind == Some(ClipKind::Image) {
-                        let payload = core
-                            .read_clip_version(clip.id, clip.revision)
-                            .await
-                            .map_err(|_| AiError::Clip)?;
-                        if !matches!(payload, ClipPayload::Image { .. }) {
-                            return Err(AiError::Clip);
-                        }
-                        return Ok(Some(AssistantInput::Image(payload)));
-                    }
-                    if clip.kind == Some(ClipKind::Files) {
-                        return Err(AiError::Clip);
-                    }
-                    match core
-                        .editable_content(ClipVersion {
-                            id: clip.id,
-                            expected_revision: clip.revision,
-                        })
-                        .await
-                        .map_err(|_| AiError::Clip)?
-                    {
-                        EditableContent::Text(text) => Some(AssistantInput::Text(text)),
-                        EditableContent::Files(_) => return Err(AiError::Clip),
-                    }
-                } else {
-                    None
-                })
+                load_attachments(core, request.clip, request.clips).await
             };
             self.service
                 .generate_with_options(
@@ -179,11 +159,65 @@ impl Assistant {
                         .await?;
                 Self::image_results(core, scan).await?
             }
-            Reply::Search(filters) => Self::history(core, filters, false).await?,
+            Reply::Search(filters) => Self::text_search(core, filters).await?,
             Reply::Trash(filters) => Self::history(core, filters, true).await?,
             Reply::Questions(questions) => (Output::Questions { questions }, None),
         };
         self.publish(request.request_id, &request.revision, output, last)
+    }
+
+    async fn text_search(
+        core: &CoreService,
+        filters: Filters,
+    ) -> Result<(Output, Option<LastResult>), AiError> {
+        let key = filters.search_key()?;
+        let result = Self::history(core, filters, false).await?;
+        core.remember_ai_search(key).await.map_err(history_error)?;
+        Ok(result)
+    }
+
+    async fn local_search(
+        &self,
+        core: &CoreService,
+        request_id: String,
+        revision: String,
+        options: Option<ModelOptions>,
+        search: LocalSearch,
+    ) -> Result<Output, AiError> {
+        {
+            let mut slot = self.last.lock().map_err(|_| AiError::Storage)?;
+            self.service.check_local_search(&request_id, &revision)?;
+            *slot = Some((request_id.clone(), LastResult::Pending));
+        }
+        // Only validated search filters can be restored. No provider call or saved approval.
+        let filters = match search {
+            LocalSearch::List => Filters::from_search_key("{}")?,
+            LocalSearch::Search { query } => {
+                Filters::from_search_key(&serde_json::json!({"query":query}).to_string())?
+            }
+            LocalSearch::Recent { id } => {
+                recent_searches(core)
+                    .await?
+                    .into_iter()
+                    .find(|entry| entry.id == id)
+                    .ok_or(AiError::Changed)?
+                    .filters
+            }
+        };
+        let (output, last) = if filters.is_visual() {
+            let scan = ImageScan::prepare(core, revision.clone(), options, filters).await?;
+            Self::image_results(core, scan).await?
+        } else {
+            Self::text_search(core, filters).await?
+        };
+        self.publish(request_id, &revision, output, last)
+    }
+
+    fn cache_view(&self, id: &str, filters: &Filters) -> Result<(), AiError> {
+        let mut searches = self.searches.lock().map_err(|_| AiError::Storage)?;
+        searches.truncate(1);
+        searches.insert(0, (id.to_owned(), filters.clone()));
+        Ok(())
     }
 
     fn publish(
@@ -211,11 +245,9 @@ impl Assistant {
             if scan.is_none() || *total > 0 {
                 // Allow the previous and incoming views to overlap until the WebView
                 // releases one of them (including a cancellation racing this reply).
-                let mut searches = self.searches.lock().map_err(|_| AiError::Storage)?;
-                searches.truncate(1);
                 // Cached results remain browsable even if the user declines further scanning.
                 let view = scan.as_ref().map_or(&request_id, |offer| &offer.token);
-                searches.insert(0, (view.clone(), filters.as_ref().clone()));
+                self.cache_view(view, filters)?;
             }
         }
         *slot = last.map(|result| (request_id, result));
@@ -227,7 +259,8 @@ impl Assistant {
         scan: ImageScan,
     ) -> Result<(Output, Option<LastResult>), AiError> {
         let (mut result, _) = Self::history(core, scan.filters.clone(), false).await?;
-        let remaining = scan.candidates.len();
+        let total = scan.total;
+        let remaining = scan.remaining();
         if remaining == 0 {
             return Ok((result, None));
         }
@@ -235,6 +268,7 @@ impl Assistant {
         if let Output::History { scan, .. } = &mut result {
             *scan = Some(ScanOffer {
                 token: token.clone(),
+                total,
                 remaining,
             });
         }
@@ -254,12 +288,12 @@ impl Assistant {
         request_id: String,
         token: String,
         count: usize,
-        progress: impl Fn(u32),
+        progress: impl Fn(ScanProgress),
     ) -> Result<Output, AiError> {
         let scan = {
             let mut slot = self.last.lock().map_err(|_| AiError::Storage)?;
             if !matches!(slot.as_ref(), Some((_, LastResult::ImageScan {token: expected, expires, scan}))
-                if expected == &token && Instant::now() < *expires && count > 0 && count <= scan.candidates.len())
+                if expected == &token && Instant::now() < *expires && count > 0 && count <= scan.remaining())
             {
                 return Err(AiError::ScanChanged);
             }
@@ -273,7 +307,18 @@ impl Assistant {
         let revision = scan.revision.clone();
         let scan = self
             .service
-            .scan_images(core, request_id.clone(), scan, count, progress)
+            .scan_images(core, request_id.clone(), scan, count, |checked, batch, partial| {
+                let preview = partial.and_then(|(filters, page)| {
+                    // A distinct view ID lets the user cancel and keep browsing this page.
+                    let slot = self.last.lock().ok()?;
+                    if !matches!(slot.as_ref(), Some((id, LastResult::Pending)) if id == &request_id)
+                        || self.service.settings().revision != revision { return None; }
+                    let id = uuid::Uuid::new_v4().to_string();
+                    self.cache_view(&id, filters).ok()?;
+                    Some(ScanPreview { id, page })
+                });
+                progress(ScanProgress { checked, batch, preview });
+            })
             .await?;
         let (output, last) = Self::image_results(core, scan).await?;
         self.publish(request_id, &revision, output, last)
@@ -370,6 +415,84 @@ impl Assistant {
     }
 }
 
+async fn load_attachments(
+    core: &CoreService,
+    clip: Option<Attachment>,
+    clips: Option<Vec<Attachment>>,
+) -> Result<Option<AssistantInput>, AiError> {
+    if let Some(clips) = clips {
+        if clips.len() > MAX_MULTI_CLIPS {
+            return Err(AiError::Limit);
+        }
+        if clips.len() < 2 {
+            return Err(AiError::Clip);
+        }
+        // Only legacy single-text references may omit kind.
+        let kind = clips[0].kind.ok_or(AiError::Clip)?;
+        if kind == ClipKind::Files || clips.iter().any(|item| item.kind != Some(kind)) {
+            return Err(AiError::Clip);
+        }
+        let versions = clips
+            .into_iter()
+            .map(|item| ClipVersion {
+                id: item.id,
+                expected_revision: item.revision,
+            })
+            .collect();
+        let budget = if kind == ClipKind::Image {
+            MAX_MULTI_IMAGE_PIXELS * 4
+        } else {
+            MAX_TEXT_BYTES
+        };
+        let items = core
+            .read_content_batch(versions, kind, budget)
+            .await
+            .map_err(|err| {
+                if err.code == ErrorCode::LimitExceeded {
+                    AiError::Limit
+                } else {
+                    AiError::Clip
+                }
+            })?;
+        if kind == ClipKind::Image {
+            return Ok(Some(AssistantInput::Images(items)));
+        }
+        let texts = items
+            .into_iter()
+            .map(|item| match item {
+                ClipPayload::Text(text) => Ok(text),
+                _ => Err(AiError::Clip),
+            })
+            .collect::<Result<_, _>>()?;
+        return Ok(Some(AssistantInput::Texts(texts)));
+    }
+    let Some(clip) = clip else { return Ok(None) };
+    if clip.kind == Some(ClipKind::Image) {
+        let payload = core
+            .read_clip_version(clip.id, clip.revision)
+            .await
+            .map_err(|_| AiError::Clip)?;
+        if !matches!(payload, ClipPayload::Image { .. }) {
+            return Err(AiError::Clip);
+        }
+        return Ok(Some(AssistantInput::Image(payload)));
+    }
+    if clip.kind == Some(ClipKind::Files) {
+        return Err(AiError::Clip);
+    }
+    match core
+        .editable_content(ClipVersion {
+            id: clip.id,
+            expected_revision: clip.revision,
+        })
+        .await
+        .map_err(|_| AiError::Clip)?
+    {
+        EditableContent::Text(text) => Ok(Some(AssistantInput::Text(text))),
+        EditableContent::Files(_) => Err(AiError::Clip),
+    }
+}
+
 fn approval_token(trash: bool, total: u32, displayed: usize) -> Option<String> {
     (trash && (1..=PREVIEW_LIMIT).contains(&total) && total as usize == displayed)
         .then(|| uuid::Uuid::new_v4().to_string())
@@ -444,18 +567,96 @@ pub(crate) async fn ai_generate(
     assistant(&state)?.generate(core, request).await
 }
 
+#[derive(Serialize)]
+pub(crate) struct ScanProgress {
+    checked: u32,
+    batch: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<ScanPreview>,
+}
+
+#[derive(Serialize)]
+struct ScanPreview {
+    id: String,
+    page: HistoryPage,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RecentSearch {
+    id: String,
+    filters: Filters,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) enum LocalSearch {
+    List,
+    Search { query: String },
+    Recent { id: String },
+}
+
+async fn recent_searches(core: &CoreService) -> Result<Vec<RecentSearch>, AiError> {
+    Ok(core
+        .recent_ai_searches()
+        .await
+        .map_err(history_error)?
+        .into_iter()
+        .filter_map(|(id, key)| {
+            Some(RecentSearch {
+                id: id.to_string(),
+                filters: Filters::from_search_key(&key).ok()?,
+            })
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub(crate) async fn ai_recent_searches(
+    state: State<'_, AppState>,
+) -> Result<Vec<RecentSearch>, AiError> {
+    if !assistant(&state)?.service.settings().enabled {
+        return Err(AiError::Disabled);
+    }
+    recent_searches(state.core.as_ref().map_err(|_| AiError::Storage)?).await
+}
+
+#[tauri::command]
+pub(crate) async fn clear_ai_searches(state: State<'_, AppState>) -> Result<(), AiError> {
+    state
+        .core
+        .as_ref()
+        .map_err(|_| AiError::Storage)?
+        .clear_ai_searches()
+        .await
+        .map_err(history_error)
+}
+
+#[tauri::command]
+pub(crate) async fn ai_local_search(
+    state: State<'_, AppState>,
+    request_id: String,
+    revision: String,
+    options: Option<ModelOptions>,
+    search: LocalSearch,
+) -> Result<Output, AiError> {
+    let core = state.core.as_ref().map_err(|_| AiError::Storage)?;
+    assistant(&state)?
+        .local_search(core, request_id, revision, options, search)
+        .await
+}
+
 #[tauri::command]
 pub(crate) async fn ai_scan_images(
     state: State<'_, AppState>,
     request_id: String,
     token: String,
     count: usize,
-    progress: tauri::ipc::Channel<u32>,
+    progress: tauri::ipc::Channel<ScanProgress>,
 ) -> Result<Output, AiError> {
     let core = state.core.as_ref().map_err(|_| AiError::Storage)?;
     assistant(&state)?
-        .scan_images(core, request_id, token, count, |n| {
-            let _ = progress.send(n);
+        .scan_images(core, request_id, token, count, |update| {
+            let _ = progress.send(update);
         })
         .await
 }
@@ -574,6 +775,7 @@ mod tests {
                     prompt: "Ruler".into(),
                     image_search: Some(ImageQuery::Object),
                     clip: None,
+                    clips: None,
                     options: None,
                     clarifications: None,
                 },
@@ -787,6 +989,7 @@ mod tests {
                     revision: saved.revision,
                     prompt: "Convert this".into(),
                     clip: None,
+                    clips: None,
                     image_search: None,
                     options: None,
                     clarifications: None,
@@ -808,6 +1011,85 @@ mod tests {
         );
         assert!(ai.last.lock().unwrap().is_none());
         assert_eq!(ai.confirm(&core, "any").await, Err(AiError::Changed));
+        core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recent_search_requeries_current_history_after_restart_without_a_session_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recent.db");
+        let core = CoreService::open(path.clone()).await.unwrap();
+        let ai = Assistant::open(dir.path());
+        let saved = ai
+            .service
+            .save(
+                serde_json::from_value(serde_json::json!({
+                    "enabled":true,"provider":"openai","model":"test",
+                    "baseUrl":"http://127.0.0.1:1","apiKey":"fixture"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        core.capture(uclip_core::ClipPayload::Text("ticket #1".into()))
+            .await
+            .unwrap();
+        let result = ai
+            .local_search(
+                &core,
+                "first".into(),
+                saved.revision,
+                None,
+                LocalSearch::Search {
+                    query: "ticket".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            Output::History {
+                total: 1,
+                trash: false,
+                token: None,
+                ..
+            }
+        ));
+        let id = recent_searches(&core).await.unwrap().remove(0).id;
+        drop(ai);
+        core.shutdown().await.unwrap();
+
+        let core = CoreService::open(path).await.unwrap();
+        core.capture(uclip_core::ClipPayload::Text("ticket #2".into()))
+            .await
+            .unwrap();
+        core.capture(uclip_core::ClipPayload::Text("unrelated".into()))
+            .await
+            .unwrap();
+        let ai = Assistant::open(dir.path());
+        assert!(!ai.service.settings().has_key);
+        let resume = || {
+            ai.local_search(
+                &core,
+                "restore".into(),
+                ai.service.settings().revision,
+                None,
+                LocalSearch::Recent { id: id.clone() },
+            )
+        };
+        let result = resume().await.unwrap();
+        assert!(matches!(
+            result,
+            Output::History {
+                total: 2,
+                trash: false,
+                token: None,
+                ..
+            }
+        ));
+        assert_eq!(ai.search_filter("restore").unwrap().query, "ticket");
+        assert_eq!(recent_searches(&core).await.unwrap().len(), 1);
+        core.clear_ai_searches().await.unwrap();
+        assert!(matches!(resume().await, Err(AiError::Changed)));
         core.shutdown().await.unwrap();
     }
 
@@ -867,6 +1149,96 @@ mod tests {
             ai.search_filter("req-1").unwrap_err().code,
             ErrorCode::Conflict
         );
+        core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attachments_are_ordered_versioned_and_all_or_nothing() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreService::open(dir.path().join("multi.db"))
+            .await
+            .unwrap();
+        let ai = Assistant::open(dir.path());
+        let a = core
+            .capture(ClipPayload::Text("first".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        let b = core
+            .capture(ClipPayload::Text("second".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        let image = |n| ClipPayload::Image {
+            width: 1,
+            height: 1,
+            rgba: vec![n; 4],
+        };
+        let x = core.capture(image(1)).await.unwrap().unwrap();
+        let y = core.capture(image(2)).await.unwrap().unwrap();
+        let reference = |id: &str, kind: &str| json!({"id":id,"revision":"0","kind":kind});
+        let text = |id: &str| reference(id, "text");
+        let picture = |id: &str| reference(id, "image");
+        let load =
+            |items| load_attachments(&core, None, Some(serde_json::from_value(items).unwrap()));
+
+        assert!(matches!(load(json!([text(&b), text(&a)])).await.unwrap(),
+            Some(AssistantInput::Texts(texts)) if texts == ["second", "first"]));
+        assert!(
+            matches!(load(json!([picture(&y), picture(&x)])).await.unwrap(),
+            Some(AssistantInput::Images(images)) if images == [image(2), image(1)])
+        );
+        let mut stale = text(&b);
+        stale["revision"] = json!("1");
+        for invalid in [
+            json!([]),
+            json!([text(&a)]),
+            json!([text(&a), text(&a)]),
+            json!([text(&a), picture(&x)]),
+            json!([text(&a), text(&x)]),
+            json!([picture(&x), picture(&b)]),
+            json!([text(&a), stale]),
+            json!([text(&a), {"id":b,"revision":"0"}]),
+            json!([reference(&a, "files"), reference(&b, "files")]),
+        ] {
+            assert_eq!(load(invalid).await.err(), Some(AiError::Clip));
+        }
+        assert_eq!(
+            load(json!(vec![text(&a); MAX_MULTI_CLIPS + 1])).await.err(),
+            Some(AiError::Limit)
+        );
+        let big = core
+            .capture(ClipPayload::Text("z".repeat(MAX_TEXT_BYTES - 5)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(load(json!([text(&big), text(&a)])).await.is_ok());
+        assert_eq!(
+            load(json!([text(&big), text(&b)])).await.err(),
+            Some(AiError::Limit)
+        );
+        core.delete_clip(b.clone()).await.unwrap();
+        assert_eq!(
+            load(json!([text(&a), text(&b)])).await.err(),
+            Some(AiError::Clip)
+        );
+
+        let mut request = json!({"requestId":"r","revision":"rev","prompt":"compare",
+            "clips":[picture(&x), picture(&y)], "clip":text(&a)});
+        for key in ["clip", "imageSearch"] {
+            if key == "imageSearch" {
+                request["clip"] = json!(null);
+                request["imageSearch"] = json!("object");
+            }
+            let parsed = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(
+                ai.generate(&core, parsed).await.err(),
+                Some(AiError::Config)
+            );
+        }
+        request["clips"][0]["content"] = json!("untrusted body");
+        assert!(serde_json::from_value::<Generate>(request).is_err());
         core.shutdown().await.unwrap();
     }
 }

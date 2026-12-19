@@ -1,16 +1,32 @@
-import { Fragment, useEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
-import type { Clip } from '../demo/clips';
+import {
+  Fragment,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type RefObject,
+} from 'react';
 import { t } from '../i18n';
+import { matchingAiCommands, parseAiCommand, type AiCommandName } from '../platform/aiCommands';
+import { AiInputHistory } from '../platform/aiInputHistory';
+import { AiAttachmentCards } from './AiAttachmentCards';
+import { AiCommandMenu } from './AiCommandMenu';
+import { AiPanelResizer } from './AiPanelResizer';
+import { AiRecentSearches } from './AiRecentSearches';
 import {
   aiClient,
   aiErrorMessageKey,
   aiModelOptions,
+  buildAiAttachmentPayload,
   createRequestId,
   describeAiTarget,
+  describeAttachedClips,
+  describeAttachmentRejection,
+  mergeAiAttachments,
   getAiReadiness,
   listedAiQuestion,
   parseAiErrorCode,
-  toAttachedClip,
   type AiClarification,
   type AiModelOptions,
   type AiPreview,
@@ -19,6 +35,7 @@ import {
   type AttachedClip,
   type HistoryResult,
   type ImageSearch,
+  type LocalSearch,
   type ScanOffer,
 } from '../platform/ai';
 import { AiHistoryResult, formatAiHistoryFilters } from './AiHistoryResult';
@@ -51,23 +68,30 @@ type Reply =
 interface AiTurn {
   id: string;
   prompt: string;
+  restored?: boolean;
   options: AiModelOptions;
   clarifications: AiClarification[];
-  attachedClip: AttachedClip | null;
+  attachedClips: AttachedClip[];
   reply: Reply;
 }
 
-function UserMessage({ text, clip }: { text: string; clip?: AttachedClip | null }) {
+function fitPromptHeight(element: HTMLTextAreaElement) {
+  element.style.height = 'auto';
+  element.style.height = `${Math.min(element.scrollHeight, 84)}px`;
+}
+
+function UserMessage({ text, clips }: { text: string; clips?: readonly AttachedClip[] }) {
+  const summary = clips && clips.length > 0 ? describeAttachedClips(clips, t) : null;
   return (
     <div className="ai-message ai-message--user" data-role="user">
       <div className="ai-message-role">
         <strong>{t('ai_role_user')}</strong>
       </div>
       <p className="ai-message-text">{text}</p>
-      {clip && (
-        <span className="ai-message-attached" title={clip.excerpt}>
+      {summary && (
+        <span className="ai-message-attached" title={summary.title}>
           <Icon name="paperclip" size={11} />
-          <span>{clip.excerpt}</span>
+          <span>{summary.messageLabel}</span>
         </span>
       )}
     </div>
@@ -93,12 +117,23 @@ const IMAGE_PROMPTS = [
   { id: 'translate', labelKey: 'ai_quick_translate', promptKey: 'ai_prompt_image_translate' },
   { id: 'describe', labelKey: 'ai_quick_describe', promptKey: 'ai_prompt_describe' },
 ] as const;
+const IMAGE_PROMPTS_MANY = [
+  { id: 'read', labelKey: 'ai_quick_read', promptKey: 'ai_prompt_read_many' },
+  {
+    id: 'translate',
+    labelKey: 'ai_quick_translate',
+    promptKey: 'ai_prompt_image_translate_many',
+  },
+  { id: 'describe', labelKey: 'ai_quick_describe', promptKey: 'ai_prompt_describe_many' },
+] as const;
 
 export interface AiAssistantBarProps {
   settings: AiSettingsSnapshot;
   refreshSettings: () => Promise<void>;
   panelRef?: RefObject<HTMLElement | null>;
-  attachableClip: Clip | null;
+  attachmentRequest: AttachedClip[] | null;
+  thumbnails: Readonly<Record<string, string>>;
+  onAttachmentHandled: () => void;
   savingDisabled?: boolean;
   preview: AiPreview | null;
   onPreviewChange: (preview: AiPreview | null) => void;
@@ -112,7 +147,9 @@ export default function AiAssistantBar({
   settings,
   refreshSettings,
   panelRef,
-  attachableClip: selectedClip,
+  attachmentRequest,
+  thumbnails,
+  onAttachmentHandled,
   savingDisabled = false,
   preview,
   onPreviewChange,
@@ -121,10 +158,21 @@ export default function AiAssistantBar({
   onSaveResult,
   onNotify,
 }: AiAssistantBarProps) {
-  const [prompt, setPrompt] = useState('');
-  const [imageSearch, setImageSearch] = useState<ImageSearch | ''>('');
+  const [prompt, updatePrompt] = useState('');
+  const [inputHistory] = useState(() => new AiInputHistory());
+  const [recalling, setRecalling] = useState(false);
+
+  function setPrompt(value: string) {
+    inputHistory.reset();
+    setRecalling(false);
+    updatePrompt(value);
+  }
+
+  const [recentOpen, setRecentOpen] = useState(false);
+  const [commandIndex, setCommandIndex] = useState(0);
+  const [inputFocused, setInputFocused] = useState(false);
   const [selection, setSelection] = useState(() => aiModelOptions(settings));
-  const [attachedClip, setAttachedClip] = useState<AttachedClip | null>(null);
+  const [attachedClips, setAttachedClips] = useState<AttachedClip[]>([]);
   const [expandedId, setExpandedId] = useState<string>();
   const [turns, setTurns] = useState<AiTurn[]>([]);
   const [copying, setCopying] = useState(false);
@@ -134,7 +182,8 @@ export default function AiAssistantBar({
   const awaitingAnswers = latest?.reply.kind === 'questions';
   const history = preview?.kind === 'history' ? preview : null;
   const searchId = history && !history.trash ? history.requestId : undefined;
-  const attachableClip = selectedClip && toAttachedClip(selectedClip);
+  const attachedKind =
+    attachedClips.length > 0 ? (attachedClips[0]!.type === 'image' ? 'image' : 'text') : null;
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const threadRef = useRef<HTMLDivElement>(null);
@@ -142,9 +191,13 @@ export default function AiAssistantBar({
   const composingRef = useRef(false);
   const mountedRef = useRef(true);
   // The desktop also holds the last completed reply for copy or Trash approval.
-  const active = useRef<{ id: string; pending: boolean; retry?: AiTurn; checked?: number } | null>(
-    null,
-  );
+  const active = useRef<{
+    id: string;
+    pending: boolean;
+    retry?: AiTurn;
+    checked?: number;
+    sentClips?: AttachedClip[];
+  } | null>(null);
   const settingsRevision = useRef(settings.revision);
 
   function releaseRequest() {
@@ -165,12 +218,14 @@ export default function AiAssistantBar({
     if (settingsRevision.current === settings.revision) return;
     settingsRevision.current = settings.revision;
     releaseRequest();
+    inputHistory.clear();
+    setRecalling(false);
     setSelection(aiModelOptions(settings));
-    setImageSearch('');
     setTurns([]);
-    setAttachedClip(null);
+    setRecentOpen(false);
+    setAttachedClips([]);
     onPreviewChange(null);
-  }, [settings.revision, onPreviewChange]);
+  }, [settings.revision, onPreviewChange, inputHistory]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -185,9 +240,18 @@ export default function AiAssistantBar({
   useEffect(() => {
     const element = inputRef.current;
     if (!element || awaitingAnswers) return;
-    element.style.height = 'auto';
-    element.style.height = `${Math.min(element.scrollHeight, 84)}px`;
+    fitPromptHeight(element);
   }, [prompt, awaitingAnswers]);
+
+  useEffect(() => {
+    const panel = panelRef?.current;
+    const element = inputRef.current;
+    if (!panel || !element || awaitingAnswers) return;
+    // Observe the fixed panel bounds so wrapping the draft can't trigger a resize loop.
+    const observer = new ResizeObserver(() => fitPromptHeight(element));
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, [panelRef, awaitingAnswers]);
 
   useEffect(() => {
     const element = threadRef.current;
@@ -220,26 +284,30 @@ export default function AiAssistantBar({
 
   const targetSettings = { ...settings, ...aiModelOptions(selection) };
   const readiness = getAiReadiness(settings, true);
+  const command = parseAiCommand(prompt);
+  const imageSearch: ImageSearch | undefined =
+    command?.name === 'image' ? 'object' : command?.name === 'ocr' ? 'text' : undefined;
   const localOnly = !!imageSearch && readiness === 'missing_key';
+  const commandChoices =
+    command && !recalling && inputFocused && !generating && !awaitingAnswers && !recentOpen
+      ? matchingAiCommands(prompt)
+      : [];
+  const activeCommand = commandIndex < commandChoices.length ? commandIndex : 0;
   const canSubmit =
-    (localOnly || (readiness === 'ready' && getAiReadiness(targetSettings, true) === 'ready')) &&
+    (!!command ||
+      localOnly ||
+      (readiness === 'ready' && getAiReadiness(targetSettings, true) === 'ready')) &&
     !generating &&
     !awaitingAnswers &&
-    (imageSearch === 'text' || prompt.trim().length > 0);
+    prompt.trim().length > 0;
   const target = describeAiTarget(targetSettings, t);
-  const attachableDiffers = !!(
-    attachedClip &&
-    attachableClip &&
-    (attachableClip.id !== attachedClip.id || attachableClip.revision !== attachedClip.revision)
-  );
 
-  function focusInputEnd() {
+  function focusInput(caret: 'end' | 'preserve' = 'end') {
     requestAnimationFrame(() => {
       const element = inputRef.current;
       if (!element) return;
       element.focus({ preventScroll: true });
-      const length = element.value.length;
-      element.setSelectionRange(length, length);
+      if (caret === 'end') element.setSelectionRange(element.value.length, element.value.length);
     });
   }
 
@@ -247,22 +315,27 @@ export default function AiAssistantBar({
     if (generating) return;
     revokeApproval();
     setPrompt(t(promptKey));
-    focusInputEnd();
+    focusInput();
   }
 
-  function attachCurrentClip() {
-    if (generating || !attachableClip) return;
-    revokeApproval();
-    setImageSearch('');
-    setAttachedClip(attachableClip);
-    focusInputEnd();
-  }
+  const receiveAttachments = useEffectEvent((incoming: AttachedClip[]) => {
+    onAttachmentHandled();
+    const next = mergeAiAttachments(attachedClips, incoming);
+    if (!next.ok) return onNotify(describeAttachmentRejection(next.reason, t));
+    if (!generating && !awaitingAnswers) revokeApproval();
+    setRecentOpen(false);
+    setAttachedClips(next.clips);
+    if (!awaitingAnswers) focusInput('preserve');
+  });
 
-  function removeAttachedClip() {
-    if (generating) return;
-    revokeApproval();
-    setAttachedClip(null);
-    focusInputEnd();
+  useEffect(() => {
+    if (attachmentRequest) receiveAttachments(attachmentRequest);
+  }, [attachmentRequest]);
+
+  function removeAttachment(id: string) {
+    if (!generating && !awaitingAnswers) revokeApproval();
+    setAttachedClips((current) => current.filter((clip) => clip.id !== id));
+    if (!awaitingAnswers) focusInput('preserve');
   }
 
   function finishTurn(id: string, reply: Reply) {
@@ -277,7 +350,7 @@ export default function AiAssistantBar({
     if (keepPreview || (message && active.current?.id !== history.requestId)) return;
     if (active.current?.id === history.requestId) releaseRequest();
     onPreviewChange(null);
-    if (document.activeElement !== inputRef.current) focusInputEnd();
+    if (document.activeElement !== inputRef.current) focusInput();
   }
 
   function revokeApproval() {
@@ -311,8 +384,11 @@ export default function AiAssistantBar({
       const restored: AiTurn = { ...retry, id, reply: { ...retry.reply, error: key } };
       setTurns((current) => current.map((turn) => (turn.id === id ? restored : turn)));
     } else {
+      // Never replace a new draft queued from the context menu while this turn was running.
+      const sent = request.sentClips;
+      if (sent?.length) setAttachedClips((current) => (current.length ? current : sent));
       finishTurn(id, { kind: 'error', key, checked: request.checked });
-      focusInputEnd();
+      focusInput();
     }
   }
 
@@ -321,12 +397,12 @@ export default function AiAssistantBar({
     if (latest.reply.originalText && active.current?.id === latest.id) {
       const reply = { kind: 'text', text: latest.reply.originalText } as const;
       finishTurn(latest.id, reply);
-      if (latest.attachedClip) onPreviewChange(reply);
+      if (latest.attachedClips.length > 0) onPreviewChange(reply);
     } else {
       releaseRequest();
       finishTurn(latest.id, { kind: 'skipped', questions: latest.reply.questions });
     }
-    focusInputEnd();
+    focusInput();
   }
 
   function showHistory(id: string, output: HistoryResult) {
@@ -348,18 +424,29 @@ export default function AiAssistantBar({
     )
       return;
     const { token } = latest.reply.scan;
+    const { filters } = latest.reply;
     const id = createRequestId();
-    const pending = (done: number) => ({
+    const pending = (done: number, batch = 0) => ({
       kind: 'pending' as const,
-      progress: t('ai_scan_progress', { 0: done, 1: count }),
+      progress: t(batch ? 'ai_scan_batch' : 'ai_scan_progress', { 0: done, 1: count, 2: batch }),
     });
     active.current = { id, pending: true };
     setTurns((current) => [...current.slice(0, -1), { ...latest, id, reply: pending(0) }]);
     try {
-      const result = await aiClient.scanImages(id, token, count, (done) => {
+      const result = await aiClient.scanImages(id, token, count, ({ checked, batch, preview }) => {
         if (active.current?.id === id && active.current.pending) {
-          active.current.checked = done;
-          finishTurn(id, pending(done));
+          active.current.checked = checked;
+          finishTurn(id, pending(checked, batch));
+          if (preview && settingsRevision.current === settings.revision) {
+            onPreviewChange({
+              kind: 'history',
+              trash: false,
+              token: null,
+              filters,
+              requestId: preview.id,
+              ...preview.page,
+            });
+          }
         }
       });
       if (active.current?.id === id && settingsRevision.current === settings.revision)
@@ -367,15 +454,121 @@ export default function AiAssistantBar({
     } catch (failure) {
       if (active.current?.id !== id) return;
       failRequest(aiErrorMessageKey(failure));
-      setPrompt(latest.prompt);
+      if (!latest.restored) setPrompt(latest.prompt);
+    }
+  }
+
+  async function runLocalSearch(search: LocalSearch, label: string) {
+    if (active.current?.pending || awaitingAnswers) return;
+    setRecentOpen(false);
+    revokeApproval();
+    releaseRequest();
+    const id = createRequestId();
+    active.current = { id, pending: true };
+    const options = aiModelOptions(selection);
+    setTurns((current) => [
+      ...current,
+      {
+        id,
+        prompt: label,
+        restored: search.kind === 'recent',
+        options,
+        clarifications: [],
+        attachedClips: [],
+        reply: { kind: 'pending' },
+      },
+    ]);
+    try {
+      const result = await aiClient.localSearch(id, settings.revision, options, search);
+      if (active.current?.id !== id || settingsRevision.current !== settings.revision) return;
+      if (search.kind === 'recent' && result.scan && !result.total) onPreviewChange(null);
+      showHistory(id, result);
+    } catch (failure) {
+      if (active.current?.id === id) failRequest(aiErrorMessageKey(failure));
+    }
+  }
+
+  function runCommand(name: AiCommandName | 'unknown', argument = '') {
+    if (active.current?.pending || awaitingAnswers) return;
+    if (name === 'unknown' || (argument && !['search', 'model', 'effort'].includes(name))) {
+      onNotify(t('ai_command_invalid'));
+      return;
+    }
+    revokeApproval();
+    setCommandIndex(0);
+    setPrompt('');
+    if (name === 'help' || name === 'image' || name === 'ocr' || (name === 'search' && !argument)) {
+      setPrompt(name === 'help' ? '/' : '/' + name + ' ');
+      focusInput();
+    } else if (name === 'history') {
+      inputHistory.submit('/history');
+      setRecentOpen(true);
+    } else if (name === 'list' || name === 'search') {
+      const label = name === 'list' ? '/list' : '/search ' + argument;
+      inputHistory.submit(label);
+      void runLocalSearch(
+        name === 'list' ? { kind: 'list' } : { kind: 'search', query: argument },
+        label,
+      );
+    } else if (name === 'clear') {
+      inputHistory.clear();
+      releaseRequest();
+      setTurns([]);
+      setAttachedClips([]);
+      onPreviewChange(null);
+      focusInput();
+    } else if (name === 'status') {
+      inputHistory.submit('/status');
+      onNotify(
+        target.summary +
+          ' · ' +
+          t('ai_thinking_level', { 0: t('ai_effort_' + (selection.reasoningEffort || 'default')) }),
+      );
+    } else {
+      const select = document.getElementById(
+        name === 'model' ? 'ai-chat-model-select' : 'ai-chat-effort',
+      ) as HTMLSelectElement | null;
+      if (!select) return onNotify(t(setupStatusKey));
+      if (!argument) {
+        if (select.disabled) return onNotify(t('ai_command_no_effort'));
+        select.focus();
+        try {
+          select.showPicker?.();
+        } catch {
+          /* Keyboard selection still works. */
+        }
+      } else if (name === 'model') {
+        if (
+          new TextEncoder().encode(argument).length > 256 ||
+          /[\r\n\t]/.test(argument) ||
+          argument.startsWith('-')
+        ) {
+          setPrompt('/model ' + argument);
+          return onNotify(t('ai_command_invalid'));
+        }
+        inputHistory.submit('/model ' + argument);
+        // A new model may have different supported reasoning levels.
+        setSelection({ model: argument === 'default' ? settings.model : argument });
+      } else {
+        const level = argument === 'default' ? '' : argument.toLowerCase();
+        if (![...select.options].some((o) => o.value === level)) {
+          setPrompt('/effort ' + argument);
+          return onNotify(t('ai_command_invalid'));
+        }
+        inputHistory.submit('/effort ' + argument);
+        setSelection({ ...selection, reasoningEffort: level || undefined });
+      }
     }
   }
 
   async function handleSubmit(answers?: string[]) {
+    if (!answers && command && (!imageSearch || (imageSearch === 'object' && !command.argument)))
+      return runCommand(command.name, command.argument);
     if (active.current?.pending || (!localOnly && readiness !== 'ready')) return;
     const id = createRequestId();
     let retry: AiTurn | undefined;
-    let question = prompt.trim();
+    let question = imageSearch && command ? command.argument : prompt.trim();
+    if (!imageSearch && question.startsWith('//')) question = question.slice(1);
     let clarifications: AiClarification[] = [];
     if (answers) {
       if (!latest || latest.reply.kind !== 'questions') return;
@@ -392,15 +585,28 @@ export default function AiAssistantBar({
       retry = { ...latest, reply: { ...latest.reply, initialAnswers: answers } };
     } else if (!canSubmit) return;
     const options = retry?.options ?? aiModelOptions(selection);
+    // Only an ordinary new chat message consumes the queue. Follow-ups reuse their own snapshot.
+    const turnAttachments = retry?.attachedClips ?? (imageSearch ? [] : attachedClips);
     revokeApproval();
     releaseRequest();
-    active.current = { id, pending: true, retry };
-    if (!answers) setPrompt('');
+    active.current = { id, pending: true, retry, sentClips: retry ? undefined : turnAttachments };
+    if (!answers) {
+      if (turnAttachments.length) setAttachedClips([]);
+      inputHistory.submit(prompt);
+      setPrompt('');
+    }
     setTurns((current) => [
       ...(answers ? current.slice(0, -1) : current),
-      { id, prompt: question, options, clarifications, attachedClip, reply: { kind: 'pending' } },
+      {
+        id,
+        prompt: imageSearch && !answers ? prompt.trim() : question,
+        options,
+        clarifications,
+        attachedClips: turnAttachments,
+        reply: { kind: 'pending' },
+      },
     ]);
-    focusInputEnd();
+    focusInput();
     try {
       const output = await aiClient.generate({
         requestId: id,
@@ -408,14 +614,8 @@ export default function AiAssistantBar({
         options,
         prompt: question,
         clarifications,
-        clip: attachedClip
-          ? {
-              id: attachedClip.id,
-              revision: attachedClip.revision,
-              kind: attachedClip.type === 'image' ? 'image' : 'text',
-            }
-          : null,
-        imageSearch: imageSearch || undefined,
+        ...buildAiAttachmentPayload(turnAttachments),
+        imageSearch: answers ? undefined : imageSearch,
       });
       if (active.current?.id !== id || settingsRevision.current !== settings.revision) return;
       active.current = { id, pending: false };
@@ -427,16 +627,20 @@ export default function AiAssistantBar({
           finishTurn(id, { kind: 'questions', questions: [question], originalText: output.text });
         } else {
           finishTurn(id, output);
-          onPreviewChange(attachedClip ? output : null);
+          onPreviewChange(turnAttachments.length > 0 ? output : null);
         }
       } else {
         finishTurn(id, output);
       }
     } catch (failure) {
       if (active.current?.id !== id) return;
-      failRequest(aiErrorMessageKey(failure));
-      if (!answers) setPrompt(question);
       const code = parseAiErrorCode(failure);
+      failRequest(
+        code === 'limit' && turnAttachments.length > 1
+          ? 'ai_batch_limit'
+          : aiErrorMessageKey(failure),
+      );
+      if (!answers) setPrompt(prompt);
       if (code === 'changed' || code === 'disabled' || code === 'key' || code === 'config') {
         void refreshSettings();
       }
@@ -450,6 +654,58 @@ export default function AiAssistantBar({
       event.key === 'Process' ||
       composingRef.current
     ) {
+      return;
+    }
+    const plain = !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey;
+    if (commandChoices.length && plain) {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        event.preventDefault();
+        setPrompt('');
+        return;
+      }
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        setCommandIndex(
+          (activeCommand + (event.key === 'ArrowDown' ? 1 : -1) + commandChoices.length) %
+            commandChoices.length,
+        );
+        return;
+      }
+      if (
+        event.key === 'Tab' ||
+        (event.key === 'Enter' && !['/help', '/ocr'].includes(prompt.trim().toLowerCase()))
+      ) {
+        event.preventDefault();
+        if (event.repeat) return;
+        const choice = commandChoices[activeCommand]!;
+        if (
+          event.key === 'Tab' ||
+          (choice === 'clear' && prompt.trim().toLowerCase() !== '/clear')
+        ) {
+          setPrompt('/' + choice + ' ');
+          setCommandIndex(0);
+        } else runCommand(choice);
+        return;
+      }
+    }
+    if (plain && !generating && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+      const { selectionStart, selectionEnd } = event.currentTarget;
+      const up = event.key === 'ArrowUp';
+      // Let the textarea navigate within multiline text and collapse selections normally.
+      if (
+        selectionStart !== selectionEnd ||
+        (up ? prompt.slice(0, selectionStart) : prompt.slice(selectionEnd)).includes('\n')
+      )
+        return;
+      const value = inputHistory.move(up ? -1 : 1, prompt);
+      if (value === undefined) return;
+      event.preventDefault();
+      revokeApproval();
+      setRecalling(true);
+      updatePrompt(value);
+      setCommandIndex(0);
+      focusInput();
       return;
     }
     if (event.key === 'Enter' && !event.shiftKey) {
@@ -532,6 +788,18 @@ export default function AiAssistantBar({
           )}
         </div>
         <div className="ai-header-actions">
+          <button
+            type="button"
+            className="icon-button ai-header-button"
+            aria-label={t('ai_recent')}
+            title={t('ai_recent')}
+            disabled={generating || awaitingAnswers}
+            aria-expanded={recentOpen}
+            data-testid="ai-recent"
+            onClick={() => setRecentOpen(!recentOpen)}
+          >
+            <Icon name="history" size={14} />
+          </button>
           {readiness === 'ready' && (
             <button
               type="button"
@@ -555,6 +823,14 @@ export default function AiAssistantBar({
         </div>
       </div>
 
+      {recentOpen && (
+        <AiRecentSearches
+          onClose={() => setRecentOpen(false)}
+          onOpen={({ id, filters }) =>
+            void runLocalSearch({ kind: 'recent', id }, formatAiHistoryFilters(filters))
+          }
+        />
+      )}
       <div
         ref={threadRef}
         className="ai-thread"
@@ -564,7 +840,7 @@ export default function AiAssistantBar({
         aria-label={t('ai_thread_region')}
         data-testid="ai-thread"
       >
-        {turns.length === 0 ? (
+        {turns.length === 0 && attachedClips.length === 0 ? (
           <div className="ai-thread-empty">
             <Icon name="robot" size={20} className="ai-target-icon" />
             <p>{t('ai_thread_empty')}</p>
@@ -579,7 +855,7 @@ export default function AiAssistantBar({
               <div className="ai-turn" key={turn.id}>
                 <UserMessage
                   text={turn.prompt || t('ai_image_any_text')}
-                  clip={turn.attachedClip}
+                  clips={turn.attachedClips}
                 />
                 {turn.clarifications.map(({ question, answer }, index) => (
                   <Fragment key={index}>
@@ -680,8 +956,7 @@ export default function AiAssistantBar({
                     )}
                     {reply.kind === 'text' && isLatest && (
                       <div className="ai-result-actions">
-                        {turn.attachedClip?.id === attachedClip?.id &&
-                          turn.attachedClip?.revision === attachedClip?.revision &&
+                        {attachedClips.length === 0 &&
                           reply.text.length <= 512 &&
                           /[?？]\s*$/.test(reply.text) && (
                             <button
@@ -732,99 +1007,34 @@ export default function AiAssistantBar({
         )}
       </div>
 
+      <AiAttachmentCards
+        clips={attachedClips}
+        thumbnails={thumbnails}
+        onRemove={removeAttachment}
+      />
       <div className="ai-composer" hidden={awaitingAnswers}>
-        {attachedClip && (
-          <div className="ai-attached-clip" data-testid="ai-attached-clip">
-            {attachedClip.thumbnail ? (
-              <img
-                className="ai-attachment-thumbnail"
-                src={attachedClip.thumbnail}
-                alt={t('image')}
-              />
-            ) : (
-              <Icon name="paperclip" size={12} />
-            )}
-            <span className="ai-attached-tag">{t('ai_attached_label')}</span>
-            <span className="ai-attached-excerpt" title={attachedClip.excerpt}>
-              {attachedClip.excerpt}
-            </span>
-            <button
-              type="button"
-              className="ai-attached-remove"
-              aria-label={t('ai_remove_attached')}
-              title={t('ai_remove_attached')}
-              data-testid="ai-remove-attached"
-              disabled={generating}
-              onClick={removeAttachedClip}
-            >
-              <Icon name="close" size={12} />
-            </button>
+        <AiCommandMenu commands={commandChoices} active={activeCommand} onChoose={runCommand} />
+        {attachedClips.length > 0 && (
+          <div className="ai-quick-chips" role="group" aria-label={t('ai_assistant')}>
+            {(attachedKind === 'image'
+              ? attachedClips.length > 1
+                ? IMAGE_PROMPTS_MANY
+                : IMAGE_PROMPTS
+              : QUICK_PROMPTS
+            ).map((item) => (
+              <button
+                key={item.id}
+                data-testid={`ai-quick-${item.id}`}
+                type="button"
+                className="ai-chip"
+                disabled={generating}
+                onClick={() => applyQuickPrompt(item.promptKey)}
+              >
+                {t(item.labelKey)}
+              </button>
+            ))}
           </div>
         )}
-
-        <div className="ai-toolbar">
-          {attachedClip ? (
-            <div className="ai-quick-chips" role="group" aria-label={t('ai_assistant')}>
-              {(attachedClip.type === 'image' ? IMAGE_PROMPTS : QUICK_PROMPTS).map((item) => (
-                <button
-                  key={item.id}
-                  data-testid={`ai-quick-${item.id}`}
-                  type="button"
-                  className="ai-chip"
-                  disabled={generating}
-                  onClick={() => applyQuickPrompt(item.promptKey)}
-                >
-                  {t(item.labelKey)}
-                </button>
-              ))}
-            </div>
-          ) : (
-            <select
-              id="ai-search-mode"
-              className="ai-chip"
-              aria-label={t('ai_search_mode')}
-              value={imageSearch}
-              disabled={generating}
-              onChange={(event) => {
-                revokeApproval();
-                setImageSearch(event.target.value as ImageSearch | '');
-                focusInputEnd();
-              }}
-            >
-              <option value="">{t('ai_ask')}</option>
-              <option value="object">{t('ai_search_object')}</option>
-              <option value="text">{t('ai_search_writing')}</option>
-            </select>
-          )}
-          {!attachedClip ? (
-            <button
-              type="button"
-              className="ai-chip ai-chip--attach"
-              data-testid="ai-attach-selected"
-              disabled={generating || !attachableClip}
-              title={attachableClip?.excerpt ?? t('ai_attach_selected_hint')}
-              onClick={attachCurrentClip}
-            >
-              <Icon name="paperclip" size={12} />
-              <span>
-                {t(attachableClip?.type === 'image' ? 'ai_attach_image' : 'ai_attach_selected')}
-              </span>
-            </button>
-          ) : attachableDiffers ? (
-            <button
-              type="button"
-              className="ai-chip ai-chip--attach"
-              data-testid="ai-replace-attached"
-              disabled={generating}
-              title={attachableClip.excerpt}
-              onClick={attachCurrentClip}
-            >
-              <Icon name="paperclip" size={12} />
-              <span>{t('ai_replace_attached')}</span>
-            </button>
-          ) : null}
-        </div>
-
         {readiness === 'ready' && (
           <AiModelControls
             key={settings.revision}
@@ -851,16 +1061,13 @@ export default function AiAssistantBar({
             spellCheck={false}
             value={prompt}
             readOnly={generating}
-            placeholder={t(
-              imageSearch === 'object'
-                ? 'ai_search_object_hint'
-                : imageSearch === 'text'
-                  ? 'ai_search_writing_hint'
-                  : 'ai_prompt_placeholder',
-            )}
+            onFocus={() => setInputFocused(true)}
+            onBlur={() => setInputFocused(false)}
+            placeholder={t('ai_prompt_placeholder')}
             aria-label={t('ai_prompt_label')}
             onChange={(event) => {
               revokeApproval();
+              setCommandIndex(0);
               setPrompt(event.target.value);
             }}
             onCompositionStart={() => {
@@ -914,6 +1121,7 @@ export default function AiAssistantBar({
           onTrashFailed={(message) => finishHistory(message, true)}
         />
       )}
+      <AiPanelResizer />
       {panel}
     </>
   );

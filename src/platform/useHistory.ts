@@ -692,6 +692,7 @@ export function useHistory(
     collections: collections?.items ?? [],
     items,
     itemsByPosition,
+    thumbnails,
     visibleRows,
     displayedScope,
     snapshotKey: page?.key ?? '',

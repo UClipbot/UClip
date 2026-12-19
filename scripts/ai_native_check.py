@@ -70,12 +70,25 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     results = '[data-testid=ai-search-results]'
     row = results + ' [data-row-main]'
 
-    def press_row(code, ctrl=False):
+    def press_row(code, ctrl=False, selector=row):
         execute("""const row = document.querySelector(arguments[0]);
             row.focus();
             row.dispatchEvent(new KeyboardEvent('keydown',
               {key:arguments[1],code:arguments[1],ctrlKey:arguments[2],bubbles:true,cancelable:true}));""",
-            [row, code, ctrl])
+            [selector, code, ctrl])
+
+    def add_to_ai():
+        draft = execute('return document.querySelector("#ai-prompt-input")?.value ?? ""')
+        click('.clip-row.selected .row-more')
+        shown('[data-testid=add-to-ai]')
+        click('[data-testid=add-to-ai]')
+        shown('[data-testid=ai-attachment-card]')
+        assert execute('''
+            const field = document.querySelector('#ai-prompt-input');
+            const cards = document.querySelector('[data-testid=ai-attached-clip]');
+            return field.value === arguments[0] && !cards.closest('.ai-input-box') &&
+                cards.getBoundingClientRect().bottom <= field.getBoundingClientRect().top;
+        ''', [draft]), 'Expected attachment previews above the input with the draft unchanged'
 
     def transcript():
         return execute('return document.querySelector("#ai-assistant-panel [role=log]").innerText')
@@ -205,6 +218,18 @@ print(json.dumps(dict(type='turn.completed')))
             shown('#ai-prompt-input')
             wait(lambda: execute('return innerWidth') == base_width + 360, 'reopen AI after restoring')
         check_split('.history-panel')
+        divider = '.workspace-with-ai [role=separator]'
+        shown(divider)
+        def panel_width():
+            return execute('return document.querySelector("#ai-assistant-panel").getBoundingClientRect().width')
+        initial_width = panel_width()
+        press_row('ArrowLeft', selector=divider)
+        wait(lambda: panel_width() > initial_width, 'transfer width from list to assistant')
+        check_split('.history-panel')
+        assert execute('return innerWidth') == base_width + 360
+        assert execute('return document.querySelector(".history-panel").clientWidth') < list_width
+        execute('document.querySelector(arguments[0]).dispatchEvent(new MouseEvent("dblclick", {bubbles:true}))', [divider])
+        wait(lambda: panel_width() == initial_width, 'reset the assistant split')
         assert execute('return document.querySelector("#history-search-panel").hidden')
         assert 'Codex' in execute('return document.querySelector(".ai-target-text").innerText')
         shown('#ai-chat-model-select')
@@ -224,6 +249,11 @@ print(json.dumps(dict(type='turn.completed')))
         click('[data-testid=ai-send]')
         shown('[data-testid=ai-result]')
         assert execute('return document.querySelector(".ai-result-text").innerText') == 'CLI reply'
+        field('#ai-prompt-input', '尚未发出的草稿')
+        press_row('ArrowUp', selector='#ai-prompt-input')
+        wait(lambda: execute('return document.querySelector("#ai-prompt-input").value') == '你有哪些功能？', 'recall submitted input')
+        press_row('ArrowDown', selector='#ai-prompt-input')
+        wait(lambda: execute('return document.querySelector("#ai-prompt-input").value') == '尚未发出的草稿', 'recover draft')
         field('#ai-prompt-input', '查找包含设计稿或周报的记录')
         assert '你有哪些功能？' in transcript() and 'CLI reply' in transcript()
         click('[data-testid=ai-send]')
@@ -255,7 +285,7 @@ print(json.dumps(dict(type='turn.completed')))
         shown('[data-testid=ai-error]')
         same_selection()
         assert not execute('return !!document.querySelector("[data-testid=ai-attached-clip]")')
-        click('[data-testid=ai-attach-selected]')
+        add_to_ai()
         assert execute('return document.querySelector("[data-testid=ai-attached-clip]").innerText.includes("项目周报草稿")')
         field('#ai-prompt-input', '帮我润色这份周报')
         click('[data-testid=ai-send]')
@@ -423,8 +453,31 @@ print(json.dumps(dict(type='turn.completed')))
             assert len(requests) == 9
             assert all('项目周报' not in str(req) and '会议链接' not in str(req) for req in requests)
             wait(lambda: execute('return document.querySelectorAll("[data-row-main]").length') == 2, 'remaining rows')
+            press_row('KeyA', True, '[data-row-main]')
+            wait(lambda: execute('return document.querySelectorAll(".clip-row.selected").length') == 2, 'select two texts')
+            add_to_ai()
+            # Changing the selection does not replace an explicitly attached group.
+            click('[data-row-main]')
+            assert execute('return document.querySelectorAll("[data-testid=ai-remove-attached]").length') == 2
+            assert execute('''
+                const previews = document.querySelectorAll('[data-testid=ai-attachment-card] .ai-attached-excerpt');
+                return previews.length === 2 && previews[0].textContent.includes('置顶保留') &&
+                    previews[1].textContent.includes('更新后的项目周报草稿');
+            ''')
+            assert len(requests) == 9
+            submit('按顺序概括两条记录', {'content': '两条摘要'}, '[data-testid=ai-processed-preview]')
+            assert len(requests) == 10
+            content = requests[-1][2]['messages'][1]['content']
+            assert content.index('置顶保留') < content.index('更新后的项目周报草稿')
+            assert '临时备注' not in content and report['id'] not in content and '会议链接' not in content
+            assert not execute('return !!document.querySelector("[data-testid=ai-attached-clip]")')
+            click('[data-testid=footer-ai]')
+            wait(lambda: not execute('return !!document.querySelector("#ai-assistant-panel")'), 'close before adding a record')
+            wait(lambda: execute('return innerWidth') == base_width, 'collapse after batch')
             click('.clip-row:last-of-type [data-row-main]')
-            click('[data-testid=ai-attach-selected]')
+            add_to_ai()
+            wait(lambda: execute('return innerWidth') == base_width + 360, 'item menu reopens the assistant')
+            assert len(requests) == 10
             submit('翻译成英文', {'content': 'Weekly report draft'}, '[data-testid=ai-copy-result]')
             assert '翻译成英文' in transcript() and 'Weekly report draft' in transcript()
             assert execute('return document.querySelector(".history-panel").innerText.includes("Weekly report draft")')
@@ -445,8 +498,7 @@ print(json.dumps(dict(type='turn.completed')))
             wait(lambda: len(history()) == 3, 'saved new record')
             wait(lambda: not execute('return !!document.querySelector("[data-testid=ai-processed-preview]")'), 'temporary preview cleared')
             assert any(i['preview'] == 'Weekly report draft' for i in history())
-            if execute('return !!document.querySelector("[data-testid=ai-remove-attached]")'):
-                click('[data-testid=ai-remove-attached]')
+            assert not execute('return !!document.querySelector("[data-testid=ai-attached-clip]")')
             encoded = 'SGVsbG8sIFVDbGlwIQ=='
             action('create_text', text=encoded)
             action('create_text', text='这段说明提到了 Base64，但内容没有经过编码。')
@@ -624,7 +676,8 @@ print(json.dumps(dict(type='turn.completed')))
             subprocess.run(['xdotool', 'windowsize', window, '750', '620'], check=True)
             wait(lambda: execute('return innerWidth > 700 && innerWidth < 800 && innerHeight > 530'), 'image search window resized')
             click('[data-testid=footer-ai]')
-            shown('#ai-search-mode')
+            shown('#ai-prompt-input')
+            assert not execute('return !!document.querySelector("#ai-search-mode,[data-testid=ai-attach-selected]")')
             confirm = '[data-testid=ai-scan-confirm]'
             before = len(requests)
             submit('找画有 ruler 的图片', tool('search_history', kind='image', visual='ruler'), confirm)
@@ -645,6 +698,17 @@ print(json.dumps(dict(type='turn.completed')))
             assert action('image_insight',id=ruler['id'])['description'] == yellow['description']
             assert action('image_insight',id=other['id'])['visibleText'] == blue['text']
             assert next(i for i in history() if i['id']==ruler['id'])['note'] == 'private annotation'
+            # Reopen the saved search without a planner call or a new offer for the known miss.
+            click('[data-testid=footer-ai]')
+            wait(lambda: not execute('return !!document.querySelector("#ai-assistant-panel")'), 'close after scan')
+            click('[data-testid=footer-ai]')
+            shown('#ai-prompt-input')
+            field('#ai-prompt-input', '/history')
+            click('[data-testid=ai-send]')
+            shown('[data-testid=ai-reopen]')
+            click('[data-testid=ai-reopen]')
+            shown(row)
+            assert len(requests) == before + 2 and not execute('return !!document.querySelector(arguments[0])',[confirm])
             assert execute('return document.querySelector(arguments[0]).closest("[data-clip-id]").dataset.clipId',[row]) == ruler['id']
             click(row)
             press_row('Space')
@@ -655,25 +719,34 @@ print(json.dumps(dict(type='turn.completed')))
             shown(row)
             def local_search(mode, term, expected):
                 previous = len(requests)
-                select('#ai-search-mode', mode)
-                field('#ai-prompt-input', term)
+                field('#ai-prompt-input', ('/ocr ' if mode == 'text' else '/image ') + term)
                 click('[data-testid=ai-send]')
                 shown(confirm)
                 wait(lambda: execute('return document.querySelector(arguments[0])?.closest("[data-clip-id]").dataset.clipId',[row]) == expected, 'cached image match')
                 assert '1 张' in execute('return document.querySelector(arguments[0]).textContent', [confirm])
                 assert len(requests) == previous
             previous = len(requests)
-            select('#ai-search-mode', 'text')
-            field('#ai-prompt-input', '')
+            field('#ai-prompt-input', '/ocr')
             click('[data-testid=ai-send]')
             wait(lambda: execute('return document.querySelectorAll(arguments[0]).length === 2', [row]), 'cached images with any writing')
             assert len(requests) == previous
+            press_row('KeyA', True)
+            wait(lambda: execute('return document.querySelectorAll(".clip-row.selected").length') == 2, 'select both images')
+            add_to_ai()
+            wait(lambda: execute('''
+                const thumbs = document.querySelectorAll('[data-testid=ai-attachment-card] img');
+                return thumbs.length === 2 && [...thumbs].every(img => img.naturalWidth > 0);
+            '''), 'both attachment thumbnails')
+            submit('比较这两张图片', {'content': '黄色和蓝色'}, '[data-testid=ai-processed-preview]')
+            assert len(requests) == previous + 1 and sent_images() == pixels
+            assert not execute('return !!document.querySelector("[data-testid=ai-attached-clip]")')
+            before = len(requests)
             local_search('text', 'sample 123', other['id'])
             click('[data-testid=ai-scan-skip]')
             local_search('object', 'Ruler', ruler['id'])
             answers.append(dict(content=json.dumps(dict(images=[dict(blue,index=1)]))))
             click(confirm)
-            wait(lambda: len(requests) == before+3 and not execute('return !!document.querySelector("[data-testid=ai-cancel]")'), 'unmatched image scanned')
+            wait(lambda: len(requests) == before+1 and not execute('return !!document.querySelector("[data-testid=ai-cancel]")'), 'unmatched image scanned')
             assert sent_images() == [pixels[1]]
             shown(row)
             click(row)
@@ -687,7 +760,7 @@ print(json.dumps(dict(type='turn.completed')))
             click('.detail-toolbar button')
             shown(row)
             click(row)
-            click('[data-testid=ai-attach-selected]')
+            add_to_ai()
             shown('[data-testid=ai-quick-read]')
             click('[data-testid=ai-quick-read]')
             capture('ai-attachment')

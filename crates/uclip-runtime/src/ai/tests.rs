@@ -54,66 +54,72 @@ struct MockServer {
 
 impl MockServer {
     fn spawn(behavior: MockBehavior) -> Self {
+        Self::spawn_sequence(vec![behavior])
+    }
+
+    fn spawn_sequence(behaviors: Vec<MockBehavior>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
         let (req_tx, req_rx) = mpsc::channel();
 
         let handle = thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            && std::time::Instant::now() < deadline =>
-                    {
-                        thread::sleep(Duration::from_millis(5))
-                    }
-                    _ => return,
-                }
-            };
-            stream.set_nonblocking(false).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            if let Some(recorded) = read_http_request(&mut stream) {
-                let _ = req_tx.send(recorded);
-            }
-            match behavior {
-                MockBehavior::Respond {
-                    status,
-                    extra_headers,
-                    body,
-                } => {
-                    write_http_response(&mut stream, status, &extra_headers, &body);
-                }
-                MockBehavior::DelayRespond {
-                    delay,
-                    status,
-                    body,
-                } => {
-                    thread::sleep(delay);
-                    write_http_response(&mut stream, status, &[], &body);
-                }
-                MockBehavior::HoldUntilRelease {
-                    started,
-                    release,
-                    body,
-                } => {
-                    let _ = started.send(());
-                    let _ = release.recv_timeout(Duration::from_secs(5));
-                    write_http_response(&mut stream, 200, &[], &body);
-                }
-                MockBehavior::OversizedStream { chunk, repeats } => {
-                    let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
-                    let _ = stream.write_all(header.as_bytes());
-                    for _ in 0..repeats {
-                        if stream.write_all(chunk.as_bytes()).is_err() {
-                            break;
+            for behavior in behaviors {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(5))
                         }
+                        _ => return,
                     }
-                    let _ = stream.flush();
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                if let Some(recorded) = read_http_request(&mut stream) {
+                    let _ = req_tx.send(recorded);
+                }
+                match behavior {
+                    MockBehavior::Respond {
+                        status,
+                        extra_headers,
+                        body,
+                    } => {
+                        write_http_response(&mut stream, status, &extra_headers, &body);
+                    }
+                    MockBehavior::DelayRespond {
+                        delay,
+                        status,
+                        body,
+                    } => {
+                        thread::sleep(delay);
+                        write_http_response(&mut stream, status, &[], &body);
+                    }
+                    MockBehavior::HoldUntilRelease {
+                        started,
+                        release,
+                        body,
+                    } => {
+                        let _ = started.send(());
+                        let _ = release.recv_timeout(Duration::from_secs(5));
+                        write_http_response(&mut stream, 200, &[], &body);
+                    }
+                    MockBehavior::OversizedStream { chunk, repeats } => {
+                        let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(header.as_bytes());
+                        for _ in 0..repeats {
+                            if stream.write_all(chunk.as_bytes()).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = stream.flush();
+                    }
                 }
             }
         });
@@ -1873,6 +1879,207 @@ async fn ollama_image_and_clarifications_are_tool_free_and_only_attach_once() {
     assert!(messages[3].get("images").is_none());
 }
 
+fn vision_response(count: usize) -> MockBehavior {
+    let items: Vec<_> = (1..=count)
+        .map(|index| {
+            serde_json::json!({
+                "index":index, "matches":false, "description":format!("image {index}"),
+                "tags":["刻度"], "text":"15 cm"
+            })
+        })
+        .collect();
+    let answer = serde_json::json!({"images": items}).to_string();
+    MockBehavior::Respond {
+        status: 200,
+        extra_headers: vec![],
+        body: serde_json::json!({"message":{"role":"assistant","content":answer},"done":true,"done_reason":"stop"}).to_string(),
+    }
+}
+
+fn save_vision_config(svc: &AiService, server: &MockServer) -> String {
+    svc.save(
+        serde_json::from_value(serde_json::json!({
+            "enabled":true, "provider":"ollama", "baseUrl":server.base_url, "model":"vision"
+        }))
+        .unwrap(),
+    )
+    .unwrap()
+    .revision
+}
+
+#[tokio::test]
+async fn chat_sends_each_selection_in_one_ordered_request() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let dir = TempDir::new().unwrap();
+    let svc = AiService::open(dir.path());
+    let response = || MockBehavior::Respond {
+        status: 200,
+        extra_headers: vec![],
+        body: r#"{"message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}"#
+            .into(),
+    };
+    let server = MockServer::spawn_sequence(vec![response(), response()]);
+    let revision = save_vision_config(&svc, &server);
+    let image = |red| uclip_core::ClipPayload::Image {
+        width: 1,
+        height: 1,
+        rgba: vec![red, 0, 0, 255],
+    };
+    for (id, input) in [
+        (
+            "texts",
+            AssistantInput::Texts(vec!["first source".into(), "第二条".into()]),
+        ),
+        ("images", AssistantInput::Images(vec![image(9), image(3)])),
+    ] {
+        let result = svc
+            .generate_with_options(
+                id.into(),
+                revision.clone(),
+                "compare".into(),
+                vec![],
+                None,
+                async { Ok(Some(input)) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, Reply::Text("ok".into()));
+        let body: Value = serde_json::from_str(&server.recv_request().body).unwrap();
+        let user = &body["messages"][1];
+        if id == "texts" {
+            let content = user["content"].as_str().unwrap();
+            assert!(content.find("first source").unwrap() < content.find("第二条").unwrap());
+            assert_eq!(content.matches("<clip_data_").count(), 2);
+            assert!(user.get("images").is_none());
+        } else {
+            assert!(body.get("tools").is_none());
+            let images = user["images"].as_array().unwrap();
+            assert_eq!(images.len(), 2);
+            for (png, red) in images.iter().zip([9, 3]) {
+                let bytes = STANDARD.decode(png.as_str().unwrap()).unwrap();
+                assert_eq!(
+                    image::load_from_memory(&bytes).unwrap().to_rgba8().as_raw()[0],
+                    red
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn successive_approvals_advance_12_then_48_then_resume_without_resending_misses() {
+    use uclip_core::{ClipPayload, CoreService};
+    let dir = TempDir::new().unwrap();
+    let core = CoreService::open(dir.path().join("groups.db"))
+        .await
+        .unwrap();
+    let svc = AiService::open(dir.path());
+    for red in 1..=72 {
+        core.capture(ClipPayload::Image {
+            width: 1,
+            height: 1,
+            rgba: vec![red, 0, 0, 255],
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    let server = MockServer::spawn_sequence((0..6).map(|_| vision_response(12)).collect());
+    let revision = save_vision_config(&svc, &server);
+    let prepare = || {
+        ImageScan::prepare(
+            &core,
+            revision.clone(),
+            None,
+            Filters::image_query(ImageQuery::Object, "camera").unwrap(),
+        )
+    };
+    let mut scan = prepare().await.unwrap();
+    let initial: Vec<_> = scan
+        .candidates
+        .iter()
+        .map(|item| item.clip.id.clone())
+        .collect();
+    let mut sent = std::collections::HashSet::new();
+    for (id, count, done) in [("first", 12, 12), ("next", 48, 60), ("last", 12, 72)] {
+        scan = svc
+            .scan_images(&core, id.into(), scan, count, |_, _, _| {})
+            .await
+            .unwrap();
+        assert_eq!((scan.total, scan.remaining()), (72, 72 - done));
+        assert!(scan
+            .candidates
+            .iter()
+            .map(|item| &item.clip.id)
+            .eq(initial[done..].iter()));
+        for _ in 0..count / 12 {
+            let body: Value = serde_json::from_str(&server.recv_request().body).unwrap();
+            let images = body["messages"][1]["images"].as_array().unwrap();
+            assert_eq!(images.len(), 12);
+            for png in images {
+                assert!(
+                    sent.insert(png.as_str().unwrap().to_owned()),
+                    "the provider received a duplicate"
+                );
+            }
+        }
+        assert_eq!(sent.len(), done);
+        if done == 60 {
+            scan = prepare().await.unwrap();
+        }
+    }
+    assert_eq!(prepare().await.unwrap().remaining(), 0);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reopening_a_scan_skips_negatives_only_for_the_same_search() {
+    use uclip_core::{ClipPayload, CoreService};
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("resume.db");
+    let core = CoreService::open(path.clone()).await.unwrap();
+    let svc = AiService::open(dir.path());
+    let server = MockServer::spawn(vision_response(1));
+    let revision = save_vision_config(&svc, &server);
+    let image = |red| ClipPayload::Image {
+        width: 1,
+        height: 1,
+        rgba: vec![red, 0, 0, 255],
+    };
+    let original = core.capture(image(1)).await.unwrap().unwrap();
+    let filters = |term| Filters::image_query(ImageQuery::Object, term).unwrap();
+    let scan = ImageScan::prepare(&core, revision.clone(), None, filters("camera"))
+        .await
+        .unwrap();
+    let key = scan.filters.search_key().unwrap();
+    svc.scan_images(&core, "scan".into(), scan, 1, |_, _, _| {})
+        .await
+        .unwrap();
+    server.recv_request();
+    core.shutdown().await.unwrap();
+
+    let core = CoreService::open(path).await.unwrap();
+    let new_id = core.capture(image(2)).await.unwrap().unwrap();
+    let resume = || {
+        ImageScan::prepare(
+            &core,
+            revision.clone(),
+            None,
+            Filters::from_search_key(&key).unwrap(),
+        )
+    };
+    let restored = resume().await.unwrap();
+    assert_eq!(restored.candidates.len(), 1);
+    assert_eq!(restored.candidates[0].clip.id, new_id);
+    let other = ImageScan::prepare(&core, revision.clone(), None, filters("keyboard"))
+        .await
+        .unwrap();
+    assert_eq!(other.candidates.len(), 2);
+    core.clear_image_insight(original).await.unwrap();
+    assert_eq!(resume().await.unwrap().candidates.len(), 2);
+    core.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn image_scan_cancellation_preserves_only_completed_batches_and_merges_prior_evidence() {
     use uclip_core::{ClipPayload, ClipVersion, CoreService, ImageInsight};
@@ -1881,7 +2088,7 @@ async fn image_scan_cancellation_preserves_only_completed_batches_and_merges_pri
         .await
         .unwrap();
     let svc = AiService::open(dir.path());
-    for red in 1..=5 {
+    for red in 1..=13 {
         let id = core
             .capture(ClipPayload::Image {
                 width: 1,
@@ -1906,53 +2113,136 @@ async fn image_scan_cancellation_preserves_only_completed_batches_and_merges_pri
         .unwrap();
     }
     // The next pass only recognized the writing. Use the known object tag too.
-    let items:Vec<_> = (1..=4).map(|index| serde_json::json!({
-        "index":index, "matches":false, "description":"刻度", "tags":[" ", "刻度"], "text":"15 cm"
-    })).collect();
-    let answer = serde_json::json!({"images":items}).to_string();
-    let server = MockServer::spawn(MockBehavior::Respond {
-        status:200, extra_headers:vec![],
-        body:serde_json::json!({"message":{"role":"assistant","content":answer},"done":true,"done_reason":"stop"}).to_string(),
-    });
-    let saved = svc
-        .save(
-            serde_json::from_value(serde_json::json!({
-                "enabled":true, "provider":"ollama", "baseUrl":server.base_url, "model":"vision"
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    let server = MockServer::spawn(vision_response(12));
+    let revision = save_vision_config(&svc, &server);
     let query = || {
         serde_json::from_value(serde_json::json!({
             "kind":"image", "visual":"ruler", "image_text":"15 CM"
         }))
         .unwrap()
     };
-    let scan = ImageScan::prepare(&core, saved.revision.clone(), None, query())
+    let scan = ImageScan::prepare(&core, revision.clone(), None, query())
         .await
         .unwrap();
-    assert_eq!(scan.candidates.len(), 5);
-    let last = scan.candidates.last().unwrap().id.clone();
+    assert_eq!(scan.candidates.len(), 13);
+    let last = scan.candidates.last().unwrap().clip.id.clone();
     let result = svc
-        .scan_images(&core, "scan".into(), scan, 5, |n| {
-            assert_eq!(n, 4);
+        .scan_images(&core, "scan".into(), scan, 13, |n, batch, preview| {
+            if batch != 0 {
+                assert_eq!((n, batch), (0, 12));
+                return;
+            }
+            assert_eq!(n, 12);
+            assert_eq!(preview.unwrap().1.total, 12);
             svc.cancel("scan").unwrap();
         })
         .await;
     assert!(matches!(result, Err(AiError::Cancelled)));
     let body: Value = serde_json::from_str(&server.recv_request().body).unwrap();
-    assert_eq!(body["messages"][1]["images"].as_array().unwrap().len(), 4);
+    assert_eq!(body["messages"][1]["images"].as_array().unwrap().len(), 12);
     assert!(body.get("tools").is_none());
-    let next = ImageScan::prepare(&core, saved.revision, None, query())
+    let next = ImageScan::prepare(&core, revision, None, query())
         .await
         .unwrap();
     assert_eq!(next.candidates.len(), 1);
-    assert_eq!(next.candidates[0].id, last);
+    assert_eq!(next.candidates[0].clip.id, last);
     let hits = core
-        .filter_history(next.filters.history_filter().unwrap(), 10)
+        .filter_history(next.filters.history_filter().unwrap(), 20)
         .await
         .unwrap();
-    assert_eq!(hits.total, 4);
+    assert_eq!(hits.total, 12);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn image_scan_retries_only_oversized_batches_and_preserves_approved_order() {
+    use uclip_core::{ClipPayload, CoreService};
+    let dir = TempDir::new().unwrap();
+    let core = CoreService::open(dir.path().join("batches.db"))
+        .await
+        .unwrap();
+    let svc = AiService::open(dir.path());
+    for red in 1..=13 {
+        core.capture(ClipPayload::Image {
+            width: 1,
+            height: 1,
+            rgba: vec![red, 20, 30, 255],
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    let failure = |status| MockBehavior::Respond {
+        status,
+        extra_headers: vec![],
+        body: String::new(),
+    };
+    let server = MockServer::spawn_sequence(vec![
+        failure(401),
+        failure(429),
+        failure(413),
+        vision_response(4),
+        vision_response(4),
+        vision_response(2),
+    ]);
+    let revision = save_vision_config(&svc, &server);
+    let prepare = || {
+        ImageScan::prepare(
+            &core,
+            revision.clone(),
+            None,
+            Filters::image_query(ImageQuery::Text, "15 cm").unwrap(),
+        )
+    };
+    for err in [AiError::Auth, AiError::Rate] {
+        let result = svc
+            .scan_images(
+                &core,
+                "fail".into(),
+                prepare().await.unwrap(),
+                10,
+                |n, size, _| assert_eq!((n, size), (0, 10)),
+            )
+            .await;
+        assert_eq!(result.err(), Some(err));
+        server.recv_request();
+    }
+    let scan = prepare().await.unwrap();
+    assert_eq!(scan.candidates.len(), 13);
+    let ids: Vec<_> = scan.candidates.iter().map(|c| c.clip.id.clone()).collect();
+    // An unapproved stale candidate must never even be read.
+    core.delete_clip(ids[10].clone()).await.unwrap();
+    let progress = std::cell::RefCell::new(vec![]);
+    let done = svc
+        .scan_images(&core, "retry".into(), scan, 10, |n, size, preview| {
+            if let Some((_, page)) = preview {
+                assert_eq!(page.total, n);
+            }
+            progress.borrow_mut().push((n, size))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        *progress.borrow(),
+        [(0, 10), (0, 4), (4, 0), (4, 4), (8, 0), (8, 2), (10, 0)]
+    );
+    assert_eq!(done.candidates.len(), 3);
+    assert_eq!(done.candidates[0].clip.id, ids[10]);
+    let receive = || {
+        let body: Value = serde_json::from_str(&server.recv_request().body).unwrap();
+        assert!(body.get("tools").is_none());
+        body["messages"][1]["images"].as_array().unwrap().clone()
+    };
+    let original = receive();
+    assert_eq!(original.len(), 10);
+    for chunk in original.chunks(4) {
+        assert_eq!(receive(), chunk);
+    }
+    for (i, id) in ids[..10].iter().enumerate() {
+        let note = core.image_insight(id.clone()).await.unwrap().unwrap();
+        assert_eq!(note.description, format!("image {}", i % 4 + 1));
+    }
+    assert!(core.image_insight(ids[11].clone()).await.unwrap().is_none());
     core.shutdown().await.unwrap();
 }
 

@@ -1,0 +1,55 @@
+.ai-panel {
+  position: relative;
+}
+.ai-recent {
+  position: absolute;
+  z-index: 25;
+  top: 38px;
+  inset-inline: 8px;
+  max-height: calc(100% - 48px);
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: 0 6px 20px var(--modal-shadow);
+  color: var(--text);
+  font-size: 12px;
+}
+.ai-recent-head,
+.ai-recent-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ai-recent-head {
+  padding-inline-start: 5px;
+}
+.ai-recent-head strong {
+  margin-inline-end: auto;
+}
+.ai-recent p {
+  margin: 6px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.ai-recent-item {
+  width: 100%;
+  padding: 8px 6px;
+  text-align: start;
+  line-height: 1.45;
+  border-radius: 6px;
+}
+.ai-recent-item svg {
+  flex: none;
+  color: var(--muted);
+}
+.ai-recent-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-recent-item:is(:hover, :focus-visible) {
+  background: var(--selected);
+  color: var(--selected-text);
+}

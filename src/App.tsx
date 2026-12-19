@@ -55,7 +55,15 @@ import {
   type PluginSessionState,
 } from './components/PluginResultModal';
 import { useAiSettings } from './platform/useAiSettings';
-import { aiClient, aiErrorMessageKey, isAttachableClip, type AiPreview } from './platform/ai';
+import {
+  aiClient,
+  aiErrorMessageKey,
+  AI_MAX_ATTACHED_CLIPS,
+  describeAttachmentRejection,
+  evaluateAttachableClips,
+  type AiPreview,
+  type AttachedClip,
+} from './platform/ai';
 import { formatGlobalShortcut } from './platform/globalShortcut';
 import {
   PLUGIN_COPY_TOKEN_TTL_MS,
@@ -197,6 +205,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   aiOpenRef.current = aiOpen;
   const aiPanelRef = useRef<HTMLElement>(null);
   const [aiPreview, setAiPreview] = useState<AiPreview | null>(null);
+  const [attachmentRequest, setAttachmentRequest] = useState<AttachedClip[] | null>(null);
   const [settingsPage, setSettingsPage] = useState(() => {
     const page = new URLSearchParams(window.location.search).get('page');
     return page === 'ai' || page === 'plugins' ? page : 'capture';
@@ -264,6 +273,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const query = searchVisible && !aiSearch ? searchQuery : '';
   const regex = !aiSearch && historyRegex;
   const onAiDisabled = useEffectEvent(() => {
+    setAttachmentRequest(null);
     if (aiOpenRef.current) closeAi();
   });
   useEffect(() => {
@@ -737,6 +747,14 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       ]
     : Object.entries(viewTitles).map(([value, label]) => ({ value, label: t(label) }));
   const menuClip = menu?.clipId ? result.items.find((clip) => clip.id === menu.clipId) : undefined;
+  const menuAiAttachment =
+    menuClip && aiSettings?.enabled && view !== 'trash' && !aiTrashActive && !menuClip.deleted
+      ? evaluateAttachableClips(aiAttachmentTargets(menuClip), view, appearance.native)
+      : null;
+  const showMenuAddToAi =
+    menuAiAttachment &&
+    (menuAiAttachment.ok ||
+      (menuAiAttachment.count > 1 && selectedClips.some((clip) => clip.type !== 'file')));
   const menuClipPluginActions =
     appearance.native && selectedClips.length <= 1
       ? enabledPluginActionsForClip(pluginsState.plugins, menuClip)
@@ -1641,11 +1659,29 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     }
     viewport.current?.scrollToIndex(nextIndex);
   }
+  function aiAttachmentTargets(clip: Clip): Clip[] {
+    if (selectedClips.length > 1 && selectedIds.has(clip.id)) {
+      return appearance.native && selectionEntries.length <= AI_MAX_ATTACHED_CLIPS
+        ? [...selectionEntries].sort((a, b) => a.index - b.index).map(({ clip }) => clip)
+        : selectedClips;
+    }
+    return [clip];
+  }
+  function addClipToAi() {
+    if (!menuAiAttachment || !ready || batchBusy) return;
+    if (!menuAiAttachment.ok) {
+      setToast({ message: describeAttachmentRejection(menuAiAttachment.reason, t) });
+      return;
+    }
+    setAttachmentRequest(menuAiAttachment.clips);
+    if (!aiOpenRef.current) toggleAi();
+  }
   function closeAi() {
     clearViPrefix();
     clearPendingTarget();
     aiOpenRef.current = false;
     setAiOpen(false);
+    setAttachmentRequest(null);
     if (aiSearch) setPreview(null);
     setAiPreview(null);
     requestAnimationFrame(() => {
@@ -1671,6 +1707,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     setPreview(null);
     aiOpenRef.current = false;
     setAiOpen(false);
+    setAttachmentRequest(null);
     setAiPreview(null);
     if (searchVisible) {
       requestAnimationFrame(() => search.current?.focus({ preventScroll: true }));
@@ -2517,13 +2554,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     </div>
   );
 
-  const attachableClip =
-    !aiTrashActive &&
-    selectedClips.length === 1 &&
-    isAttachableClip(selectedClips[0], selectedClips.length, view, appearance.native)
-      ? selectedClips[0]!
-      : null;
-
   const titlebar = {
     onDrag: () => void windowAction(desktop.startDrag),
     onMinimize: () => void windowAction(desktop.minimize),
@@ -3060,7 +3090,13 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                 settings={aiSettings}
                 refreshSettings={refreshAiSettings}
                 panelRef={aiPanelRef}
-                attachableClip={attachableClip}
+                attachmentRequest={attachmentRequest}
+                thumbnails={live.thumbnails}
+                onAttachmentHandled={() =>
+                  setAttachmentRequest((current) =>
+                    current === attachmentRequest ? null : current,
+                  )
+                }
                 savingDisabled={live.mutating}
                 preview={aiPreview}
                 onPreviewChange={(next) => {
@@ -3217,14 +3253,32 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
             collectionActions(menuCollection)
           ) : menuClip ? (
             <>
+              {selectedClips.length <= 1 && (!appearance.native || !menuClip.deleted) && (
+                <button role="menuitem" onClick={() => menuAction(() => openPreview(menuClip))}>
+                  <Icon name="text" size={15} />
+                  {t('view_full_content')}
+                </button>
+              )}
+              {showMenuAddToAi && menuAiAttachment && (
+                <button
+                  role="menuitem"
+                  data-testid="add-to-ai"
+                  disabled={!ready || batchBusy}
+                  title={
+                    !menuAiAttachment.ok
+                      ? describeAttachmentRejection(menuAiAttachment.reason, t)
+                      : undefined
+                  }
+                  onClick={() => menuAction(addClipToAi)}
+                >
+                  <Icon name="robot" size={15} />
+                  {selectedClips.length > 1 && selectedIds.has(menuClip.id)
+                    ? t('ai_add_selected_to_chat', { 0: selectedClips.length })
+                    : t('ai_add_to_chat')}
+                </button>
+              )}
               {selectedClips.length <= 1 && (
                 <>
-                  {(!appearance.native || !menuClip.deleted) && (
-                    <button role="menuitem" onClick={() => menuAction(() => openPreview(menuClip))}>
-                      <Icon name="text" size={15} />
-                      {t('view_full_content')}
-                    </button>
-                  )}
                   {appearance.native &&
                     !menuClip.deleted &&
                     menuClip.type === 'text' &&
@@ -3410,9 +3464,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   </button>
                 </>
               )}
-              {(selectedClips.length <= 1 || (appearance.native && !menuClip.deleted)) && (
-                <div className="menu-separator" />
-              )}
+              {(selectedClips.length <= 1 ||
+                showMenuAddToAi ||
+                (appearance.native && !menuClip.deleted)) && <div className="menu-separator" />}
               <button
                 role="menuitem"
                 className={menuClip.deleted ? '' : 'destructive'}

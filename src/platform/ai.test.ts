@@ -6,29 +6,36 @@ import {
   AI_DEFAULT_BASE_URLS,
   AI_DEFAULT_PROVIDER,
   AI_ERROR_CODES,
+  AI_MAX_ATTACHED_CLIPS,
   aiErrorMessageKey,
   aiModelEfforts,
   aiModelOptions,
   aiProviderLabelKey,
+  buildAiAttachmentPayload,
   buildAiSettingsRequest,
   canReuseSavedKey,
   clipExcerpt,
   createRequestId,
   describeAiTarget,
+  describeAttachedClips,
+  describeAttachmentRejection,
   draftFromAiSettingsSnapshot,
+  evaluateAttachableClips,
   formatAiEndpoint,
+  formatAttachedClipsTitle,
   getAiConnectionMode,
   getAiReadiness,
   getDefaultBaseUrl,
-  isAttachableClip,
   isCliProvider,
   listedAiQuestion,
+  mergeAiAttachments,
   normalizeAiSettingsSnapshot,
   normalizeEndpoint,
   parseAiErrorCode,
   switchAiConnectionModeDraft,
   switchAiProviderDraft,
   toAttachedClip,
+  type AiAttachmentRejection,
   type AiSettingsSnapshot,
 } from './ai';
 
@@ -467,22 +474,16 @@ describe('readiness, target display, attachment rules, and request IDs', () => {
     }
   });
 
-  test('allows one versioned text or image attachment outside Trash', () => {
-    expect(isAttachableClip(baseClip, 1, 'all', true)).toBe(true);
-    expect(isAttachableClip(baseClip, 0, 'all', true)).toBe(false);
-    expect(isAttachableClip(baseClip, 2, 'all', true)).toBe(false);
-    expect(isAttachableClip({ ...baseClip, deleted: true }, 1, 'all', true)).toBe(false);
-    expect(isAttachableClip(baseClip, 1, 'trash', true)).toBe(false);
+  test('keeps the legacy single attachment rules for native and demo records', () => {
     const image = { ...baseClip, type: 'image' as const, image: 'thumbnail' };
-    expect(isAttachableClip(image, 1, 'all', true)).toBe(true);
-    expect(isAttachableClip(image, 1, 'trash', true)).toBe(false);
-    expect(isAttachableClip(image, 2, 'all', true)).toBe(false);
-    expect(isAttachableClip({ ...image, revision: undefined }, 1, 'all', true)).toBe(false);
-    expect(toAttachedClip(image).thumbnail).toBe('thumbnail');
-    expect(isAttachableClip({ ...baseClip, type: 'file' }, 1, 'all', true)).toBe(false);
-    expect(isAttachableClip({ ...baseClip, revision: undefined }, 1, 'all', true)).toBe(false);
+    expect(evaluateAttachableClips([image], 'all', true).ok).toBe(true);
+    expect(evaluateAttachableClips([image], 'trash', true).ok).toBe(false);
+    expect(evaluateAttachableClips([{ ...image, revision: undefined }], 'all', true).ok).toBe(
+      false,
+    );
     expect(
-      isAttachableClip({ ...baseClip, type: 'link', revision: undefined }, 1, 'all', false),
+      evaluateAttachableClips([{ ...baseClip, type: 'link', revision: undefined }], 'all', false)
+        .ok,
     ).toBe(true);
   });
 
@@ -492,9 +493,29 @@ describe('readiness, target display, attachment rules, and request IDs', () => {
     expect(toAttachedClip(baseClip)).toEqual({
       id: 'clip-1',
       revision: 'rev-1',
-      excerpt: 'Hello world from UClip',
+      excerpt: 'Hello\nworld from UClip',
       source: 'Editor',
       type: 'text',
+    });
+  });
+
+  test('keeps a bounded multiline preview separate from the sent label and clip reference', () => {
+    const content = 'First line\n' + '🍊'.repeat(180);
+    const clip = toAttachedClip({ ...baseClip, content });
+    expect(clip.excerpt).toBe('First line\n' + '🍊'.repeat(148) + '…');
+    const summary = describeAttachedClips([clip], (key) => key);
+    expect(summary?.messageLabel).toBe('First line ' + '🍊'.repeat(56) + '…');
+    expect(buildAiAttachmentPayload([clip])).toEqual({
+      clip: { id: 'clip-1', revision: 'rev-1', kind: 'text' },
+    });
+  });
+
+  test('uses the available image thumbnail for the card without including it in the request', () => {
+    const image = 'data:image/png;base64,AA==';
+    const clip = toAttachedClip({ ...baseClip, type: 'image', image, content: '800 × 600' });
+    expect(clip).toMatchObject({ thumbnail: image, excerpt: '800 × 600' });
+    expect(buildAiAttachmentPayload([clip])).toEqual({
+      clip: { id: 'clip-1', revision: 'rev-1', kind: 'image' },
     });
   });
 
@@ -529,5 +550,213 @@ describe('listedAiQuestion', () => {
       '选哪个？\n- A\n- B\n- C\n- D\n- E\n- F\n- G',
     ])
       expect(listedAiQuestion(text)).toBeNull();
+  });
+});
+
+describe('multi-clip attachment rules, snapshots, and IPC payloads', () => {
+  const makeText = (index: number, overrides: Partial<Clip> = {}): Clip => ({
+    ...baseClip,
+    id: `text-${index}`,
+    revision: `rev-${index}`,
+    content: `Text clip #${index}`,
+    ...overrides,
+  });
+
+  const makeImage = (index: number, overrides: Partial<Clip> = {}): Clip => ({
+    ...baseClip,
+    id: `img-${index}`,
+    revision: `irev-${index}`,
+    type: 'image',
+    title: `Screenshot ${index}`,
+    content: '',
+    image: `thumb-${index}`,
+    ...overrides,
+  });
+
+  test('allows 1 to 12 homogeneous text or image clips in display order', () => {
+    const texts = [makeText(3), makeText(1), makeText(2)];
+    const evaluatedTexts = evaluateAttachableClips(texts, 'all', true);
+    expect(evaluatedTexts.ok).toBe(true);
+    if (evaluatedTexts.ok) {
+      expect(evaluatedTexts.kind).toBe('text');
+      expect(evaluatedTexts.clips.map((c) => c.id)).toEqual(['text-3', 'text-1', 'text-2']);
+    }
+
+    const twelveImages = Array.from({ length: AI_MAX_ATTACHED_CLIPS }, (_, i) => makeImage(i + 1));
+    const evaluatedImages = evaluateAttachableClips(twelveImages, 'all', true);
+    expect(evaluatedImages.ok).toBe(true);
+    if (evaluatedImages.ok) {
+      expect(evaluatedImages.kind).toBe('image');
+      expect(evaluatedImages.clips).toHaveLength(12);
+      expect(evaluatedImages.clips[0]?.thumbnail).toBe('thumb-1');
+    }
+  });
+
+  test('rejects invalid selections without silent filtering', () => {
+    expect(evaluateAttachableClips([], 'all', true)).toEqual({
+      ok: false,
+      reason: 'empty',
+      count: 0,
+    });
+    expect(evaluateAttachableClips([makeText(1), makeText(2)], 'trash', true)).toEqual({
+      ok: false,
+      reason: 'trash',
+      count: 2,
+    });
+    expect(
+      evaluateAttachableClips([makeText(1), makeText(2, { deleted: true })], 'all', true),
+    ).toEqual({
+      ok: false,
+      reason: 'trash',
+      count: 2,
+    });
+    expect(
+      evaluateAttachableClips([makeText(1), makeText(2, { type: 'file' })], 'all', true),
+    ).toEqual({
+      ok: false,
+      reason: 'file',
+      count: 2,
+    });
+    expect(evaluateAttachableClips([makeText(1), makeImage(2)], 'all', true)).toEqual({
+      ok: false,
+      reason: 'mixed',
+      count: 2,
+    });
+    expect(
+      evaluateAttachableClips([makeText(1), makeText(2, { revision: undefined })], 'all', true),
+    ).toEqual({
+      ok: false,
+      reason: 'missing_revision',
+      count: 2,
+    });
+    expect(
+      evaluateAttachableClips([makeText(1), makeText(2, { id: 'text-1' })], 'all', true),
+    ).toEqual({
+      ok: false,
+      reason: 'duplicate',
+      count: 2,
+    });
+    const thirteen = Array.from({ length: AI_MAX_ATTACHED_CLIPS + 1 }, (_, i) => makeText(i + 1));
+    expect(evaluateAttachableClips(thirteen, 'all', true)).toEqual({
+      ok: false,
+      reason: 'limit',
+      count: 13,
+    });
+  });
+
+  test('preserves single clip IPC compatibility and sends only id/revision/kind for multi-clip', () => {
+    expect(buildAiAttachmentPayload([])).toEqual({ clip: null });
+    expect(buildAiAttachmentPayload([toAttachedClip(makeText(1))])).toEqual({
+      clip: { id: 'text-1', revision: 'rev-1', kind: 'text' },
+    });
+    const multi = buildAiAttachmentPayload([
+      toAttachedClip(makeImage(2)),
+      toAttachedClip(makeImage(1)),
+    ]);
+    expect(multi).toEqual({
+      clip: null,
+      clips: [
+        { id: 'img-2', revision: 'irev-2', kind: 'image' },
+        { id: 'img-1', revision: 'irev-1', kind: 'image' },
+      ],
+    });
+    expect(JSON.stringify(multi)).not.toContain('Screenshot');
+    expect(JSON.stringify(multi)).not.toContain('thumb-');
+  });
+
+  test('formats multi-clip summaries, numbered titles, and bilingual rejection hints', () => {
+    const attached = [
+      toAttachedClip(makeText(1)),
+      toAttachedClip(makeText(2)),
+      toAttachedClip(makeText(3)),
+    ];
+    expect(formatAttachedClipsTitle(attached)).toBe(
+      '1. Text clip #1\n2. Text clip #2\n3. Text clip #3',
+    );
+    for (const locale of ['en', 'zh-CN'] as const) {
+      const tr = (key: string, params?: Record<string, string | number>) =>
+        translate(locale, key, params);
+      const summary = describeAttachedClips(attached, tr);
+      expect(summary?.messageLabel).toContain('3');
+      expect(summary?.messageLabel).toContain('Text clip #1');
+      expect(summary?.title).toBe('1. Text clip #1\n2. Text clip #2\n3. Text clip #3');
+
+      const reasons: AiAttachmentRejection[] = [
+        'empty',
+        'trash',
+        'file',
+        'mixed',
+        'missing_revision',
+        'duplicate',
+        'limit',
+      ];
+      for (const reason of reasons) {
+        const message = describeAttachmentRejection(reason, tr);
+        expect(message).not.toMatch(/^ai_/);
+        expect(message.length).toBeGreaterThan(0);
+      }
+      expect(describeAttachmentRejection('limit', tr)).toContain('12');
+    }
+  });
+
+  test('merges attachments in add order, refreshes same id in place, and rejects limit/mixed without partial append', () => {
+    const t1 = toAttachedClip(makeText(1));
+    const t2 = toAttachedClip(makeText(2));
+    const t3 = toAttachedClip(makeText(3));
+    const t1Updated = toAttachedClip(makeText(1, { revision: 'rev-1b', content: 'Updated #1' }));
+    const img1 = toAttachedClip(makeImage(1));
+    const img2 = toAttachedClip(makeImage(2));
+    const file1 = toAttachedClip(makeText(99, { type: 'file', title: 'report.pdf', content: '' }));
+
+    expect(mergeAiAttachments([], [])).toEqual({ ok: false, reason: 'empty', count: 0 });
+
+    const appended = mergeAiAttachments([t1], [t3, t2]);
+    expect(appended).toEqual({ ok: true, kind: 'text', clips: [t1, t3, t2] });
+
+    const refreshed = mergeAiAttachments([t1, t2], [t3, t1Updated]);
+    expect(refreshed).toEqual({ ok: true, kind: 'text', clips: [t1Updated, t2, t3] });
+
+    const images = mergeAiAttachments([img1], [img2]);
+    expect(images).toEqual({ ok: true, kind: 'image', clips: [img1, img2] });
+
+    const currentCopy = [t1, t2];
+    const mixed = mergeAiAttachments(currentCopy, [t3, img1]);
+    expect(mixed).toEqual({ ok: false, reason: 'mixed', count: 4 });
+    expect(mergeAiAttachments([img1], [t1])).toEqual({ ok: false, reason: 'mixed', count: 2 });
+    expect(mergeAiAttachments([t1], [file1])).toEqual({ ok: false, reason: 'file', count: 2 });
+    expect(mergeAiAttachments([t1], [{ ...t2, revision: '   ' }])).toEqual({
+      ok: false,
+      reason: 'missing_revision',
+      count: 2,
+    });
+    expect(currentCopy).toEqual([t1, t2]);
+
+    const twelve = Array.from({ length: AI_MAX_ATTACHED_CLIPS }, (_, i) =>
+      toAttachedClip(makeText(i + 1)),
+    );
+    const refreshedAtLimit = mergeAiAttachments(twelve, [t1Updated]);
+    expect(refreshedAtLimit.ok).toBe(true);
+    if (refreshedAtLimit.ok) {
+      expect(refreshedAtLimit.clips).toHaveLength(AI_MAX_ATTACHED_CLIPS);
+      expect(refreshedAtLimit.clips[0]).toEqual(t1Updated);
+    }
+
+    const eleven = twelve.slice(0, AI_MAX_ATTACHED_CLIPS - 1);
+    const thirteenth = toAttachedClip(makeText(13));
+    expect(mergeAiAttachments(eleven, [twelve[11]!, thirteenth])).toEqual({
+      ok: false,
+      reason: 'limit',
+      count: 13,
+    });
+    expect(mergeAiAttachments(twelve, [t1Updated, thirteenth])).toEqual({
+      ok: false,
+      reason: 'limit',
+      count: 13,
+    });
+    expect(mergeAiAttachments(twelve, [img1])).toEqual({
+      ok: false,
+      reason: 'mixed',
+      count: 13,
+    });
   });
 });

@@ -18,13 +18,6 @@
 .ai-scan .ai-result-actions {
   margin: 0;
 }
-.ai-attachment-thumbnail {
-  width: 32px;
-  height: 26px;
-  flex: none;
-  object-fit: contain;
-  border-radius: 4px;
-}
 .ai-image-note summary {
   cursor: pointer;
   font-weight: 600;
@@ -38,7 +31,6 @@
   overflow: auto;
   white-space: pre-wrap;
 }
-.ai-toolbar select.ai-chip,
 .ai-scan select.ai-chip {
   appearance: auto;
   cursor: pointer;

@@ -1,0 +1,56 @@
+.ai-composer {
+  position: relative;
+}
+.ai-command-menu {
+  position: absolute;
+  inset: auto 8px calc(100% + 4px);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: min(200px, 40vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--raised);
+  box-shadow: 0 8px 20px var(--modal-shadow);
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar) transparent;
+}
+.ai-command-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: left;
+}
+.ai-command-item.is-active {
+  background: var(--selected);
+  border-color: var(--selected-border);
+  color: var(--selected-text);
+}
+.ai-command-name {
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 600;
+  color: var(--accent);
+}
+.ai-command-desc {
+  min-width: 0;
+  flex: 1;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-command-item.is-active :is(.ai-command-name, .ai-command-desc) {
+  color: inherit;
+}

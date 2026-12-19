@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
 use crate::{AppError, ErrorCode, Language, SettingsSnapshot, Theme, UpdateSettings};
 
-pub const SCHEMA_VERSION: u32 = 29;
+pub const SCHEMA_VERSION: u32 = 30;
 pub(crate) const APPLICATION_ID: i64 = 0x434c4e58; // Stable database format ID (CLNX), independent of the product name.
 
 /// Owned by one dedicated worker. No Tauri handles or frontend state enter storage.
@@ -291,6 +291,22 @@ impl Storage {
                  BEGIN DELETE FROM image_insights WHERE id=OLD.id; END;",
             )?;
             tx.pragma_update(None, "user_version", 29)?;
+        }
+        if version < 30 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS ai_searches (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    filters TEXT NOT NULL UNIQUE CHECK(length(CAST(filters AS BLOB)) BETWEEN 1 AND 65536),
+                    touched INTEGER NOT NULL
+                 ) STRICT;
+                 CREATE TABLE IF NOT EXISTS ai_image_checks (
+                    search_id INTEGER NOT NULL REFERENCES ai_searches(id) ON DELETE CASCADE,
+                    clip_id TEXT NOT NULL REFERENCES image_insights(id) ON DELETE CASCADE,
+                    PRIMARY KEY(search_id, clip_id)
+                 ) STRICT;
+                 CREATE INDEX IF NOT EXISTS ai_image_checks_clip ON ai_image_checks(clip_id);",
+            )?;
+            tx.pragma_update(None, "user_version", 30)?;
         }
         tx.commit()?;
         connection.pragma_update(None, "journal_mode", "WAL")?;

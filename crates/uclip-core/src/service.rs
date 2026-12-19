@@ -625,6 +625,40 @@ impl CoreService {
         self.history_read_only(move |conn| Storage::read_clip_version_on(conn, &id, &revision))
             .await
     }
+    /// Read ordered text or image records in one snapshot. A stale item or
+    /// exhausted byte budget invalidates the entire selection.
+    pub async fn read_content_batch(
+        &self,
+        clips: Vec<crate::ClipVersion>,
+        kind: crate::ClipKind,
+        max_bytes: usize,
+    ) -> Result<Vec<crate::ClipPayload>, AppError> {
+        use crate::{ClipKind, ClipPayload};
+        self.history_read_only(move |conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            let mut remaining = max_bytes.min(crate::history::MAX_LOCAL_HISTORY_BYTES as usize);
+            let mut seen = std::collections::HashSet::new();
+            let mut items = Vec::new();
+            for clip in &clips {
+                if !seen.insert(&clip.id) {
+                    return Err(AppError::new(ErrorCode::InvalidInput));
+                }
+                let revision = crate::history::mutation_revision(&clip.expected_revision)?;
+                let item = Storage::read_active_clip(&snapshot, &clip.id, Some(revision))?;
+                let bytes = match (&item, kind) {
+                    (ClipPayload::Text(text), ClipKind::Text) => text.len(),
+                    (ClipPayload::Image { rgba, .. }, ClipKind::Image) => rgba.len(),
+                    _ => return Err(AppError::new(ErrorCode::Restricted)),
+                };
+                remaining = remaining
+                    .checked_sub(bytes)
+                    .ok_or_else(|| AppError::new(ErrorCode::LimitExceeded))?;
+                items.push(item);
+            }
+            Ok(items)
+        })
+        .await
+    }
     pub async fn read_clip_in_history(
         &self,
         id: String,

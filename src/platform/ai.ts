@@ -100,7 +100,7 @@ export interface AiClipRef {
 
 export type ImageSearch = 'object' | 'text';
 export type ImageInsight = { description: string; tags: string[]; visibleText: string };
-export type ScanOffer = { token: string; remaining: number };
+export type ScanOffer = { token: string; total: number; remaining: number };
 
 export type HistoryContentFormat = 'base64' | 'json';
 
@@ -160,11 +160,27 @@ type AiText = { kind: 'text'; text: string };
 export type AiPreview = AiText | (HistoryResult & { requestId: string });
 export type AiOutput = AiText | HistoryResult | { kind: 'questions'; questions: AiQuestion[] };
 
+export const AI_MAX_ATTACHED_CLIPS = 12;
+
+export interface RecentSearch {
+  id: string;
+  filters: HistoryResult['filters'];
+}
+
+export type LocalSearch =
+  { kind: 'list' } | { kind: 'search'; query: string } | { kind: 'recent'; id: string };
+export interface ScanProgress {
+  checked: number;
+  batch: number;
+  preview?: { id: string; page: HistoryPage };
+}
+
 export interface AiGenerateRequest {
   requestId: string;
   revision: string;
   prompt: string;
   clip: AiClipRef | null;
+  clips?: AiClipRef[];
   imageSearch?: ImageSearch;
   clarifications?: AiClarification[];
   options?: AiModelOptions;
@@ -177,6 +193,28 @@ export interface AttachedClip {
   source: string;
   type: ClipType;
   thumbnail?: string;
+}
+
+export type AiAttachmentKind = 'text' | 'image';
+
+export type AiAttachmentRejection =
+  'empty' | 'trash' | 'file' | 'mixed' | 'missing_revision' | 'duplicate' | 'limit';
+
+export type AttachableSelection =
+  | {
+      ok: true;
+      kind: AiAttachmentKind;
+      clips: AttachedClip[];
+    }
+  | {
+      ok: false;
+      reason: AiAttachmentRejection;
+      count: number;
+    };
+
+export interface AttachedClipsSummary {
+  messageLabel: string;
+  title: string;
 }
 
 export const AI_DEFAULT_BASE_URLS: Readonly<Record<AiApiProvider, string>> = {
@@ -432,32 +470,155 @@ export function describeAiTarget(
   };
 }
 
-export function clipExcerpt(text: string, maxChars = 68): string {
-  const compact = text.replace(/\s+/g, ' ').trim();
-  if (compact.length <= maxChars) return compact;
-  return `${compact.slice(0, Math.max(1, maxChars - 1))}…`;
+function truncateExcerpt(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  // Bound the work and keep both halves of supplementary characters together.
+  const chars = Array.from(text.slice(0, maxChars * 2 + 1));
+  return chars.length <= maxChars ? text : chars.slice(0, maxChars - 1).join('') + '…';
 }
 
-export function isAttachableClip(
-  clip: Clip | undefined,
-  selectedCount: number,
-  view: string,
-  native: boolean,
-): clip is Clip {
-  if (!clip || selectedCount !== 1 || view === 'trash' || clip.deleted) return false;
-  if (native) return (clip.type === 'text' || clip.type === 'image') && !!clip.revision;
-  return clip.type === 'text' || clip.type === 'link';
+export function clipExcerpt(text: string, maxChars = 68): string {
+  return truncateExcerpt(text.replace(/\s+/g, ' ').trim(), maxChars);
 }
 
 export function toAttachedClip(clip: Clip): AttachedClip {
   return {
     id: clip.id,
     revision: clip.revision ?? 'demo',
-    excerpt: clipExcerpt(clip.content || clip.title),
+    excerpt: truncateExcerpt(
+      (clip.content || clip.title)
+        .trim()
+        .replace(/\s+/g, (space) => (/[\r\n]/.test(space) ? '\n' : ' ')),
+      160,
+    ),
     source: clip.source,
     type: clip.type,
     thumbnail: clip.type === 'image' ? clip.image : undefined,
   };
+}
+
+function clipAttachmentKind(clip: Clip, native: boolean): AiAttachmentKind | null {
+  if (clip.type === 'text') return 'text';
+  if (clip.type === 'image') return native ? 'image' : null;
+  if (!native && clip.type === 'link') return 'text';
+  return null;
+}
+
+export function evaluateAttachableClips(
+  clips: readonly Clip[],
+  view: string,
+  native: boolean,
+): AttachableSelection {
+  const reject = (reason: AiAttachmentRejection): AttachableSelection => ({
+    ok: false,
+    reason,
+    count: clips.length,
+  });
+  if (!clips.length) return reject('empty');
+  if (clips.length > AI_MAX_ATTACHED_CLIPS) return reject('limit');
+  if (view === 'trash') return reject('trash');
+  const kind = clipAttachmentKind(clips[0]!, native);
+  if (!kind) return reject('file');
+  const seen = new Set<string>();
+  for (const clip of clips) {
+    if (clip.deleted) return reject('trash');
+    const current = clipAttachmentKind(clip, native);
+    if (!current) return reject('file');
+    if (current !== kind) return reject('mixed');
+    if (native && (!clip.revision?.trim() || !clip.id)) return reject('missing_revision');
+    if (seen.has(clip.id)) return reject('duplicate');
+    seen.add(clip.id);
+  }
+  return { ok: true, kind, clips: clips.map(toAttachedClip) };
+}
+
+function attachedClipKind(clip: AttachedClip): AiAttachmentKind | null {
+  if (clip.type === 'text' || clip.type === 'link') return 'text';
+  if (clip.type === 'image') return 'image';
+  return null;
+}
+
+export function mergeAiAttachments(
+  current: readonly AttachedClip[],
+  incoming: readonly AttachedClip[],
+): AttachableSelection {
+  const all = [...current, ...incoming];
+  if (!all.length) return { ok: false, reason: 'empty', count: 0 };
+  const kind = attachedClipKind(all[0]!);
+  if (!kind) return { ok: false, reason: 'file', count: all.length };
+
+  // Updating a Map entry refreshes its revision without moving it to the end.
+  const byId = new Map<string, AttachedClip>();
+  for (const clip of all) {
+    const next = attachedClipKind(clip);
+    if (!next) return { ok: false, reason: 'file', count: all.length };
+    if (next !== kind) return { ok: false, reason: 'mixed', count: all.length };
+    if (!clip.id || !clip.revision.trim()) {
+      return { ok: false, reason: 'missing_revision', count: all.length };
+    }
+    byId.set(clip.id, clip);
+  }
+  if (byId.size > AI_MAX_ATTACHED_CLIPS) return { ok: false, reason: 'limit', count: byId.size };
+  return { ok: true, kind, clips: [...byId.values()] };
+}
+
+function toAiClipRef(clip: AttachedClip): AiClipRef {
+  return {
+    id: clip.id,
+    revision: clip.revision,
+    kind: clip.type === 'image' ? 'image' : 'text',
+  };
+}
+
+export function buildAiAttachmentPayload(
+  clips: readonly AttachedClip[],
+): Pick<AiGenerateRequest, 'clip' | 'clips'> {
+  if (clips.length === 0) return { clip: null };
+  if (clips.length === 1) return { clip: toAiClipRef(clips[0]!) };
+  return { clip: null, clips: clips.map(toAiClipRef) };
+}
+
+export function formatAttachedClipsTitle(clips: readonly AttachedClip[]): string {
+  if (clips.length === 0) return '';
+  if (clips.length === 1) return clips[0]!.excerpt || clips[0]!.source;
+  return clips.map((clip, index) => `${index + 1}. ${clip.excerpt || clip.source}`).join('\n');
+}
+
+export function describeAttachedClips(
+  clips: readonly AttachedClip[],
+  translateFn: (key: string, params?: Record<string, string | number>) => string,
+): AttachedClipsSummary | null {
+  if (clips.length === 0) return null;
+  if (clips.length === 1) {
+    const clip = clips[0]!;
+    const text = clip.excerpt || clip.source;
+    return {
+      messageLabel: clipExcerpt(text),
+      title: text,
+    };
+  }
+  const isImage = clips[0]!.type === 'image';
+  const countLabel = translateFn(isImage ? 'ai_attached_images' : 'ai_attached_texts', {
+    0: clips.length,
+  });
+  const previewParts = clips
+    .slice(0, 2)
+    .map((clip) => clipExcerpt(clip.excerpt || clip.source, 28))
+    .filter(Boolean);
+  const brief = previewParts.join(' · ') + (clips.length > 2 ? ' …' : '');
+  return {
+    messageLabel: brief ? `${countLabel} · ${brief}` : countLabel,
+    title: formatAttachedClipsTitle(clips),
+  };
+}
+
+export function describeAttachmentRejection(
+  reason: AiAttachmentRejection,
+  translateFn: (key: string, params?: Record<string, string | number>) => string,
+): string {
+  return reason === 'empty'
+    ? translateFn('ai_attach_selected_hint')
+    : translateFn(`ai_attach_error_${reason}`, { 0: AI_MAX_ATTACHED_CLIPS });
 }
 
 export function createRequestId(): string {
@@ -496,8 +657,21 @@ export const aiClient = {
   openSettings: () => invokeAi<void>('open_ai_settings'),
   setPanelOpen: (open: boolean) => invokeAi<void>('set_ai_panel_open', { open }),
   generate: (request: AiGenerateRequest) => invokeAi<AiOutput>('ai_generate', { request }),
-  scanImages(requestId: string, token: string, count: number, update: (done: number) => void) {
-    const progress = new Channel<number>();
+  recentSearches: () => invokeAi<RecentSearch[]>('ai_recent_searches'),
+  clearSearches: () => invokeAi<void>('clear_ai_searches'),
+  localSearch: (
+    requestId: string,
+    revision: string,
+    options: AiModelOptions,
+    search: LocalSearch,
+  ) => invokeAi<HistoryResult>('ai_local_search', { requestId, revision, options, search }),
+  scanImages(
+    requestId: string,
+    token: string,
+    count: number,
+    update: (progress: ScanProgress) => void,
+  ) {
+    const progress = new Channel<ScanProgress>();
     progress.onmessage = update;
     return invokeAi<HistoryResult>('ai_scan_images', { requestId, token, count, progress });
   },
