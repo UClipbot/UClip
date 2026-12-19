@@ -220,16 +220,19 @@ fn service_is_send_sync_and_open_handles_missing_or_corrupt_file() {
     let svc = AiService::open(&missing_dir);
     let settings = svc.settings();
     assert!(!settings.enabled);
-    assert_eq!(settings.provider, AiProvider::Openai);
-    assert_eq!(settings.base_url, DEFAULT_OPENAI_BASE_URL);
+    assert_eq!(settings.provider, AiProvider::Codex);
+    assert!(settings.base_url.is_empty());
     assert!(settings.model.is_empty());
+    assert!(settings.cli_path.is_empty());
     assert!(!settings.has_key);
     assert!(Uuid::parse_str(&settings.revision).is_ok());
 
     fs::write(dir.path().join(CONFIG_FILE_NAME), b"{broken json").expect("write corrupt");
     let svc_corrupt = AiService::open(dir.path());
     assert!(!svc_corrupt.settings().enabled);
-    assert_eq!(svc_corrupt.settings().base_url, DEFAULT_OPENAI_BASE_URL);
+    assert_eq!(svc_corrupt.settings().provider, AiProvider::Codex);
+    assert!(svc_corrupt.settings().base_url.is_empty());
+    assert!(svc_corrupt.settings().cli_path.is_empty());
 
     // Unsafe URL written manually to disk must be rejected on load.
     fs::write(
@@ -239,7 +242,23 @@ fn service_is_send_sync_and_open_handles_missing_or_corrupt_file() {
         .expect("write tampered");
     let svc_tampered = AiService::open(dir.path());
     assert!(!svc_tampered.settings().enabled);
-    assert_eq!(svc_tampered.settings().provider, AiProvider::Openai);
+    assert_eq!(svc_tampered.settings().provider, AiProvider::Codex);
+    assert!(svc_tampered.settings().base_url.is_empty());
+    assert!(svc_tampered.settings().cli_path.is_empty());
+
+    // Unsafe CLI path or argument-like model written manually to disk must be rejected on load.
+    for tampered in [
+        r#"{"enabled":true,"provider":"codex","cliPath":"relative/codex","model":""}"#,
+        r#"{"enabled":true,"provider":"claude-code","cliPath":"","model":"--dangerously-skip-permissions"}"#,
+        r#"{"enabled":true,"provider":"antigravity","cliPath":"","model":"gpt-5 --full-auto"}"#,
+    ] {
+        fs::write(dir.path().join(CONFIG_FILE_NAME), tampered).expect("write tampered cli");
+        let svc_tampered_cli = AiService::open(dir.path());
+        assert!(!svc_tampered_cli.settings().enabled);
+        assert_eq!(svc_tampered_cli.settings().provider, AiProvider::Codex);
+        assert!(svc_tampered_cli.settings().cli_path.is_empty());
+        assert!(svc_tampered_cli.settings().model.is_empty());
+    }
 }
 
 #[test]
@@ -256,12 +275,21 @@ fn serde_contracts_match_camel_case_schema() {
         serde_json::to_string(&AiError::Clipboard).unwrap(),
         "\"clipboard\""
     );
+    assert_eq!(
+        serde_json::to_string(&AiError::CliNotFound).unwrap(),
+        "\"cliNotFound\""
+    );
+    assert_eq!(
+        serde_json::to_string(&AiError::CliFailed).unwrap(),
+        "\"cliFailed\""
+    );
 
     let settings = AiSettings {
         enabled: true,
         provider: AiProvider::Ollama,
         base_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
         model: "qwen3:4b".to_owned(),
+        cli_path: String::new(),
         has_key: false,
         revision: "rev-1".to_owned(),
     };
@@ -273,6 +301,7 @@ fn serde_contracts_match_camel_case_schema() {
             "provider": "ollama",
             "baseUrl": "http://127.0.0.1:11434",
             "model": "qwen3:4b",
+            "cliPath": "",
             "hasKey": false,
             "revision": "rev-1",
         })
@@ -284,6 +313,7 @@ fn serde_contracts_match_camel_case_schema() {
         .unwrap();
     assert!(parsed.enabled);
     assert_eq!(parsed.provider, AiProvider::Openai);
+    assert!(parsed.cli_path.is_empty());
     assert_eq!(parsed.api_key, None);
     assert!(!format!("{parsed:?}").contains("sk-"));
 }
@@ -370,6 +400,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             provider: AiProvider::Openai,
             base_url: "https://api.openai.com/v1".to_owned(),
             model: "gpt-4o-mini".to_owned(),
+            cli_path: String::new(),
             api_key: None,
         })
         .unwrap_err();
@@ -383,6 +414,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             provider: AiProvider::Openai,
             base_url: "https://api.openai.com/v1/".to_owned(),
             model: "gpt-4o-mini".to_owned(),
+            cli_path: String::new(),
             api_key: Some("sk-secret-value".to_owned()),
         })
         .unwrap();
@@ -409,6 +441,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             provider: AiProvider::Openai,
             base_url: "https://api.openai.com/v1".to_owned(),
             model: "gpt-4.1-mini".to_owned(),
+            cli_path: String::new(),
             api_key: None,
         })
         .unwrap();
@@ -423,6 +456,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             provider: AiProvider::Openai,
             base_url: "https://other.example.com/v1".to_owned(),
             model: "gpt-4.1-mini".to_owned(),
+            cli_path: String::new(),
             api_key: None,
         })
         .unwrap_err();
@@ -437,6 +471,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             provider: AiProvider::Openai,
             base_url: "https://api.openai.com/v1".to_owned(),
             model: "gpt-4.1-mini".to_owned(),
+            cli_path: String::new(),
             api_key: Some("sk-should-not-keep".to_owned()),
         })
         .unwrap();
@@ -451,6 +486,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             provider: AiProvider::Openai,
             base_url: "https://api.openai.com/v1".to_owned(),
             model: "gpt-4.1-mini".to_owned(),
+            cli_path: String::new(),
             api_key: None,
         })
         .unwrap_err();
@@ -476,6 +512,7 @@ async fn openai_test_and_generate_work_without_mutating_saved_config() {
         provider: AiProvider::Openai,
         base_url: format!("{}/v1/", server.base_url),
         model: "gpt-4o-mini".to_owned(),
+        cli_path: String::new(),
         api_key: Some("sk-test-key".to_owned()),
     })
     .await
@@ -504,6 +541,7 @@ async fn openai_test_and_generate_work_without_mutating_saved_config() {
             provider: AiProvider::Openai,
             base_url: format!("{}/v1", gen_server.base_url),
             model: "gpt-4o-mini".to_owned(),
+            cli_path: String::new(),
             api_key: Some("sk-live-key".to_owned()),
         })
         .unwrap();
@@ -537,6 +575,11 @@ async fn openai_test_and_generate_work_without_mutating_saved_config() {
     let gen_json: Value = serde_json::from_str(&gen_req.body).unwrap();
     let messages = gen_json["messages"].as_array().unwrap();
     assert_eq!(gen_json["tools"], tools::definitions());
+    let system = messages[0]["content"].as_str().unwrap();
+    assert!(system.contains("UClip") && system.contains("clipboard history manager"));
+    for tool in gen_json["tools"].as_array().unwrap() {
+        assert!(system.contains(tool["function"]["name"].as_str().unwrap()));
+    }
     assert_eq!(messages.len(), 2);
     let user_msg = messages[1]["content"].as_str().unwrap();
     assert!(user_msg.contains("Translate to Chinese"));
@@ -562,6 +605,7 @@ async fn ollama_generate_uses_api_chat_without_auth_header() {
             provider: AiProvider::Ollama,
             base_url: server.base_url.clone(),
             model: "qwen3:4b".to_owned(),
+            cli_path: String::new(),
             api_key: None,
         })
         .unwrap();
@@ -604,6 +648,7 @@ async fn error_classification_covers_auth_rate_redirect_empty_refusal_truncated_
             provider: AiProvider::Ollama,
             base_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
             model: "qwen3:4b".to_owned(),
+            cli_path: String::new(),
             api_key: None,
         })
         .unwrap();
@@ -694,6 +739,7 @@ async fn error_classification_covers_auth_rate_redirect_empty_refusal_truncated_
                 provider,
                 base_url: server.base_url.clone(),
                 model: "test".into(),
+                cli_path: String::new(),
                 api_key: Some("test-key".into()),
             })
             .unwrap()
@@ -726,6 +772,7 @@ async fn generate_prevents_concurrency_and_supports_true_cancellation() {
             provider: AiProvider::Ollama,
             base_url: server.base_url.clone(),
             model: "qwen3:4b".to_owned(),
+            cli_path: String::new(),
             api_key: None,
         })
         .unwrap();
@@ -780,6 +827,7 @@ async fn generate_prevents_concurrency_and_supports_true_cancellation() {
             provider: AiProvider::Ollama,
             base_url: next_server.base_url.clone(),
             model: "qwen3:4b".to_owned(),
+            cli_path: String::new(),
             api_key: None,
         })
         .unwrap();
@@ -804,6 +852,7 @@ async fn cancellation_and_config_change_prevent_sending_an_attachment_being_load
         provider: AiProvider::Ollama,
         base_url: DEFAULT_OLLAMA_BASE_URL.into(),
         model: "fixture".into(),
+        cli_path: String::new(),
         api_key: None,
     };
     for reason in [AiError::Cancelled, AiError::Changed] {
@@ -876,6 +925,7 @@ async fn transform_with_openai_and_ollama_omit_tools_and_isolate_untrusted_input
             provider: AiProvider::Openai,
             base_url: format!("{}/v1", openai_server.base_url),
             model: "gpt-4o-mini".to_owned(),
+            cli_path: String::new(),
             api_key: Some("sk-transform-key".to_owned()),
         })
         .unwrap();
@@ -915,6 +965,7 @@ async fn transform_with_openai_and_ollama_omit_tools_and_isolate_untrusted_input
     assert_ne!(system_prompt, tools::instructions());
     assert!(!system_prompt.contains("search_history"));
     assert!(!system_prompt.contains("trash_history"));
+    assert!(!system_prompt.contains("ask_user"));
 
     assert_eq!(openai_messages[1]["role"], "user");
     let openai_user = openai_messages[1]["content"].as_str().unwrap();
@@ -936,6 +987,7 @@ async fn transform_with_openai_and_ollama_omit_tools_and_isolate_untrusted_input
             provider: AiProvider::Ollama,
             base_url: ollama_server.base_url.clone(),
             model: "qwen3:4b".to_owned(),
+            cli_path: String::new(),
             api_key: None,
         })
         .unwrap();
@@ -1026,6 +1078,16 @@ async fn transform_with_rejects_tool_calls_and_non_text_responses() {
             Err(AiError::Response),
         ),
         (
+            openai,
+            r#"{"choices":[{"finish_reason":"tool_calls","message":{"content":null,"tool_calls":[{"type":"function","function":{"name":"ask_user","arguments":"{\"questions\":[{\"title\":\"Which language?\",\"options\":[\"English\",\"Chinese\"]}]}"}}]}}]}"#,
+            Err(AiError::Response),
+        ),
+        (
+            ollama,
+            r#"{"done":true,"done_reason":"stop","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"ask_user","arguments":{"questions":[{"title":"Which language?"}]}}}]}}"#,
+            Err(AiError::Response),
+        ),
+        (
             ollama,
             r#"{"done":true,"done_reason":"length","message":{"role":"assistant","content":"partial"}}"#,
             Err(AiError::Truncated),
@@ -1042,6 +1104,7 @@ async fn transform_with_rejects_tool_calls_and_non_text_responses() {
                 provider,
                 base_url: server.base_url.clone(),
                 model: "test".to_owned(),
+                cli_path: String::new(),
                 api_key: Some("test-key".to_owned()),
             })
             .unwrap();
@@ -1090,6 +1153,7 @@ async fn transform_with_enforces_disabled_revision_limits_timeout_and_errors() {
             provider: AiProvider::Ollama,
             base_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
             model: "qwen3:4b".to_owned(),
+            cli_path: String::new(),
             api_key: None,
         })
         .unwrap();
@@ -1190,6 +1254,7 @@ async fn transform_with_enforces_disabled_revision_limits_timeout_and_errors() {
                 provider,
                 base_url: server.base_url.clone(),
                 model: "test".to_owned(),
+                cli_path: String::new(),
                 api_key: Some("sk-key".to_owned()),
             })
             .unwrap()
@@ -1214,6 +1279,7 @@ async fn transform_with_prevents_concurrency_and_supports_cancellation_and_confi
         provider: AiProvider::Ollama,
         base_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
         model: "qwen3:4b".to_owned(),
+        cli_path: String::new(),
         api_key: None,
     };
 
@@ -1260,6 +1326,7 @@ async fn transform_with_prevents_concurrency_and_supports_cancellation_and_confi
             provider: AiProvider::Ollama,
             base_url: server.base_url.clone(),
             model: "qwen3:4b".to_owned(),
+            cli_path: String::new(),
             api_key: None,
         })
         .unwrap();
@@ -1323,6 +1390,7 @@ async fn transform_with_prevents_concurrency_and_supports_cancellation_and_confi
             provider: AiProvider::Ollama,
             base_url: next_server.base_url.clone(),
             model: "qwen3:4b".to_owned(),
+            cli_path: String::new(),
             api_key: None,
         })
         .unwrap();
@@ -1336,4 +1404,363 @@ async fn transform_with_prevents_concurrency_and_supports_cancellation_and_confi
         .await
         .unwrap();
     assert_eq!(res, "recovered");
+}
+
+#[test]
+fn legacy_api_config_loads_without_cli_path() {
+    let dir = TempDir::new().unwrap();
+    for (provider, url) in [
+        (AiProvider::Openai, DEFAULT_OPENAI_BASE_URL),
+        (AiProvider::Ollama, DEFAULT_OLLAMA_BASE_URL),
+    ] {
+        let legacy = serde_json::json!({
+            "enabled": true, "provider": provider, "baseUrl": format!("{url}/"), "model": "demo"
+        });
+        fs::write(dir.path().join(CONFIG_FILE_NAME), legacy.to_string()).unwrap();
+        let settings = AiService::open(dir.path()).settings();
+        assert!(settings.enabled);
+        assert_eq!(settings.provider, provider);
+        assert_eq!(settings.base_url, url);
+        assert_eq!(settings.model, "demo");
+        assert!(settings.cli_path.is_empty() && !settings.has_key);
+    }
+}
+
+#[test]
+fn cli_settings_round_trip_and_do_not_share_credentials_or_paths_with_api_providers() {
+    let dir = TempDir::new().unwrap();
+    let svc = AiService::open(dir.path());
+    let path = dir.path().join("program files").join("fixture");
+    let api = || AiConfig {
+        enabled: true,
+        provider: AiProvider::Openai,
+        model: "demo".into(),
+        base_url: DEFAULT_OPENAI_BASE_URL.into(),
+        cli_path: "ignored".into(),
+        api_key: Some("sk-api-secret".into()),
+    };
+    for (id, provider) in [
+        ("codex", AiProvider::Codex),
+        ("claude-code", AiProvider::ClaudeCode),
+        ("antigravity", AiProvider::Antigravity),
+        ("workbuddy", AiProvider::Workbuddy),
+    ] {
+        let saved = svc.save(api()).unwrap();
+        assert!(saved.has_key && saved.cli_path.is_empty());
+
+        let request: AiConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true, "provider":id,"cliPath":path, "apiKey":"sk-ignored","baseUrl":"ignored"
+        }))
+        .unwrap();
+        assert!(!format!("{request:?}").contains("sk-ignored"));
+        let cli = svc.save(request).unwrap();
+        assert!(cli.enabled && cli.provider.is_cli());
+        assert_eq!(cli.provider, provider);
+        assert_ne!(cli.revision, saved.revision);
+        assert!(cli.model.is_empty() && cli.base_url.is_empty() && !cli.has_key);
+
+        let disk = fs::read_to_string(dir.path().join(CONFIG_FILE_NAME)).unwrap();
+        assert!(!disk.contains("sk-") && !disk.contains("ignored"));
+        let reopened = AiService::open(dir.path()).settings();
+        assert_eq!(reopened.provider, provider);
+        assert_eq!(Path::new(&reopened.cli_path), path);
+        assert_eq!(serde_json::to_value(reopened).unwrap()["provider"], id);
+
+        let mut missing = api();
+        missing.api_key = None;
+        assert_eq!(svc.save(missing), Err(AiError::Key));
+        assert_eq!(svc.settings(), cli);
+    }
+    assert!(svc.client.get().is_none());
+}
+
+#[tokio::test]
+async fn invalid_cli_options_never_start_a_request_or_change_saved_settings() {
+    let dir = TempDir::new().unwrap();
+    let svc = AiService::open(dir.path());
+    let initial = svc.settings();
+    let config: AiConfig = serde_json::from_str(r#"{"enabled":true,"provider":"codex"}"#).unwrap();
+    assert!(config.cli_path.is_empty() && config.model.is_empty());
+    for bad in [
+        "relative/codex",
+        "./codex",
+        "codex",
+        "~/bin/codex",
+        "/bin/agy\n",
+        "/bin/agy\0",
+        &"a".repeat(MAX_CLI_PATH_BYTES + 1),
+    ] {
+        let mut req = config.clone();
+        req.cli_path = bad.to_owned();
+        assert_eq!(svc.test(req.clone()).await, Err(AiError::Config));
+        assert_eq!(svc.save(req), Err(AiError::Config));
+    }
+    for bad in [
+        "--flag",
+        "model --full-auto",
+        "model&run",
+        "a\0b",
+        "a\tb",
+        &"m".repeat(MAX_MODEL_BYTES + 1),
+    ] {
+        let mut req = config.clone();
+        req.model = bad.to_owned();
+        assert_eq!(svc.test(req.clone()).await, Err(AiError::Config));
+        assert_eq!(svc.save(req), Err(AiError::Config));
+    }
+    assert_eq!(svc.settings(), initial);
+    assert!(svc.client.get().is_none());
+    assert_eq!(
+        normalize_model(AiProvider::ClaudeCode, " opus[1m] ", true).unwrap(),
+        "opus[1m]"
+    );
+    let saved = svc.save(config).unwrap();
+    assert_eq!(
+        svc.generate("id".into(), "wrong".into(), "hi".into(), None)
+            .await,
+        Err(AiError::Changed)
+    );
+    assert_eq!(
+        svc.generate_with("id".into(), saved.revision.clone(), "hi".into(), async {
+            Err(AiError::Clip)
+        })
+        .await,
+        Err(AiError::Clip)
+    );
+    assert_eq!(
+        svc.transform_with("id".into(), saved.revision, "hi".into(), async {
+            Ok("a".repeat(MAX_TEXT_BYTES + 1))
+        })
+        .await,
+        Err(AiError::Limit)
+    );
+}
+
+#[tokio::test]
+async fn ask_user_tool_calls_parse_for_http_providers_and_plain_text_never_triggers_tools() {
+    let openai = br#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"type":"function","function":{"name":"ask_user","arguments":"{\"questions\":[{\"title\":\"  Target\\tlanguage? \",\"options\":[\" English \",\"Chinese\"]},{\"title\":\"Extra context?\"}]}"}}]}}]}"#;
+    assert_eq!(
+        parse_openai_response(openai),
+        Ok(Reply::Questions(vec![
+            Question {
+                title: "Target language?".into(),
+                options: vec!["English".into(), "Chinese".into()],
+            },
+            Question {
+                title: "Extra context?".into(),
+                options: vec![],
+            },
+        ]))
+    );
+
+    let ollama = br#"{"done":true,"message":{"tool_calls":[{"function":{"name":"ask_user","arguments":{"questions":[{"title":"Tone?","options":["Formal","Casual"]}]}}}]}}"#;
+    assert_eq!(
+        parse_ollama_response(ollama),
+        Ok(Reply::Questions(vec![Question {
+            title: "Tone?".into(),
+            options: vec!["Formal".into(), "Casual".into()],
+        }]))
+    );
+
+    let plain_text = br#"{"choices":[{"finish_reason":"stop","message":{"content":"{\"name\":\"ask_user\",\"arguments\":{\"questions\":[{\"title\":\"Tone?\"}]}}"}}]}"#;
+    assert!(matches!(
+        parse_openai_response(plain_text),
+        Ok(Reply::Text(_))
+    ));
+
+    // Connection test expects plain text only and rejects an ask_user tool call.
+    let dir = TempDir::new().expect("temp dir");
+    let svc = AiService::open(dir.path());
+    let server = MockServer::spawn(MockBehavior::Respond {
+        status: 200,
+        extra_headers: vec![],
+        body: String::from_utf8(openai.to_vec()).unwrap(),
+    });
+    let err = svc
+        .test(AiConfig {
+            enabled: false,
+            provider: AiProvider::Openai,
+            base_url: format!("{}/v1", server.base_url),
+            model: "gpt-4o-mini".into(),
+            cli_path: String::new(),
+            api_key: Some("sk-test-key".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err, AiError::Response);
+}
+
+#[tokio::test]
+async fn generate_with_clarifications_appends_pairs_in_order_and_preserves_prompt_and_clip() {
+    let dir = TempDir::new().expect("temp dir");
+    let svc = AiService::open(dir.path());
+    let server = MockServer::spawn(MockBehavior::Respond {
+        status: 200,
+        extra_headers: vec![],
+        body: r#"{"choices":[{"message":{"role":"assistant","content":"Done"},"finish_reason":"stop"}]}"#
+            .to_owned(),
+    });
+    let saved = svc
+        .save(AiConfig {
+            enabled: true,
+            provider: AiProvider::Openai,
+            base_url: format!("{}/v1", server.base_url),
+            model: "gpt-4o-mini".into(),
+            cli_path: String::new(),
+            api_key: Some("sk-live-key".into()),
+        })
+        .unwrap();
+
+    let reply = svc
+        .generate_with_clarifications(
+            "req-clarify".into(),
+            saved.revision,
+            "Rewrite this note".into(),
+            vec![
+                Clarification {
+                    question: "  Target audience? ".into(),
+                    answer: "  Engineering team  ".into(),
+                },
+                Clarification {
+                    question: "Length?".into(),
+                    answer: "3 bullet points".into(),
+                },
+            ],
+            async { Ok(Some("Original clip payload".into())) },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply, Reply::Text("Done".into()));
+
+    let recorded = server.recv_request();
+    let req_json: Value = serde_json::from_str(&recorded.body).unwrap();
+    assert_eq!(req_json["tools"], tools::definitions());
+    let messages = req_json["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 6);
+    assert_eq!(messages[0]["role"], "system");
+    assert!(messages[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("ask_user"));
+
+    assert_eq!(messages[1]["role"], "user");
+    let first_user = messages[1]["content"].as_str().unwrap();
+    let boundary = extract_clip_boundary(first_user);
+    assert!(first_user.contains("Instruction:\nRewrite this note"));
+    assert!(first_user.contains(&format!(
+        "<clip_data_{boundary}>\nOriginal clip payload\n</clip_data_{boundary}>"
+    )));
+
+    assert_eq!(messages[2]["role"], "assistant");
+    assert_eq!(messages[2]["content"], "Target audience?");
+    assert_eq!(messages[3]["role"], "user");
+    assert_eq!(messages[3]["content"], "Engineering team");
+    assert_eq!(messages[4]["role"], "assistant");
+    assert_eq!(messages[4]["content"], "Length?");
+    assert_eq!(messages[5]["role"], "user");
+    assert_eq!(messages[5]["content"], "3 bullet points");
+}
+
+#[tokio::test]
+async fn clarifications_validation_rejects_bad_inputs_before_polling_attachment() {
+    let dir = TempDir::new().expect("temp dir");
+    let svc = AiService::open(dir.path());
+    let saved = svc
+        .save(AiConfig {
+            enabled: true,
+            provider: AiProvider::Ollama,
+            base_url: DEFAULT_OLLAMA_BASE_URL.into(),
+            model: "qwen3:4b".into(),
+            cli_path: String::new(),
+            api_key: None,
+        })
+        .unwrap();
+
+    for (prompt, clarifications, expected) in [
+        ("hi\0there", vec![], AiError::Config),
+        (
+            "hi",
+            vec![Clarification {
+                question: "   ".into(),
+                answer: "ok".into(),
+            }],
+            AiError::Config,
+        ),
+        (
+            "hi",
+            vec![Clarification {
+                question: "Q?".into(),
+                answer: "\n\t".into(),
+            }],
+            AiError::Config,
+        ),
+        (
+            "hi",
+            vec![Clarification {
+                question: "Q\0?".into(),
+                answer: "ok".into(),
+            }],
+            AiError::Config,
+        ),
+        (
+            "hi",
+            vec![Clarification {
+                question: "Q?".into(),
+                answer: "a\0b".into(),
+            }],
+            AiError::Config,
+        ),
+        (
+            "hi",
+            vec![Clarification {
+                question: "q".repeat(MAX_CLARIFICATION_BYTES),
+                answer: "a".into(),
+            }],
+            AiError::Limit,
+        ),
+        (
+            "hi",
+            vec![
+                Clarification {
+                    question: "q".repeat(MAX_CLARIFICATION_BYTES / 2),
+                    answer: "a".repeat(MAX_CLARIFICATION_BYTES / 2),
+                },
+                Clarification {
+                    question: "x".into(),
+                    answer: "y".into(),
+                },
+            ],
+            AiError::Limit,
+        ),
+        (
+            "hi",
+            (0..=MAX_CLARIFICATIONS)
+                .map(|i| Clarification {
+                    question: format!("Q{i}"),
+                    answer: format!("A{i}"),
+                })
+                .collect(),
+            AiError::Limit,
+        ),
+    ] {
+        let err = svc
+            .generate_with_clarifications(
+                "req-invalid".into(),
+                saved.revision.clone(),
+                prompt.into(),
+                clarifications,
+                async { panic!("attachment must not be polled when validation fails") },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, expected);
+    }
+
+    // Exact byte budget boundary is accepted by validation.
+    assert!(validate_clarifications(&[Clarification {
+        question: "q".repeat(MAX_CLARIFICATION_BYTES - 1),
+        answer: "a".into(),
+    }])
+    .is_ok());
+    assert!(svc.client.get().is_none());
 }

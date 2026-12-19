@@ -8,14 +8,20 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{Emitter, State};
-use uclip_core::{ClipVersion, CoreService, EditableContent, ErrorCode, HistoryItem};
-use uclip_runtime::ai::{AiConfig, AiError, AiService, AiSettings, Filters, Reply};
+use uclip_core::{
+    AppError, ClipVersion, CoreService, EditableContent, ErrorCode, HistoryFilter, HistoryItem,
+};
+use uclip_runtime::ai::{
+    AiConfig, AiError, AiService, AiSettings, Clarification, Filters, Question, Reply,
+};
 
 const PREVIEW_LIMIT: u32 = 100;
 
 pub(crate) struct Assistant {
     service: AiService,
     last: Mutex<Option<(String, LastResult)>>,
+    // A plugin transformation can replace the last AI answer without closing the list.
+    search: Mutex<Option<(String, Filters)>>,
 }
 
 enum LastResult {
@@ -41,6 +47,8 @@ pub(crate) struct Generate {
     revision: String,
     prompt: String,
     clip: Option<Attachment>,
+    #[serde(default)]
+    clarifications: Option<Vec<Clarification>>,
 }
 
 #[derive(Deserialize)]
@@ -61,7 +69,11 @@ pub(crate) enum Output {
         filters: Filters,
         items: Vec<HistoryItem>,
         total: u32,
+        revision: String,
         token: Option<String>,
+    },
+    Questions {
+        questions: Vec<Question>,
     },
 }
 
@@ -70,6 +82,7 @@ impl Assistant {
         Self {
             service: AiService::open(dir),
             last: Mutex::default(),
+            search: Mutex::default(),
         }
     }
 
@@ -78,6 +91,7 @@ impl Assistant {
             // Discard the previous answer or approval as soon as the request is admitted.
             *self.last.lock().map_err(|_| AiError::Storage)? =
                 Some((request.request_id.clone(), LastResult::Pending));
+            *self.search.lock().map_err(|_| AiError::Storage)? = None;
             Ok(if let Some(clip) = request.clip {
                 match core
                     .editable_content(ClipVersion {
@@ -96,10 +110,11 @@ impl Assistant {
         };
         let reply = self
             .service
-            .generate_with(
+            .generate_with_clarifications(
                 request.request_id.clone(),
                 request.revision.clone(),
                 request.prompt,
+                request.clarifications.unwrap_or_default(),
                 attachment,
             )
             .await?;
@@ -110,6 +125,7 @@ impl Assistant {
             ),
             Reply::Search(filters) => Self::history(core, filters, false).await?,
             Reply::Trash(filters) => Self::history(core, filters, true).await?,
+            Reply::Questions(questions) => (Output::Questions { questions }, None),
         };
         let mut slot = self.last.lock().map_err(|_| AiError::Storage)?;
         if self.service.settings().revision != request.revision {
@@ -117,6 +133,15 @@ impl Assistant {
         }
         if !matches!(slot.as_ref(), Some((id, LastResult::Pending)) if id == &request.request_id) {
             return Err(AiError::Cancelled);
+        }
+        if let Output::History {
+            trash: false,
+            filters,
+            ..
+        } = &output
+        {
+            *self.search.lock().map_err(|_| AiError::Storage)? =
+                Some((request.request_id.clone(), filters.clone()));
         }
         *slot = last.map(|result| (request.request_id, result));
         Ok(output)
@@ -136,7 +161,7 @@ impl Assistant {
         let last = token.as_ref().map(|token| LastResult::Trash {
             token: token.clone(),
             expires: Instant::now() + Duration::from_secs(300),
-            revision: page.revision,
+            revision: page.revision.clone(),
             clips: page
                 .items
                 .iter()
@@ -152,10 +177,21 @@ impl Assistant {
                 filters,
                 items: page.items,
                 total: page.total,
+                revision: page.revision,
                 token,
             },
             last,
         ))
+    }
+
+    pub(crate) fn search_filter(&self, request_id: &str) -> Result<HistoryFilter, AppError> {
+        let conflict = || AppError::new(ErrorCode::Conflict);
+        let search = self.search.lock().map_err(|_| conflict())?;
+        let (_, filters) = search
+            .as_ref()
+            .filter(|(id, _)| id == request_id)
+            .ok_or_else(conflict)?;
+        filters.history_filter().map_err(|_| conflict())
     }
 
     fn cancel(&self, request_id: &str) -> Result<(), AiError> {
@@ -163,6 +199,10 @@ impl Assistant {
         let mut slot = self.last.lock().map_err(|_| AiError::Storage)?;
         if slot.as_ref().is_some_and(|(id, _)| id == request_id) {
             *slot = None;
+        }
+        let mut search = self.search.lock().map_err(|_| AiError::Storage)?;
+        if search.as_ref().is_some_and(|(id, _)| id == request_id) {
+            *search = None;
         }
         Ok(())
     }
@@ -231,6 +271,7 @@ pub(crate) async fn save_ai_settings(
     let saved = tauri::async_runtime::spawn_blocking(move || {
         let saved = ai.service.save(request)?;
         *ai.last.lock().map_err(|_| AiError::Storage)? = None;
+        *ai.search.lock().map_err(|_| AiError::Storage)? = None;
         Ok::<_, AiError>(saved)
     })
     .await
@@ -345,6 +386,188 @@ mod tests {
         assert_eq!(ai.confirm(&core, "another").await, Err(AiError::Changed));
         assert_eq!(ai.confirm(&core, "approve").await, Ok(1));
         assert_eq!(ai.confirm(&core, "approve").await, Err(AiError::Changed));
+        core.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn generate_and_output_contracts_support_optional_clarifications_and_questions() {
+        let omitted: Generate = serde_json::from_str(
+            r#"{"requestId":"r1","revision":"rev","prompt":"Help","clip":null}"#,
+        )
+        .unwrap();
+        assert!(omitted.clarifications.is_none());
+
+        let with_clarifications: Generate = serde_json::from_str(
+            r#"{"requestId":"r2","revision":"rev","prompt":"Help","clarifications":[{"question":"Style?","answer":"Brief"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_clarifications.clarifications,
+            Some(vec![Clarification {
+                question: "Style?".into(),
+                answer: "Brief".into(),
+            }])
+        );
+
+        assert!(serde_json::from_str::<Generate>(
+            r#"{"requestId":"r3","revision":"rev","prompt":"Help","clarifications":[{"question":"Q","answer":"A","extra":1}]}"#,
+        )
+        .is_err());
+
+        let output = Output::Questions {
+            questions: vec![
+                Question {
+                    title: "Format?".into(),
+                    options: vec!["JSON".into(), "YAML".into()],
+                },
+                Question {
+                    title: "Notes?".into(),
+                    options: vec![],
+                },
+            ],
+        };
+        assert_eq!(
+            serde_json::to_value(&output).unwrap(),
+            serde_json::json!({
+                "kind": "questions",
+                "questions": [
+                    {"title": "Format?", "options": ["JSON", "YAML"]},
+                    {"title": "Notes?", "options": []}
+                ]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn questions_reply_creates_no_copy_authorization_or_trash_token() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+        use uclip_runtime::ai::AiProvider;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"done":true,"done_reason":"stop","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"ask_user","arguments":{"questions":[{"title":"Target?","options":["JSON","YAML"]},{"title":"Notes?"}]}}}]}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreService::open(dir.path().join("questions.sqlite3"))
+            .await
+            .unwrap();
+        let ai = Assistant::open(dir.path());
+        let saved = ai
+            .service
+            .save(AiConfig {
+                enabled: true,
+                provider: AiProvider::Ollama,
+                base_url: format!("http://127.0.0.1:{port}"),
+                model: "test".into(),
+                cli_path: String::new(),
+                api_key: None,
+            })
+            .unwrap();
+
+        *ai.last.lock().unwrap() = Some(("old".into(), LastResult::Text("previous".into())));
+        let output = ai
+            .generate(
+                &core,
+                Generate {
+                    request_id: "req-ask".into(),
+                    revision: saved.revision,
+                    prompt: "Convert this".into(),
+                    clip: None,
+                    clarifications: None,
+                },
+            )
+            .await
+            .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&output).unwrap(),
+            serde_json::json!({
+                "kind": "questions",
+                "questions": [
+                    {"title": "Target?", "options": ["JSON", "YAML"]},
+                    {"title": "Notes?", "options": []}
+                ]
+            })
+        );
+        assert!(ai.last.lock().unwrap().is_none());
+        assert_eq!(ai.confirm(&core, "any").await, Err(AiError::Changed));
+        core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_search_returns_revision_and_binds_validated_filter_only_for_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreService::open(dir.path().join("search.sqlite3"))
+            .await
+            .unwrap();
+        let ai = Assistant::open(dir.path());
+        core.capture_with_source(
+            uclip_core::ClipPayload::Text("deploy log #1".into()),
+            Some("Terminal".into()),
+        )
+        .await
+        .unwrap();
+        let expected_rev = core.history_revision().await.unwrap();
+
+        let filters: Filters = serde_json::from_value(serde_json::json!({
+            "query": "deploy",
+            "source": "Terminal",
+            "pinned": false
+        }))
+        .unwrap();
+        let (search_output, search_last) = Assistant::history(&core, filters.clone(), false)
+            .await
+            .unwrap();
+        let Output::History {
+            trash,
+            total,
+            revision,
+            token,
+            ..
+        } = &search_output
+        else {
+            panic!("expected history output");
+        };
+        assert!(!trash);
+        assert_eq!(*total, 1);
+        assert_eq!(revision, &expected_rev);
+        assert!(token.is_none());
+        assert_eq!(
+            serde_json::to_value(&search_output).unwrap()["revision"],
+            serde_json::json!(expected_rev)
+        );
+        assert!(search_last.is_none());
+        *ai.search.lock().unwrap() = Some(("req-1".into(), filters));
+        assert_eq!(ai.search_filter("req-1").unwrap().query, "deploy");
+        assert_eq!(
+            ai.search_filter("another").unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        ai.cancel("another").unwrap();
+        assert!(ai.search_filter("req-1").is_ok());
+        ai.cancel("req-1").unwrap();
+        assert_eq!(
+            ai.search_filter("req-1").unwrap_err().code,
+            ErrorCode::Conflict
+        );
         core.shutdown().await.unwrap();
     }
 }

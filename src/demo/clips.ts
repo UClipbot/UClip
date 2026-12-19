@@ -15,6 +15,7 @@ export interface Clip {
   title: string;
   content: string;
   source: string;
+  sourceApp?: string;
   time: string;
   day: string;
   pinned: boolean;

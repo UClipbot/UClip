@@ -5926,6 +5926,7 @@ dependencies = [
 name = "uclip-core"
 version = "0.8.0"
 dependencies = [
+ "base64 0.23.1",
  "regex",
  "regex-syntax",
  "rmp-serde",

@@ -108,21 +108,34 @@ On Linux, install the `.deb` or `.rpm` with your package manager. To run the App
 - **Search bar visibility**: Search and filters are visible by default and can be toggled in **Settings → Appearance**.
 - **Single instance**: Launching UClip again focuses the running window. A development build (`npm run tauri:dev`) can run alongside an installed release. On Linux, single-instance detection requires a session D-Bus.
 
+### History list appearance
+
+In **Settings → Appearance → History list**, toggle source app icons, item numbers and text line counts independently. Line counts use the complete text. UClip looks up app icons locally and keeps the source name visible when the icon is unavailable.
+
+Add up to three enabled plugins under **Plugins on hover**. Hover or focus a record to see the buttons for compatible plugins. Click to run an action or choose a mode for a built-in tool. Use the context menu for batch actions when multiple records are selected.
+
 ### AI Assistant
 
-In the desktop app, open **Settings → AI** and choose a model with tool calling from an OpenAI-compatible service or a local Ollama instance. Enter the base URL and model name, test the connection, then enable the assistant and save. OpenAI-compatible services require an API key. UClip keeps it in process memory only, so enter it again after a restart or endpoint change. The connection test uses sample text.
+Open **Settings → AI** in the desktop app. New configurations default to Codex with AI switched off.
 
-Click the robot beside Search in the bottom toolbar. Type in the search area and press **Enter** to submit, **Shift+Enter** for a new line or **Esc** to return to your previous search. For each independent request, the model chooses whether to answer directly or use a history tool.
+- **Local CLI** uses an installed tool's login. Run `codex login`, `claude auth login` or `agy acp --login` in a terminal, or sign in through WorkBuddy (`codebuddy` / `cbc`). Select that tool in UClip. Leave the model blank for the CLI default. UClip needs no API key for this mode. The CLI may still send requests to a cloud service or retain sessions.
+  - Leave the path blank to search `PATH` first, then common installation directories. On Linux and macOS, UClip also checks Node.js versions under `NVM_DIR` and `~/.nvm` even when the desktop session hasn't loaded nvm. To pin a specific version, enter the absolute path to its executable.
+- **API** supports OpenAI-compatible Chat Completions and local Ollama. Enter the base URL and a model with tool calling. OpenAI-compatible services require an API key. UClip keeps it in process memory only. Enter it again after restarting, changing endpoints, disabling AI or switching providers.
 
-- **Process text.** Select a text record, click **Attach selected text**, then ask for a translation. The service receives your prompt and the full attached text. Copy the answer or save it as a new record subject to your normal sync settings.
-- **Find records.** Try “Find images copied from Firefox yesterday.” The model can combine literal content or note matches, type, source app, collection name, pinned state and local dates. The search covers all active history. Matches stay on your device.
+Connection tests use sample text only. Select **Enable AI assistant** and save to show the robot. Disabling AI and saving closes the assistant. Ask “What is UClip and which tools can you use?” to learn about local search (`search_history`) and Trash previews (`trash_history`).
+
+Click the robot beside Search in the bottom toolbar to expand the window to the right. UClip adjusts its position near the screen edge and retracts the extra width when you close the assistant. Press **Enter** to send or **Shift+Enter** for a new line. Your prompts and replies stay visible on the right while the assistant is open. The list on the left shows local matches or a preview of records to move to Trash. Press **Esc** to return to your previous search.
+
+- **Answer follow-up questions.** Try “Rewrite this text and let me pick the tone first.” When the assistant uses `ask_user`, choose an option or select **Other** to write your own answer. For open questions, type directly. Choose **Submit answers** to continue or **Skip** to end the follow-up. Submitting sends the original request, the attached text and the questions and answers for this task. A new prompt starts independently.
+- **Process text.** Select a text record, click **Attach selected text**, then ask for a translation. The service receives your prompt and the full attached text. A temporary preview appears at the top of the list on the left. The original stays unchanged. Copy the answer or choose **Save as new record** to add it to your history with your normal sync settings.
+- **Find records.** Try “Find images copied from Firefox yesterday,” “Find Base64-encoded clips” or “Find notes containing an email address.” UClip checks for likely Base64 text and JSON objects or arrays locally. For other patterns the model can write a regular expression to match text, file paths or notes. Combine these searches with type, source app, collection, pinned state and local dates. Matches stay on your device. Use the same row menus, multi-selection and keyboard shortcuts as in the main list. Pinning, editing or deleting records refreshes the results locally.
 - **Move matches to Trash.** Try “Delete text records containing ‘temporary’.” Keywords match text or file paths by default. You can also specify notes alone or both content and notes. Review the filters and items before confirming. Each batch can contain up to 100 unpinned records. Submit again if history changes or the five-minute preview expires.
 
-AI is off by default. Normal capture and search do not call a model. Check that you trust the configured service before sending prompts or attaching text.
+Normal capture and search do not call a model. Check that you trust the configured service before sending prompts or attaching text.
 
 ### Translation
 
-Enable an OpenAI-compatible service or Ollama in **Settings → AI**. Translation is available in the desktop app without installing any plugins.
+Enable a local CLI or API connection in **Settings → AI**. Translation is available in the desktop app without installing any plugins.
 
 - **Translate a record** from the menu on a single text item. Pick the target and click **Translate**. Automatic mode translates Chinese to English and other languages to Simplified Chinese.
 - **Translate a selection** by assigning a global shortcut or enabling the floating button under **Settings → Shortcuts → Global shortcuts**. Save the translation settings. Both gestures are optional and can coexist. Select text in another application, then press the shortcut or click Translate. Selecting alone sends nothing.

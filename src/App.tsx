@@ -39,6 +39,7 @@ import {
   type View,
 } from './demo/clips';
 import { useClipQuery } from './demo/useClipQuery';
+import { AiHistoryHeader } from './components/AiHistoryResult';
 import { useHistory } from './platform/useHistory';
 import { useCollectionCounts } from './platform/useCollectionCounts';
 import { KeyboardSettings } from './components/KeyboardSettings';
@@ -53,7 +54,8 @@ import {
   type PluginRunRequest,
   type PluginSessionState,
 } from './components/PluginResultModal';
-import { aiClient, aiErrorMessageKey, isAttachableClip } from './platform/ai';
+import { useAiSettings } from './platform/useAiSettings';
+import { aiClient, aiErrorMessageKey, isAttachableClip, type AiPreview } from './platform/ai';
 import { formatGlobalShortcut } from './platform/globalShortcut';
 import {
   PLUGIN_COPY_TOKEN_TTL_MS,
@@ -83,6 +85,10 @@ import {
 import { usePlugins } from './platform/usePlugins';
 import { WindowTitlebar } from './components/WindowTitlebar';
 import { useWindowFrame, windowFrame } from './platform/windowFrame';
+import { useHistoryDisplay } from './platform/historyDisplay';
+import { useRowMetadata } from './platform/useRowMetadata';
+import { HistoryDisplaySettings } from './components/HistoryDisplaySettings';
+import { HoverPluginButtons } from './components/HoverPluginButtons';
 import { HistoryViewport } from './components/HistoryViewport';
 import { HoverPreview } from './components/HoverPreview';
 import {
@@ -153,15 +159,14 @@ const viewTitles: Record<View, string> = {
 export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const appearance = useAppearance();
   const [clips, setClips] = useState<Clip[]>(() => initialClips.map((clip) => ({ ...clip })));
-  const [view, setView] = useState<AppView>('all');
-  const [type, setType] = useState<ClipType | 'all'>('all');
+  const [historyView, setView] = useState<AppView>('all');
+  const [historyType, setType] = useState<ClipType | 'all'>('all');
   const [searchQuery, setQuery] = useState('');
   const [searchOverride, setSearchOverride] = useState<boolean | null>(null);
   const searchVisible = searchOverride ?? appearance.showSearchByDefault;
-  const query = searchVisible ? searchQuery : '';
-  const filtersActive = view !== 'all' || type !== 'all';
+  const filtersActive = historyView !== 'all' || historyType !== 'all';
   const searchToggleLabel = t(filtersActive ? 'toggle_search_filtered' : 'toggle_search');
-  const [regex, setRegex] = useState(false);
+  const [historyRegex, setRegex] = useState(false);
   const [oldest, setOldest] = useState(false);
   const [grid, setGrid] = useState(false);
   const [collectionsOpen, setCollectionsOpen] = useState(false);
@@ -191,6 +196,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const aiOpenRef = useRef(aiOpen);
   aiOpenRef.current = aiOpen;
   const aiPanelRef = useRef<HTMLElement>(null);
+  const [aiPreview, setAiPreview] = useState<AiPreview | null>(null);
   const [settingsPage, setSettingsPage] = useState(() => {
     const page = new URLSearchParams(window.location.search).get('page');
     return page === 'ai' || page === 'plugins' ? page : 'capture';
@@ -241,7 +247,40 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const os = appearance.snapshot?.platform.os;
   const settingsWindow =
     appearance.native && new URLSearchParams(window.location.search).get('window') === 'settings';
-  const pluginsState = usePlugins(appearance.native && !settingsWindow);
+  const { settings: aiSettings, refresh: refreshAiSettings } = useAiSettings(
+    appearance.native && !settingsWindow,
+  );
+  const aiVisible = aiOpen && !!aiSettings?.enabled;
+  useEffect(() => {
+    if (!appearance.native || settingsWindow) return;
+    void aiClient.setPanelOpen(aiVisible).catch(() => {});
+  }, [aiVisible, appearance.native, settingsWindow]);
+  const aiHistory = aiVisible && aiPreview?.kind === 'history' ? aiPreview : undefined;
+  const aiTrashActive = !!aiHistory?.trash;
+  const aiSearch = !aiTrashActive ? aiHistory : undefined;
+  // An AI search is a separate local view, even if it was opened from Trash or a collection.
+  const view = aiSearch ? 'all' : historyView;
+  const type = aiSearch ? 'all' : historyType;
+  const query = searchVisible && !aiSearch ? searchQuery : '';
+  const regex = !aiSearch && historyRegex;
+  const onAiDisabled = useEffectEvent(() => {
+    if (aiOpenRef.current) closeAi();
+  });
+  useEffect(() => {
+    if (!aiSettings?.enabled) onAiDisabled();
+  }, [aiSettings?.enabled]);
+  const rowPreferences = useHistoryDisplay();
+  const pluginsState = usePlugins(
+    appearance.native && (!settingsWindow || settingsPage === 'appearance'),
+  );
+  const hoverPlugins = useMemo(
+    () =>
+      rowPreferences.display.hoverPlugins.flatMap((id) => {
+        const plugin = pluginsState.plugins.find((plugin) => plugin.manifest.id === id);
+        return plugin ? [plugin] : [];
+      }),
+    [rowPreferences.display.hoverPlugins, pluginsState.plugins],
+  );
   const desktop = useDesktop(
     appearance.native,
     !!(modal || menu || preview || remoteFileBusy || pluginCopyPreview || pluginCopyBanner?.busy),
@@ -333,7 +372,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     view === 'trash',
     preview?.id,
     settingsWindow,
+    aiSearch,
   );
+  const metadata = useRowMetadata(live.visibleRows, rowPreferences.display);
   const wayland = os === 'linux' && appearance.snapshot?.platform.sessionHint === 'wayland';
   const waylandClipboardRestricted = wayland && live.status?.error?.code === 'restricted';
   const waylandWindowFixed = wayland && desktop.status?.shortcutAvailable === false;
@@ -368,7 +409,12 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   );
   const total = appearance.native ? live.total : result.items.length;
   const searching = result.pending || (appearance.native && live.counting);
-  const recordCount = appearance.native && live.partial ? `≥${total}` : total;
+  const recordCount = aiHistory?.trash
+    ? aiHistory.total
+    : appearance.native && live.partial
+      ? `≥${total}`
+      : total;
+  const showSearchProgress = searching && !aiTrashActive;
   const [policyPattern, setPolicyPattern] = useState('');
   const [policyMax, setPolicyMax] = useState<number | ''>(MAX_HISTORY_ITEMS_PER_TAB);
   const [policyMaxAdjusted, setPolicyMaxAdjusted] = useState(false);
@@ -391,7 +437,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       if (first) setSelectedId(first.id);
     }
   }, [result.items, result.pending, result.error, selectedId]);
-  const selectionQuery = JSON.stringify([query, regex, type, view, oldest]);
+  const selectionQuery = JSON.stringify([query, regex, type, view, oldest, aiSearch?.requestId]);
   const selectionScope = JSON.stringify([selectionQuery, live.revision]);
   const currentSnapshotKey = appearance.native
     ? `${live.snapshotKey}:${live.partial ? '1' : '0'}`
@@ -666,7 +712,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               : undefined,
         }
       : previewBase;
-  const sidebarVisible = appearance.native && !settingsWindow && collectionsOpen && !previewClip;
+  const sidebarVisible =
+    appearance.native && !settingsWindow && collectionsOpen && !previewClip && !aiVisible;
   const collectionCounts = useCollectionCounts(
     sidebarVisible && live.collections.length > 0,
     live.status?.historyRevision,
@@ -1165,6 +1212,23 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       update({ feedback: { kind: 'error', message: pluginErrorMessageKey(failure) } });
     }
   }
+  function runItemPlugin(clip: Clip, plugin: PluginInfo, action: PluginAction) {
+    if (
+      !ready ||
+      live.mutating ||
+      batchLock.current ||
+      !clip.revision ||
+      clip.deleted ||
+      selectedClips.length > 1
+    )
+      return;
+    const target = { id: clip.id, expectedRevision: clip.revision };
+    if (hasTransformChoice(plugin, clip.type)) {
+      showTransform({ kind: 'plugin', plugin, clip: target, excerpt: clip.content || clip.title });
+    } else {
+      menuAction(() => startPluginRun(plugin, action, target));
+    }
+  }
   function showTransform(input: TransformInput) {
     clearPluginCopyBanner(false);
     setTransform(input);
@@ -1484,10 +1548,12 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         return;
       }
       setSelectedId(outcome.completed[0]!.id);
-      setView(transferTarget ? `collection:${transferTarget}` : 'all');
-      setQuery('');
-      setType('all');
-      setRegex(false);
+      if (!aiSearch) {
+        setView(transferTarget ? `collection:${transferTarget}` : 'all');
+        setQuery('');
+        setType('all');
+        setRegex(false);
+      }
       setPreview(null);
       closeModal();
       setToast({
@@ -1580,6 +1646,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     clearPendingTarget();
     aiOpenRef.current = false;
     setAiOpen(false);
+    if (aiSearch) setPreview(null);
+    setAiPreview(null);
     requestAnimationFrame(() => {
       if (searchVisible && !viMode) search.current?.focus({ preventScroll: true });
       else list.current?.focus({ preventScroll: true });
@@ -1603,6 +1671,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     setPreview(null);
     aiOpenRef.current = false;
     setAiOpen(false);
+    setAiPreview(null);
     if (searchVisible) {
       requestAnimationFrame(() => search.current?.focus({ preventScroll: true }));
       return;
@@ -1823,7 +1892,15 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       snapshotKey: currentSnapshotKey,
       total,
       ready,
-      blocked: !!(modal || menu || preview || settingsWindow || live.mutating || batchBusy),
+      blocked: !!(
+        modal ||
+        menu ||
+        preview ||
+        aiTrashActive ||
+        settingsWindow ||
+        live.mutating ||
+        batchBusy
+      ),
       failed: !!(result.error || live.moreError),
       itemsByPosition,
     });
@@ -1853,6 +1930,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     modal,
     menu,
     preview,
+    aiTrashActive,
     settingsWindow,
     live.mutating,
     batchBusy,
@@ -1869,6 +1947,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       modal ||
       menu ||
       preview ||
+      aiTrashActive ||
       settingsWindow ||
       (document.activeElement !== list.current && document.activeElement !== document.body)
     ) {
@@ -1894,7 +1973,14 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   useEffect(() => {
     const wanted = pendingRowFocusRef.current;
     if (!wanted) return;
-    if (wanted.scope !== selectionScope || modal || menu || preview || settingsWindow) {
+    if (
+      wanted.scope !== selectionScope ||
+      modal ||
+      menu ||
+      preview ||
+      aiTrashActive ||
+      settingsWindow
+    ) {
       pendingRowFocusRef.current = null;
       return;
     }
@@ -1995,7 +2081,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         if (preview) {
           event.preventDefault();
           closePreview();
-        } else if (aiOpenRef.current && inAiPanel) {
+        } else if (aiOpenRef.current && (inAiPanel || aiTrashActive)) {
           event.preventDefault();
           closeAi();
         } else if (
@@ -2048,7 +2134,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         if (!event.repeat) toggleSearch();
         return;
       }
-      if (inAiPanel || preview || !(target instanceof HTMLElement)) {
+      if (inAiPanel || preview || aiTrashActive || !(target instanceof HTMLElement)) {
         clearViPrefix();
         return;
       }
@@ -2167,7 +2253,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       if (
         appearance.native &&
         inList &&
-        !aiOpenRef.current &&
+        (!aiOpenRef.current || aiSearch) &&
         window.getSelection()?.isCollapsed !== false
       ) {
         const matchedPlugin = matchPluginItemShortcut(
@@ -2428,6 +2514,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   );
 
   const attachableClip =
+    !aiTrashActive &&
     selectedClips.length === 1 &&
     isAttachableClip(selectedClips[0], selectedClips.length, view, appearance.native)
       ? selectedClips[0]!
@@ -2489,20 +2576,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
             </div>
           )}
         </header>
-        {aiOpen && (
-          <Suspense fallback={null}>
-            <AiAssistantBar
-              native={appearance.native}
-              panelRef={aiPanelRef}
-              attachableClip={attachableClip}
-              savingDisabled={live.mutating}
-              onClose={closeAi}
-              onOpenSettings={openAiSettings}
-              onSaveResult={saveAiResult}
-              onNotify={(message) => setToast({ message })}
-            />
-          </Suspense>
-        )}
         {(statusError || waylandClipboardRestricted) && (
           <div className="service-error" role="alert" data-testid="service-error">
             <Icon name="info" size={16} />
@@ -2536,7 +2609,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
             </button>
           </div>
         )}
-        <main className={`content-workspace ${sidebarVisible ? 'workspace-with-collections' : ''}`}>
+        <main
+          className={`content-workspace ${sidebarVisible ? 'workspace-with-collections' : ''} ${aiVisible ? 'workspace-with-ai' : ''}`}
+        >
           {sidebarVisible && (
             <nav
               id="collection-sidebar"
@@ -2627,11 +2702,12 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
           )}
           <section
             className="history-panel"
-            hidden={!!previewClip}
-            aria-label={t('clipboard_history')}
+            hidden={!!previewClip || aiTrashActive}
+            data-testid={aiSearch ? 'ai-search-results' : undefined}
+            aria-label={t(aiSearch ? 'ai_local_results' : 'clipboard_history')}
             onClick={(event) => {
               const target = event.target as HTMLElement;
-              if (target.closest('.clip-row, button, input, a')) return;
+              if (target.closest('.clip-row, .ai-temp-preview, button, input, a')) return;
               clearSelection();
               list.current?.focus({ preventScroll: true });
             }}
@@ -2642,6 +2718,36 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
             >
               {t('selected_count', { 0: selectedClips.length })}
             </span>
+            {aiSearch && (
+              <AiHistoryHeader
+                result={aiSearch}
+                total={live.hasSnapshot ? total : aiSearch.total}
+                dismiss={() => {
+                  clearPendingTarget();
+                  setAiPreview(null);
+                  list.current?.focus({ preventScroll: true });
+                }}
+              />
+            )}
+            {aiVisible && aiPreview?.kind === 'text' && (
+              <div className="ai-temp-preview" data-testid="ai-processed-preview">
+                <div className="ai-temp-preview-header">
+                  <Icon name="robot" size={14} className="ai-target-icon" />
+                  <strong>{t('ai_temp_preview_title')}</strong>
+                  <span className="ai-temp-preview-badge">{t('ai_temp_preview_unsaved')}</span>
+                  <button
+                    type="button"
+                    className="icon-button ai-header-button"
+                    aria-label={t('ai_temp_preview_dismiss')}
+                    title={t('ai_temp_preview_dismiss')}
+                    onClick={() => setAiPreview(null)}
+                  >
+                    <Icon name="close" size={13} />
+                  </button>
+                </div>
+                <pre className="ai-temp-preview-body">{aiPreview.text}</pre>
+              </div>
+            )}
             <HistoryViewport
               listRef={list}
               viewportRef={viewport}
@@ -2651,175 +2757,213 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               ])}
               grid={grid}
               pending={searching}
-              hidden={!!previewClip}
+              hidden={!!previewClip || aiTrashActive}
               total={total}
               revision={live.viewportRevision}
               items={itemsByPosition}
               onRangeChange={appearance.native ? live.requestRange : undefined}
               onVisibleImages={appearance.native ? live.setVisibleImages : undefined}
-              renderRow={(clip, index) => (
-                <article
-                  key={clip.id}
-                  data-clip-id={clip.id}
-                  data-history-index={index}
-                  data-clip-type={clip.type}
-                  data-clip-revision={clip.revision}
-                  className={`clip-row ${selectedIds.has(clip.id) ? 'selected' : ''} ${index % 2 ? 'striped' : ''}`}
-                  onContextMenu={(event) => {
-                    event.preventDefault();
-                    openMenu(event.currentTarget.querySelector<HTMLElement>('.row-more')!, clip);
-                  }}
-                >
-                  <button
-                    className="row-main"
-                    data-row-main
-                    aria-pressed={selectedIds.has(clip.id)}
-                    aria-keyshortcuts={
-                      !clip.deleted && index < 9 ? `Shift+${index + 1}` : undefined
-                    }
-                    aria-label={[
-                      t('history_item_label', {
-                        0: index + 1,
-                        1: t(typeNames[clip.type]),
-                        2:
-                          clip.matchPreview?.slice(0, 60) ??
-                          (clip.type === 'text'
-                            ? clip.content.slice(0, 60)
-                            : clip.type === 'image'
-                              ? (clip.size ?? '')
-                              : clip.title),
-                      }),
-                      clip.originalPosition &&
-                        t('original_item_number', { 0: clip.originalPosition }),
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                    onFocus={() => {
-                      clearPendingTarget();
-                      setSelectedId(clip.id);
-                    }}
-                    onClick={(event) =>
-                      selectClip(clip.id, event.shiftKey, event.ctrlKey || event.metaKey)
-                    }
-                    onDoubleClick={(event) => {
-                      if (
-                        (!appearance.native || !clip.deleted) &&
-                        !event.ctrlKey &&
-                        !event.metaKey &&
-                        !event.shiftKey
-                      )
-                        void copyClip(clip, { paste: true, fallbackToCopy: true });
+              renderRow={(clip, index) => {
+                const sourceIcon = metadata.icon(clip);
+                const lineCount = metadata.lines(clip);
+                return (
+                  <article
+                    key={clip.id}
+                    data-clip-id={clip.id}
+                    data-history-index={index}
+                    data-clip-type={clip.type}
+                    data-clip-revision={clip.revision}
+                    className={`clip-row ${selectedIds.has(clip.id) ? 'selected' : ''} ${index % 2 ? 'striped' : ''}`}
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      openMenu(event.currentTarget.querySelector<HTMLElement>('.row-more')!, clip);
                     }}
                   >
-                    <span
-                      className="row-leading"
-                      style={{ minInlineSize: `${Math.max(2, String(total).length)}ch` }}
-                      aria-hidden="true"
+                    <button
+                      className="row-main"
+                      data-row-main
+                      aria-pressed={selectedIds.has(clip.id)}
+                      aria-keyshortcuts={
+                        !clip.deleted && index < 9 ? `Shift+${index + 1}` : undefined
+                      }
+                      aria-label={[
+                        t('history_item_label', {
+                          0: index + 1,
+                          1: t(typeNames[clip.type]),
+                          2:
+                            clip.matchPreview?.slice(0, 60) ??
+                            (clip.type === 'text'
+                              ? clip.content.slice(0, 60)
+                              : clip.type === 'image'
+                                ? (clip.size ?? '')
+                                : clip.title),
+                        }),
+                        clip.originalPosition &&
+                          t('original_item_number', { 0: clip.originalPosition }),
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                      onFocus={() => {
+                        clearPendingTarget();
+                        setSelectedId(clip.id);
+                      }}
+                      onClick={(event) =>
+                        selectClip(clip.id, event.shiftKey, event.ctrlKey || event.metaKey)
+                      }
+                      onDoubleClick={(event) => {
+                        if (
+                          (!appearance.native || !clip.deleted) &&
+                          !event.ctrlKey &&
+                          !event.metaKey &&
+                          !event.shiftKey
+                        )
+                          void copyClip(clip, { paste: true, fallbackToCopy: true });
+                      }}
                     >
-                      <span className="row-numbers">
-                        <span className="row-position">{index + 1}</span>
-                        {clip.originalPosition !== undefined && (
-                          <span
-                            className="original-position"
-                            title={t('original_item_number', { 0: clip.originalPosition })}
-                          >
-                            #{clip.originalPosition}
-                          </span>
-                        )}
-                      </span>
-                    </span>
-                    <span
-                      className={`row-type-badge row-type-badge--${clip.type}`}
-                      aria-hidden="true"
-                    >
-                      <Icon name={clip.type} size={13} />
-                    </span>
-                    {clip.type === 'image' &&
-                      (clip.image ? (
-                        <img
-                          className="row-thumbnail"
-                          src={clip.image}
-                          width={72}
-                          height={40}
-                          loading="lazy"
-                          decoding="async"
-                          alt=""
-                        />
-                      ) : (
+                      {rowPreferences.display.rowNumbers && (
                         <span
-                          className="row-thumbnail row-thumbnail-placeholder"
+                          className="row-leading"
+                          style={{ minInlineSize: `${Math.max(2, String(total).length)}ch` }}
                           aria-hidden="true"
                         >
-                          <Icon name="image" size={24} />
+                          <span className="row-numbers">
+                            <span className="row-position">{index + 1}</span>
+                            {clip.originalPosition !== undefined && (
+                              <span
+                                className="original-position"
+                                title={t('original_item_number', { 0: clip.originalPosition })}
+                              >
+                                #{clip.originalPosition}
+                              </span>
+                            )}
+                          </span>
                         </span>
-                      ))}
-                    <span className="row-content">
+                      )}
                       <span
-                        className={
-                          clip.matchPreview ? 'clip-excerpt clip-excerpt--matched' : 'clip-excerpt'
-                        }
+                        className={`row-type-badge row-type-badge--${clip.type}`}
+                        aria-hidden="true"
                       >
-                        {clip.matchPreview ? (
-                          <Highlighted text={clip.matchPreview} ranges={clip.matchRanges} />
-                        ) : clip.type === 'image' ? (
-                          clip.size
-                        ) : appearance.native ? (
-                          <Highlighted
-                            text={clip.type === 'file' ? clip.title : clip.content}
-                            ranges={clip.matchRanges}
+                        <Icon name={clip.type} size={13} />
+                      </span>
+                      {clip.type === 'image' &&
+                        (clip.image ? (
+                          <img
+                            className="row-thumbnail"
+                            src={clip.image}
+                            width={72}
+                            height={40}
+                            loading="lazy"
+                            decoding="async"
+                            alt=""
                           />
-                        ) : clip.type === 'file' ? (
-                          clip.title
                         ) : (
-                          clip.content.replace(/\n\s*\n/g, '\n')
-                        )}
-                      </span>
-                      <span className="clip-row-meta">
-                        {clip.source}
-                        <span>·</span>
-                        {clip.time}
-                        {clip.collectionId && (
-                          <>
-                            <span>·</span>
-                            <span className="clip-collection">
-                              {live.collections.find((item) => item.id === clip.collectionId)
-                                ?.name ?? t('collection_unavailable')}
+                          <span
+                            className="row-thumbnail row-thumbnail-placeholder"
+                            aria-hidden="true"
+                          >
+                            <Icon name="image" size={24} />
+                          </span>
+                        ))}
+                      <span className="row-content">
+                        <span
+                          className={
+                            clip.matchPreview
+                              ? 'clip-excerpt clip-excerpt--matched'
+                              : 'clip-excerpt'
+                          }
+                        >
+                          {clip.matchPreview ? (
+                            <Highlighted text={clip.matchPreview} ranges={clip.matchRanges} />
+                          ) : clip.type === 'image' ? (
+                            clip.size
+                          ) : appearance.native ? (
+                            <Highlighted
+                              text={clip.type === 'file' ? clip.title : clip.content}
+                              ranges={clip.matchRanges}
+                            />
+                          ) : clip.type === 'file' ? (
+                            clip.title
+                          ) : (
+                            clip.content.replace(/\n\s*\n/g, '\n')
+                          )}
+                        </span>
+                        <span className="clip-row-meta">
+                          {sourceIcon && (
+                            <img
+                              className="row-source-icon"
+                              alt=""
+                              src={sourceIcon}
+                              width={13}
+                              height={13}
+                            />
+                          )}
+                          <span className="row-source-name" title={clip.source}>
+                            {clip.source}
+                          </span>
+                          <span>·</span>
+                          <span>{clip.time}</span>
+                          {lineCount !== undefined && (
+                            <span className="row-line-count">
+                              {lineCount === 1
+                                ? t('single_text_line')
+                                : t('text_line_count', { 0: lineCount })}
                             </span>
-                          </>
-                        )}
-                        {clip.note && (
-                          <>
-                            <span>·</span>
-                            <span className="clip-note-badge" title={clip.note}>
-                              <Icon name="note" size={11} />
-                              <span>{clip.note.replace(/\s+/g, ' ')}</span>
-                            </span>
-                          </>
-                        )}
-                        {clip.pinned && (
-                          <>
-                            <Icon name="pin" size={12} />
-                            <span className="sr-only">{t('pinned')}</span>
-                          </>
-                        )}
+                          )}
+                          {clip.collectionId && (
+                            <>
+                              <span>·</span>
+                              <span className="clip-collection">
+                                {live.collections.find((item) => item.id === clip.collectionId)
+                                  ?.name ?? t('collection_unavailable')}
+                              </span>
+                            </>
+                          )}
+                          {clip.note && (
+                            <>
+                              <span>·</span>
+                              <span className="clip-note-badge" title={clip.note}>
+                                <Icon name="note" size={11} />
+                                <span>{clip.note.replace(/\s+/g, ' ')}</span>
+                              </span>
+                            </>
+                          )}
+                          {clip.pinned && (
+                            <>
+                              <Icon name="pin" size={12} />
+                              <span className="sr-only">{t('pinned')}</span>
+                            </>
+                          )}
+                        </span>
                       </span>
-                    </span>
-                  </button>
-                  <div className="row-actions">
-                    <button
-                      className="icon-button row-more"
-                      aria-label={t('more_actions_0', {
-                        0: clip.title || clip.content.slice(0, 20),
-                      })}
-                      aria-haspopup="menu"
-                      aria-expanded={menu?.clipId === clip.id}
-                      onClick={(event) => openMenu(event.currentTarget, clip)}
-                    >
-                      <Icon name="more" size={17} />
                     </button>
-                  </div>
-                </article>
-              )}
+                    {ready &&
+                      !menu &&
+                      !batchBusy &&
+                      selectedClips.length <= 1 &&
+                      hoverPlugins.length > 0 && (
+                        <HoverPluginButtons
+                          clip={clip}
+                          plugins={hoverPlugins}
+                          locale={appearance.locale}
+                          run={runItemPlugin}
+                        />
+                      )}
+                    <div className="row-actions">
+                      <button
+                        className="icon-button row-more"
+                        aria-label={t('more_actions_0', {
+                          0: clip.title || clip.content.slice(0, 20),
+                        })}
+                        aria-haspopup="menu"
+                        aria-expanded={menu?.clipId === clip.id}
+                        onClick={(event) => openMenu(event.currentTarget, clip)}
+                      >
+                        <Icon name="more" size={17} />
+                      </button>
+                    </div>
+                  </article>
+                );
+              }}
             >
               {result.pending && !result.items.length && !live.hasSnapshot ? (
                 <div className="empty-state history-searching" role="status">
@@ -2848,7 +2992,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   <strong>
                     {view === 'trash' && !query && type === 'all'
                       ? t('trash_is_empty')
-                      : query || type !== 'all'
+                      : aiSearch || query || type !== 'all'
                         ? t('no_matching_records')
                         : t('no_history_yet')}
                   </strong>
@@ -2906,10 +3050,35 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               onMore={(anchor) => openMenu(anchor, previewClip)}
             />
           )}
+          {aiVisible && aiSettings && (
+            <Suspense fallback={null}>
+              <AiAssistantBar
+                settings={aiSettings}
+                refreshSettings={refreshAiSettings}
+                panelRef={aiPanelRef}
+                attachableClip={attachableClip}
+                savingDisabled={live.mutating}
+                preview={aiPreview}
+                onPreviewChange={(next) => {
+                  if (next || aiSearch) {
+                    clearPendingTarget();
+                    setPreview(null);
+                    setMenu(null);
+                  }
+                  setAiPreview(next);
+                }}
+                onClose={closeAi}
+                onOpenSettings={openAiSettings}
+                onSaveResult={saveAiResult}
+                onNotify={(message) => setToast({ message })}
+              />
+            </Suspense>
+          )}
           {ready &&
             !modal &&
             !menu &&
             !preview &&
+            !aiTrashActive &&
             !settingsWindow &&
             (!appearance.native || view !== 'trash') && (
               <HoverPreview
@@ -2931,13 +3100,13 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               (!waylandClipboardRestricted && !live.status.available && !live.status.policy.enabled)
             }
             aria-pressed={appearance.native ? !!live.status?.policy.enabled : undefined}
-            aria-label={`${live.savingDeletions ? t('saving_history_changes') : searching ? t('searching_2') : t('0_records', { 0: recordCount })} · ${captureLabel}`}
+            aria-label={`${live.savingDeletions ? t('saving_history_changes') : showSearchProgress ? t('searching_2') : t('0_records', { 0: recordCount })} · ${captureLabel}`}
             title={captureLabel}
             onClick={() => void saveCapture(!live.status?.policy.enabled)}
           >
             <span className="capture-dot" aria-hidden="true" />
             <Icon name="copy" size={15} />
-            <span aria-live="polite">{searching ? '…' : recordCount}</span>
+            <span aria-live="polite">{showSearchProgress ? '…' : recordCount}</span>
           </button>
           <div className="footer-tools">
             {appearance.native && (
@@ -2946,10 +3115,15 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                 type="button"
                 aria-label={t('collections_sidebar')}
                 title={t('collections_sidebar')}
-                aria-expanded={collectionsOpen}
+                aria-expanded={sidebarVisible}
                 aria-controls={sidebarVisible ? 'collection-sidebar' : undefined}
                 onClick={() => {
                   setPreview(null);
+                  if (aiOpenRef.current) {
+                    closeAi();
+                    setCollectionsOpen(true);
+                    return;
+                  }
                   setCollectionsOpen(!collectionsOpen);
                 }}
               >
@@ -2967,18 +3141,20 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
             >
               <Icon name="search" size={16} />
             </button>
-            <button
-              type="button"
-              className="icon-button ai-toggle"
-              data-testid="footer-ai"
-              aria-label={t('ai_toggle')}
-              aria-controls="ai-assistant-panel"
-              aria-expanded={aiOpen}
-              title={t('ai_assistant')}
-              onClick={toggleAi}
-            >
-              <Icon name="robot" size={16} />
-            </button>
+            {aiSettings?.enabled && (
+              <button
+                type="button"
+                className="icon-button ai-toggle"
+                data-testid="footer-ai"
+                aria-label={t('ai_toggle')}
+                aria-controls="ai-assistant-panel"
+                aria-expanded={aiOpen}
+                title={t('ai_assistant')}
+                onClick={toggleAi}
+              >
+                <Icon name="robot" size={16} />
+              </button>
+            )}
             <button
               className="icon-button"
               aria-label={t('settings')}
@@ -3127,14 +3303,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                               role="menuitem"
                               data-testid={`transform-${plugin.manifest.id}`}
                               disabled={!ready || live.mutating || !menuClip.revision}
-                              onClick={() =>
-                                showTransform({
-                                  kind: 'plugin',
-                                  plugin,
-                                  clip: { id: menuClip.id, expectedRevision: menuClip.revision! },
-                                  excerpt: menuClip.content || menuClip.title,
-                                })
-                              }
+                              onClick={() => runItemPlugin(menuClip, plugin, action)}
                             >
                               <Icon name="puzzle" size={15} />
                               <span>
@@ -3160,15 +3329,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                                 ? t('plugin_menu_copy_title_0', { 0: pluginName })
                                 : pluginName
                             }
-                            onClick={() =>
-                              menuAction(() => {
-                                if (!menuClip.revision) return;
-                                startPluginRun(plugin, action, {
-                                  id: menuClip.id,
-                                  expectedRevision: menuClip.revision,
-                                });
-                              })
-                            }
+                            onClick={() => runItemPlugin(menuClip, plugin, action)}
                           >
                             <Icon name="puzzle" size={15} />
                             <span>{pluginActionLabel(plugin, action, appearance.locale)}</span>
@@ -4170,6 +4331,12 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                         ? t('language_and_appearance_preferences_are_saved_on_this_device')
                         : t('the_browser_remembers_language_and_appearance_preferences'))}
                 </p>
+                <HistoryDisplaySettings
+                  preferences={rowPreferences}
+                  plugins={pluginsState.plugins}
+                  locale={appearance.locale}
+                  native={appearance.native}
+                />
               </section>
               {settingsWindow && (
                 <Suspense fallback={null}>

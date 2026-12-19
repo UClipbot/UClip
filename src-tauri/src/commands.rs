@@ -229,6 +229,7 @@ pub async fn update_settings(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn history_query(
     webview: tauri::Webview,
     state: State<'_, AppState>,
@@ -237,12 +238,38 @@ pub async fn history_query(
     count: Option<u32>,
     search_sequence: Option<u64>,
     on_first_page: Option<tauri::ipc::JavaScriptChannelId>,
+    ai_search_id: Option<String>,
 ) -> Result<uclip_core::HistoryPage, AppError> {
-    let core = state.core.as_ref().map_err(Clone::clone)?;
     let trash = trash.unwrap_or(false);
+    let core = state.core.as_ref().map_err(Clone::clone)?;
+    let latest = state.history_sequence.clone();
+    if let Some(id) = ai_search_id {
+        if webview.label() != "main" || trash {
+            return Err(AppError::new(uclip_core::ErrorCode::Restricted));
+        }
+        let filter = state
+            .ai
+            .as_ref()
+            .ok_or_else(|| AppError::new(uclip_core::ErrorCode::Conflict))?
+            .search_filter(&id)?;
+        if let Some(sequence) = search_sequence {
+            latest.fetch_max(sequence, Ordering::Relaxed);
+        }
+        return core
+            .filter_history_window(
+                filter,
+                request.offset,
+                request.expected_revision,
+                count,
+                move || {
+                    search_sequence
+                        .is_none_or(|sequence| latest.load(Ordering::Relaxed) == sequence)
+                },
+            )
+            .await;
+    }
     if let Some(sequence) = search_sequence {
         let channel = on_first_page.map(|callback| callback.channel_on(webview));
-        let latest = state.history_sequence.clone();
         latest.fetch_max(sequence, Ordering::Relaxed);
         let publish = channel.map(|channel| {
             move |page| {
@@ -257,6 +284,20 @@ pub async fn history_query(
         core.history_window(request, trash, count).await
     }
 }
+
+#[tauri::command]
+pub async fn text_line_counts(
+    state: State<'_, AppState>,
+    clips: Vec<uclip_core::ClipVersion>,
+) -> Result<std::collections::HashMap<String, usize>, AppError> {
+    state
+        .core
+        .as_ref()
+        .map_err(Clone::clone)?
+        .text_line_counts(clips)
+        .await
+}
+
 #[tauri::command]
 pub async fn clip_detail(
     window: tauri::WebviewWindow,

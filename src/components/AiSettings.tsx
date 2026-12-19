@@ -1,24 +1,51 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { t } from '../i18n';
 import {
-  AI_DEFAULT_BASE_URLS,
+  AI_API_PROVIDERS,
+  AI_CLI_PROVIDERS,
+  AI_DEFAULT_PROVIDER,
   aiClient,
   aiErrorMessageKey,
+  aiProviderLabelKey,
   buildAiSettingsRequest,
   canReuseSavedKey,
+  draftFromAiSettingsSnapshot,
+  getAiConnectionMode,
+  getDefaultBaseUrl,
+  isCliProvider,
   normalizeEndpoint,
+  switchAiConnectionModeDraft,
+  switchAiProviderDraft,
+  type AiCliProvider,
+  type AiConnectionMode,
   type AiProvider,
+  type AiSettingsDraft,
   type AiSettingsSnapshot,
 } from '../platform/ai';
 import { Icon } from './Icon';
 
 const DEMO_SNAPSHOT: AiSettingsSnapshot = {
   enabled: false,
-  provider: 'openai',
-  baseUrl: AI_DEFAULT_BASE_URLS.openai,
+  provider: AI_DEFAULT_PROVIDER,
+  baseUrl: '',
+  cliPath: '',
   model: '',
   hasKey: false,
   revision: 'demo',
+};
+
+const CLI_PATH_PLACEHOLDER_KEYS: Readonly<Record<AiCliProvider, string>> = {
+  codex: 'ai_cli_path_placeholder_codex',
+  'claude-code': 'ai_cli_path_placeholder_claude_code',
+  antigravity: 'ai_cli_path_placeholder_antigravity',
+  workbuddy: 'ai_cli_path_placeholder_workbuddy',
+};
+
+const CLI_GUIDE_KEYS: Readonly<Record<AiCliProvider, string>> = {
+  codex: 'ai_cli_guide_codex',
+  'claude-code': 'ai_cli_guide_claude_code',
+  antigravity: 'ai_cli_guide_antigravity',
+  workbuddy: 'ai_cli_guide_workbuddy',
 };
 
 export interface AiSettingsProps {
@@ -32,11 +59,9 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
   );
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
-  const [enabled, setEnabled] = useState(false);
-  const [provider, setProvider] = useState<AiProvider>('openai');
-  const [baseUrl, setBaseUrl] = useState<string>(AI_DEFAULT_BASE_URLS.openai);
-  const [model, setModel] = useState('');
-  const [apiKey, setApiKey] = useState('');
+  const [draft, setDraft] = useState<AiSettingsDraft>(() =>
+    draftFromAiSettingsSnapshot(DEMO_SNAPSHOT),
+  );
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
@@ -50,11 +75,7 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
 
   const applySnapshot = useCallback((next: AiSettingsSnapshot) => {
     setSnapshot(next);
-    setEnabled(next.enabled);
-    setProvider(next.provider);
-    setBaseUrl(next.baseUrl || AI_DEFAULT_BASE_URLS[next.provider]);
-    setModel(next.model);
-    setApiKey('');
+    setDraft(draftFromAiSettingsSnapshot(next));
   }, []);
 
   const loadSettings = useCallback(async () => {
@@ -96,14 +117,17 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
   if (!active) return null;
 
   const busy = saving || testing;
+  const { enabled, provider, baseUrl, cliPath, model, apiKey } = draft;
+  const connectionMode = getAiConnectionMode(provider);
+  const cliProvider = isCliProvider(provider) ? provider : null;
   const reusesSavedKey = canReuseSavedKey(snapshot, provider, baseUrl);
   const endpointChangedWithSavedKey =
     provider === 'openai' &&
     !!snapshot?.hasKey &&
     snapshot.provider === 'openai' &&
     !reusesSavedKey;
-  const defaultUrl = AI_DEFAULT_BASE_URLS[provider];
-  const isDefaultUrl = normalizeEndpoint(baseUrl) === normalizeEndpoint(defaultUrl);
+  const defaultUrl = getDefaultBaseUrl(provider);
+  const isDefaultUrl = !cliProvider && normalizeEndpoint(baseUrl) === normalizeEndpoint(defaultUrl);
 
   function clearFeedback() {
     actionGenRef.current++;
@@ -111,26 +135,21 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
     setErrorMessage('');
   }
 
+  function handleConnectionModeChange(nextMode: AiConnectionMode) {
+    if (nextMode === connectionMode) return;
+    clearFeedback();
+    setDraft((current) => switchAiConnectionModeDraft(current, nextMode, snapshot));
+  }
+
   function handleProviderChange(next: AiProvider) {
     if (next === provider) return;
     clearFeedback();
-    setProvider(next);
-    setBaseUrl(
-      snapshot?.provider === next
-        ? snapshot.baseUrl || AI_DEFAULT_BASE_URLS[next]
-        : AI_DEFAULT_BASE_URLS[next],
-    );
-    setModel(snapshot?.provider === next ? snapshot.model : '');
-    setApiKey('');
+    setDraft((current) => switchAiProviderDraft(current, next, snapshot));
   }
 
   async function handleTest() {
     if (!native || !snapshot || busyRef.current || loading) return;
-    const built = buildAiSettingsRequest(
-      { enabled, provider, baseUrl, model, apiKey },
-      snapshot,
-      'test',
-    );
+    const built = buildAiSettingsRequest(draft, snapshot, 'test');
     if (!built.ok) {
       setStatusMessage('');
       setErrorMessage(aiErrorMessageKey(built.code));
@@ -158,11 +177,7 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
   async function handleSave(event: FormEvent) {
     event.preventDefault();
     if (!native || !snapshot || busyRef.current || loading) return;
-    const built = buildAiSettingsRequest(
-      { enabled, provider, baseUrl, model, apiKey },
-      snapshot,
-      'save',
-    );
+    const built = buildAiSettingsRequest(draft, snapshot, 'save');
     if (!built.ok) {
       setStatusMessage('');
       setErrorMessage(aiErrorMessageKey(built.code));
@@ -232,22 +247,41 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
               disabled={!native || !snapshot || busy || loading}
               onChange={(event) => {
                 clearFeedback();
-                setEnabled(event.target.checked);
+                setDraft((current) => ({ ...current, enabled: event.target.checked }));
               }}
             />
           </label>
         </div>
 
         <div className="settings-card settings-card--padded">
+          <div className="policy-field ai-mode-field">
+            <span>{t('ai_connection_mode')}</span>
+            <div className="ai-mode-group" role="radiogroup" aria-label={t('ai_connection_mode')}>
+              {(['cli', 'api'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  role="radio"
+                  aria-checked={connectionMode === mode}
+                  className={`ai-preset-btn ${connectionMode === mode ? 'active' : ''}`}
+                  data-testid={`ai-mode-${mode}`}
+                  disabled={busy || loading}
+                  onClick={() => handleConnectionModeChange(mode)}
+                >
+                  {t(`ai_mode_${mode}`)}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="policy-field ai-provider-field">
-            <span>{t('ai_provider')}</span>
-            <div className="ai-preset-group" role="radiogroup" aria-label={t('ai_provider')}>
-              {(
-                [
-                  ['openai', t('ai_provider_openai')],
-                  ['ollama', t('ai_provider_ollama')],
-                ] as const
-              ).map(([value, label]) => (
+            <span>{t(cliProvider ? 'ai_cli_tool' : 'ai_provider')}</span>
+            <div
+              className={`ai-preset-group ${cliProvider ? 'ai-preset-group--cli' : 'ai-preset-group--api'}`}
+              role="radiogroup"
+              aria-label={t(cliProvider ? 'ai_cli_tool' : 'ai_provider')}
+            >
+              {(cliProvider ? AI_CLI_PROVIDERS : AI_API_PROVIDERS).map((value) => (
                 <button
                   key={value}
                   type="button"
@@ -258,65 +292,100 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
                   disabled={busy || loading}
                   onClick={() => handleProviderChange(value)}
                 >
-                  {label}
+                  {t(aiProviderLabelKey(value))}
                 </button>
               ))}
             </div>
           </div>
 
-          <label className="policy-field" htmlFor="ai-base-url">
-            <span className="ai-field-label-row">
-              <span>{t('ai_base_url')}</span>
-              {!isDefaultUrl && (
-                <button
-                  type="button"
-                  className="ai-inline-link"
+          {cliProvider ? (
+            <>
+              <div className="ai-cli-guide" role="note">
+                <Icon name="info" size={14} />
+                <span>{t(CLI_GUIDE_KEYS[cliProvider])}</span>
+              </div>
+
+              <label className="policy-field" htmlFor="ai-cli-path">
+                <span>{t('ai_cli_path')}</span>
+                <input
+                  id="ai-cli-path"
+                  data-testid="ai-cli-path"
+                  type="text"
+                  dir="ltr"
+                  className="ai-mono-input"
+                  value={cliPath}
+                  placeholder={t(CLI_PATH_PLACEHOLDER_KEYS[cliProvider])}
                   disabled={busy || loading}
-                  onClick={() => {
+                  autoComplete="off"
+                  spellCheck={false}
+                  onChange={(event) => {
                     clearFeedback();
-                    setApiKey('');
-                    setBaseUrl(defaultUrl);
+                    setDraft((current) => ({ ...current, cliPath: event.target.value }));
                   }}
-                >
-                  {t('ai_reset_default_url')}
-                </button>
-              )}
-            </span>
-            <input
-              id="ai-base-url"
-              type="text"
-              className="ai-mono-input"
-              value={baseUrl}
-              placeholder={defaultUrl}
-              disabled={busy || loading}
-              autoComplete="off"
-              spellCheck={false}
-              onChange={(event) => {
-                clearFeedback();
-                setApiKey('');
-                setBaseUrl(event.target.value);
-              }}
-            />
-          </label>
+                />
+              </label>
+            </>
+          ) : (
+            <label className="policy-field" htmlFor="ai-base-url">
+              <span className="ai-field-label-row">
+                <span>{t('ai_base_url')}</span>
+                {!isDefaultUrl && (
+                  <button
+                    type="button"
+                    className="ai-inline-link"
+                    disabled={busy || loading}
+                    onClick={() => {
+                      clearFeedback();
+                      setDraft((current) => ({
+                        ...current,
+                        apiKey: '',
+                        baseUrl: defaultUrl,
+                      }));
+                    }}
+                  >
+                    {t('ai_reset_default_url')}
+                  </button>
+                )}
+              </span>
+              <input
+                id="ai-base-url"
+                type="text"
+                dir="ltr"
+                className="ai-mono-input"
+                value={baseUrl}
+                placeholder={defaultUrl}
+                disabled={busy || loading}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(event) => {
+                  clearFeedback();
+                  setDraft((current) => ({
+                    ...current,
+                    apiKey: '',
+                    baseUrl: event.target.value,
+                  }));
+                }}
+              />
+            </label>
+          )}
 
           <label className="policy-field" htmlFor="ai-model">
-            <span>{t('ai_model')}</span>
+            <span>{t(cliProvider ? 'ai_model_optional' : 'ai_model')}</span>
             <input
               id="ai-model"
               type="text"
+              dir="ltr"
               className="ai-mono-input"
               value={model}
               placeholder={t(
-                provider === 'openai'
-                  ? 'ai_model_placeholder_openai'
-                  : 'ai_model_placeholder_ollama',
+                cliProvider ? 'ai_model_placeholder_cli' : `ai_model_placeholder_${provider}`,
               )}
               disabled={busy || loading}
               autoComplete="off"
               spellCheck={false}
               onChange={(event) => {
                 clearFeedback();
-                setModel(event.target.value);
+                setDraft((current) => ({ ...current, model: event.target.value }));
               }}
             />
           </label>
@@ -342,7 +411,7 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
                 spellCheck={false}
                 onChange={(event) => {
                   clearFeedback();
-                  setApiKey(event.target.value);
+                  setDraft((current) => ({ ...current, apiKey: event.target.value }));
                 }}
               />
               {endpointChangedWithSavedKey && !apiKey.trim() && (
@@ -352,17 +421,6 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
               )}
               <span className="ai-field-hint">{t('ai_api_key_session_hint')}</span>
             </label>
-          )}
-
-          {errorMessage && (
-            <p className="ai-settings-message ai-settings-message--error" role="alert">
-              {t(errorMessage)}
-            </p>
-          )}
-          {statusMessage && (
-            <p className="ai-settings-message ai-settings-message--ok" role="status">
-              {t(statusMessage)}
-            </p>
           )}
 
           <div className="settings-card-actions">
@@ -384,6 +442,16 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
               {saving ? t('saving') : t('ai_save_settings')}
             </button>
           </div>
+          {errorMessage && (
+            <p className="ai-settings-message ai-settings-message--error" role="alert">
+              {t(errorMessage)}
+            </p>
+          )}
+          {statusMessage && (
+            <p className="ai-settings-message ai-settings-message--ok" role="status">
+              {t(statusMessage)}
+            </p>
+          )}
         </div>
       </form>
 

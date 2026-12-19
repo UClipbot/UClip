@@ -1,3 +1,7 @@
+mod format;
+
+pub use format::HistoryContentFormat;
+
 use crate::{
     AppError, CapturePolicy, ChangeClipDeletion, ClipDeletionBatch, ClipDeletionSnapshot, ClipKind,
     ClipVersion, ErrorCode, HistoryItem, HistoryPage, HistoryQuery, Storage, UpdateCapturePolicy,
@@ -34,7 +38,9 @@ pub enum HistoryMatchField {
 #[derive(Default, Debug, Clone)]
 pub struct HistoryFilter {
     pub query: String,
+    pub regex: bool,
     pub field: HistoryMatchField,
+    pub format: Option<HistoryContentFormat>,
     pub kind: Option<ClipKind>,
     pub source: Option<String>,
     pub from_ms: Option<i64>,
@@ -49,6 +55,7 @@ struct HistoryWindowSpec {
     // only operate on stored text, file paths and notes.
     field: Option<HistoryMatchField>,
     regex: bool,
+    format: Option<HistoryContentFormat>,
     kind: Option<ClipKind>,
     pinned: Option<bool>,
     collection_id: Option<String>,
@@ -66,6 +73,7 @@ impl HistoryWindowSpec {
             query: query.query,
             field: None,
             regex: query.regex,
+            format: None,
             kind: query.kind,
             pinned: query.pinned_only.then_some(true),
             collection_id: query.collection_id,
@@ -78,11 +86,12 @@ impl HistoryWindowSpec {
         }
     }
 
-    fn from_filter(filter: HistoryFilter) -> Self {
+    fn from_filter(filter: HistoryFilter, offset: u32, expected_revision: Option<String>) -> Self {
         Self {
             query: filter.query,
             field: Some(filter.field),
-            regex: false,
+            regex: filter.regex,
+            format: filter.format,
             kind: filter.kind,
             pinned: filter.pinned,
             collection_id: None,
@@ -90,8 +99,8 @@ impl HistoryWindowSpec {
             source: filter.source,
             from_ms: filter.from_ms,
             before_ms: filter.before_ms,
-            offset: 0,
-            expected_revision: None,
+            offset,
+            expected_revision,
         }
     }
 }
@@ -509,15 +518,29 @@ impl Storage {
         filter: HistoryFilter,
         limit: u32,
     ) -> Result<HistoryPage, AppError> {
+        Self::filter_history_window_on(connection, filter, 0, None, Some(limit), || true)
+    }
+
+    pub(crate) fn filter_history_window_on(
+        connection: &rusqlite::Connection,
+        filter: HistoryFilter,
+        offset: u32,
+        expected_revision: Option<String>,
+        count: Option<u32>,
+        is_current: impl Fn() -> bool,
+    ) -> Result<HistoryPage, AppError> {
+        if filter.regex && filter.query.is_empty() {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
         let snapshot = connection.unchecked_transaction()?;
         Self::history_in_snapshot_on(
             &snapshot,
-            HistoryWindowSpec::from_filter(filter),
+            HistoryWindowSpec::from_filter(filter, offset, expected_revision),
             false,
-            Some(limit),
+            count,
             None,
             None,
-            || true,
+            is_current,
         )
         .map(|(page, _)| page)
     }
@@ -698,6 +721,9 @@ impl Storage {
             filter.push_str(" AND collection=?");
             values.push(Value::Text(id));
         }
+        if spec.format.is_some() {
+            filter.push_str(" AND kind='text'");
+        }
         if let Some(kind) = spec.kind {
             filter.push_str(" AND kind=?");
             values.push(Value::Text(kind_name(kind).into()));
@@ -713,7 +739,8 @@ impl Storage {
         if source_matcher.is_some() {
             filter.push_str(" AND source_app IS NOT NULL");
         }
-        let row_filtered = matcher.is_some() || source_matcher.is_some();
+        let needs_full_text = matcher.is_some() || spec.format.is_some();
+        let row_filtered = needs_full_text || source_matcher.is_some();
         // Without a text filter SQLite can locate the record using just the
         // ordered IDs. A filtered lookup uses the same matching loop as a page.
         if let Some(id) = locate_id.filter(|_| !row_filtered) {
@@ -751,7 +778,7 @@ impl Storage {
         } else {
             ""
         };
-        let text_column = if matcher.is_none() {
+        let text_column = if !needs_full_text {
             // SQLite text substr stops at NUL. A byte prefix holds the first
             // HISTORY_PREVIEW_CHARS UTF-8 characters, including embedded NULs.
             Cow::Owned(format!(
@@ -798,7 +825,7 @@ impl Storage {
                     });
                 }
             }
-            if row_filtered && matcher.is_none() && (total < spec.offset || items.len() >= limit) {
+            if row_filtered && !needs_full_text && (total < spec.offset || items.len() >= limit) {
                 total += 1;
                 continue;
             }
@@ -807,7 +834,7 @@ impl Storage {
                 .get_ref(2)?
                 .as_bytes()
                 .map_err(|_| AppError::new(ErrorCode::Storage))?;
-            let text = decode_preview_text(bytes, matcher.is_none() && kind == ClipKind::Text)?;
+            let text = decode_preview_text(bytes, !needs_full_text && kind == ClipKind::Text)?;
             let paths = (kind == ClipKind::Files)
                 .then(|| serde_json::from_str::<Vec<String>>(text))
                 .transpose()
@@ -833,6 +860,12 @@ impl Storage {
             if matcher.as_ref().is_some_and(|regex| {
                 !matches_content && !searchable_note.is_some_and(|note| regex.is_match(note))
             }) {
+                continue;
+            }
+            if spec
+                .format
+                .is_some_and(|format| !format::matches_content_format(text, format))
+            {
                 continue;
             }
             if let Some(id) = locate_id {
@@ -3215,6 +3248,296 @@ mod disk_tests {
         assert_eq!(
             full.read_clip(&keep_2).unwrap(),
             ClipPayload::Text("keep-2".into())
+        );
+    }
+
+    #[test]
+    fn filter_history_supports_regex_format_and_combined_predicates() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut storage = Storage::open(&directory.path().join("uclip.sqlite3")).unwrap();
+        let work = storage
+            .create_collection(crate::CreateCollection {
+                name: "Work".into(),
+            })
+            .unwrap();
+
+        let b64_plain = storage
+            .capture_with_source(
+                ClipPayload::Text("SGVsbG8gd29ybGQ=".into()),
+                Some("Firefox".into()),
+            )
+            .unwrap()
+            .unwrap();
+        let b64_urlsafe = storage
+            .capture_with_source(
+                ClipPayload::Text("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9".into()),
+                Some("Firefox".into()),
+            )
+            .unwrap()
+            .unwrap();
+        storage
+            .update_clip_note(crate::UpdateClipNote {
+                id: b64_urlsafe.clone(),
+                expected_revision: "0".into(),
+                note: Some("jwt header token".into()),
+            })
+            .unwrap();
+        let b64_data_url = storage
+            .create_text_in_collection(
+                "data:text/plain;base64,5L2g5aW9".into(),
+                Some(work.id.clone()),
+            )
+            .unwrap();
+        // Long valid Base64 (> HISTORY_PREVIEW_BYTES) and long Base64 corrupted only at the very end.
+        let long_b64_valid = storage.create_text("SGVsbG8gd29ybGQh".repeat(120)).unwrap();
+        let _long_b64_invalid = storage
+            .create_text(format!("{}!", "SGVsbG8gd29ybGQh".repeat(120)))
+            .unwrap();
+        // Plain prose mentioning Base64 must NOT match format=base64.
+        let b64_prose = storage
+            .create_text("This note explains Base64 encoding".into())
+            .unwrap();
+
+        let json_obj = storage
+            .capture_with_source(
+                ClipPayload::Text("{\"email\":\"alice@example.com\",\"ok\":true}".into()),
+                Some("Code".into()),
+            )
+            .unwrap()
+            .unwrap();
+        let json_arr = storage
+            .create_text("[{\"ip\":\"192.168.1.10\"},{\"ip\":\"10.0.0.1\"}]".into())
+            .unwrap();
+        let _json_primitive = storage.create_text("\"just a string\"".into()).unwrap();
+
+        // Non-text clips with base64/json-looking notes or file names must be excluded by format.
+        let image_id = storage
+            .capture(ClipPayload::Image {
+                width: 2,
+                height: 2,
+                rgba: vec![255; 16],
+            })
+            .unwrap()
+            .unwrap();
+        storage
+            .update_clip_note(crate::UpdateClipNote {
+                id: image_id.clone(),
+                expected_revision: "0".into(),
+                note: Some("SGVsbG8gd29ybGQ=".into()),
+            })
+            .unwrap();
+        let file_id = storage
+            .capture(ClipPayload::Files(vec![directory
+                .path()
+                .join("report.pdf")
+                .to_string_lossy()
+                .into_owned()]))
+            .unwrap()
+            .unwrap();
+        // Trashed valid Base64 must be excluded.
+        let trashed_b64 = storage.create_text("dGVzdA==".into()).unwrap();
+        storage
+            .change_clip_deletion(ChangeClipDeletion {
+                id: trashed_b64,
+                expected_revision: "0".into(),
+                deleted: true,
+            })
+            .unwrap();
+
+        // Format = base64: full-text check, accurate total even when limit < total, excludes images/files/trash/prose.
+        let b64_page = storage
+            .filter_history(
+                HistoryFilter {
+                    format: Some(HistoryContentFormat::Base64),
+                    ..HistoryFilter::default()
+                },
+                2,
+            )
+            .unwrap();
+        assert_eq!(b64_page.total, 4);
+        assert_eq!(b64_page.items.len(), 2);
+
+        let b64_all = storage
+            .filter_history(
+                HistoryFilter {
+                    format: Some(HistoryContentFormat::Base64),
+                    ..HistoryFilter::default()
+                },
+                20,
+            )
+            .unwrap();
+        let b64_ids: std::collections::HashSet<_> =
+            b64_all.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(b64_all.total, 4);
+        assert_eq!(
+            b64_ids,
+            std::collections::HashSet::from([
+                b64_plain.as_str(),
+                b64_urlsafe.as_str(),
+                b64_data_url.as_str(),
+                long_b64_valid.as_str(),
+            ])
+        );
+        assert!(!b64_ids.contains(b64_prose.as_str()));
+        assert!(!b64_ids.contains(image_id.as_str()));
+        assert!(!b64_ids.contains(file_id.as_str()));
+
+        // Format + non-text kind yields 0 matches cleanly.
+        for kind in [ClipKind::Image, ClipKind::Files] {
+            let empty = storage
+                .filter_history(
+                    HistoryFilter {
+                        format: Some(HistoryContentFormat::Base64),
+                        kind: Some(kind),
+                        ..HistoryFilter::default()
+                    },
+                    10,
+                )
+                .unwrap();
+            assert_eq!(empty.total, 0);
+            assert!(empty.items.is_empty());
+        }
+
+        // Format = json: objects & arrays only, excludes primitives and non-text.
+        let json_all = storage
+            .filter_history(
+                HistoryFilter {
+                    format: Some(HistoryContentFormat::Json),
+                    ..HistoryFilter::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(json_all.total, 2);
+        let json_ids: std::collections::HashSet<_> =
+            json_all.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            json_ids,
+            std::collections::HashSet::from([json_obj.as_str(), json_arr.as_str()])
+        );
+
+        // Format AND query (note field) AND source.
+        let b64_jwt = storage
+            .filter_history(
+                HistoryFilter {
+                    format: Some(HistoryContentFormat::Base64),
+                    query: "jwt|oauth".into(),
+                    regex: true,
+                    field: HistoryMatchField::Note,
+                    source: Some("firefox".into()),
+                    ..HistoryFilter::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(b64_jwt.total, 1);
+        assert_eq!(b64_jwt.items[0].id, b64_urlsafe);
+        assert!(b64_jwt.items[0].match_preview.is_some());
+
+        // Format AND collection.
+        let b64_work = storage
+            .filter_history(
+                HistoryFilter {
+                    format: Some(HistoryContentFormat::Base64),
+                    collection: Some("Work".into()),
+                    ..HistoryFilter::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(b64_work.total, 1);
+        assert_eq!(b64_work.items[0].id, b64_data_url);
+
+        // Regex search (emails, IP, file extension, alternatives) populates match_preview, while default stays literal.
+        let email_regex = storage
+            .filter_history(
+                HistoryFilter {
+                    query: r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}".into(),
+                    regex: true,
+                    field: HistoryMatchField::Content,
+                    ..HistoryFilter::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(email_regex.total, 1);
+        assert_eq!(email_regex.items[0].id, json_obj);
+        assert!(email_regex.items[0]
+            .match_preview
+            .as_deref()
+            .is_some_and(|preview| preview.contains("alice@example.com")));
+        assert!(!email_regex.items[0].match_ranges.is_empty());
+
+        let email_literal = storage
+            .filter_history(
+                HistoryFilter {
+                    query: r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}".into(),
+                    regex: false,
+                    ..HistoryFilter::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(email_literal.total, 0);
+
+        let pdf_regex = storage
+            .filter_history(
+                HistoryFilter {
+                    query: r"\.pdf$".into(),
+                    regex: true,
+                    field: HistoryMatchField::Content,
+                    ..HistoryFilter::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(pdf_regex.total, 1);
+        assert_eq!(pdf_regex.items[0].id, file_id);
+
+        // Format AND regex on content.
+        let json_ip = storage
+            .filter_history(
+                HistoryFilter {
+                    format: Some(HistoryContentFormat::Json),
+                    query: r"\b\d{1,3}(?:\.\d{1,3}){3}\b".into(),
+                    regex: true,
+                    field: HistoryMatchField::Content,
+                    ..HistoryFilter::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(json_ip.total, 1);
+        assert_eq!(json_ip.items[0].id, json_arr);
+
+        // Invalid regex and regex with empty query are rejected.
+        assert_eq!(
+            storage
+                .filter_history(
+                    HistoryFilter {
+                        query: "(unclosed".into(),
+                        regex: true,
+                        ..HistoryFilter::default()
+                    },
+                    10,
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidPattern
+        );
+        assert_eq!(
+            storage
+                .filter_history(
+                    HistoryFilter {
+                        query: String::new(),
+                        regex: true,
+                        ..HistoryFilter::default()
+                    },
+                    10,
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
         );
     }
 }

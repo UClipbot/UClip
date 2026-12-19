@@ -19,6 +19,7 @@ mod platform;
 mod plugins;
 mod quick_paste;
 mod selection;
+mod source_icons;
 #[cfg(target_os = "linux")]
 mod status_notifier;
 mod sync_qr;
@@ -193,6 +194,9 @@ pub fn run() {
             commands::set_ui_language,
             commands::history_query,
             commands::create_text,
+            commands::text_line_counts,
+            source_icons::source_icons,
+            desktop::set_ai_panel_open,
             commands::clip_detail,
             commands::pin_preview_image,
             commands::clipboard_status,

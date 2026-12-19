@@ -1,6 +1,7 @@
 //! Opt-in, stateless text generation. The model may request a local history tool.
+mod cli;
 mod tools;
-pub use tools::{Filters, Reply};
+pub use tools::{Filters, Question, Reply};
 
 use std::{
     fmt,
@@ -31,9 +32,12 @@ const CONFIG_FILE_NAME: &str = "ai.json";
 const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024;
 const MAX_BASE_URL_BYTES: usize = 512;
 const MAX_MODEL_BYTES: usize = 256;
+const MAX_CLI_PATH_BYTES: usize = 4096;
 const MAX_API_KEY_BYTES: usize = 4096;
 const MAX_REQUEST_ID_BYTES: usize = 128;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
+const MAX_CLARIFICATIONS: usize = 24;
+const MAX_CLARIFICATION_BYTES: usize = 16 * 1024;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -59,22 +63,40 @@ pub enum AiError {
     Truncated,
     Storage,
     Clipboard,
+    CliNotFound,
+    CliFailed,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum AiProvider {
     Openai,
     Ollama,
+    Codex,
+    ClaudeCode,
+    Antigravity,
+    Workbuddy,
 }
 
 impl AiProvider {
+    pub fn is_cli(self) -> bool {
+        HttpProvider::from_provider(self).is_none()
+    }
+
     pub fn default_base_url(self) -> &'static str {
         match self {
             Self::Openai => DEFAULT_OPENAI_BASE_URL,
             Self::Ollama => DEFAULT_OLLAMA_BASE_URL,
+            Self::Codex | Self::ClaudeCode | Self::Antigravity | Self::Workbuddy => "",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Clarification {
+    pub question: String,
+    pub answer: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -84,6 +106,7 @@ pub struct AiSettings {
     pub provider: AiProvider,
     pub base_url: String,
     pub model: String,
+    pub cli_path: String,
     pub has_key: bool,
     pub revision: String,
 }
@@ -93,8 +116,12 @@ pub struct AiSettings {
 pub struct AiConfig {
     pub enabled: bool,
     pub provider: AiProvider,
+    #[serde(default)]
     pub base_url: String,
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
+    pub cli_path: String,
     #[serde(default)]
     pub api_key: Option<String>,
 }
@@ -106,6 +133,7 @@ impl fmt::Debug for AiConfig {
             .field("provider", &self.provider)
             .field("base_url", &self.base_url)
             .field("model", &self.model)
+            .field("cli_path", &self.cli_path)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
@@ -124,17 +152,22 @@ impl Drop for AiConfig {
 struct PersistedAiConfig {
     enabled: bool,
     provider: AiProvider,
+    #[serde(default)]
     base_url: String,
+    #[serde(default)]
     model: String,
+    #[serde(default)]
+    cli_path: String,
 }
 
 impl Default for PersistedAiConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            provider: AiProvider::Openai,
-            base_url: DEFAULT_OPENAI_BASE_URL.to_owned(),
+            provider: AiProvider::Codex,
+            base_url: String::new(),
             model: String::new(),
+            cli_path: String::new(),
         }
     }
 }
@@ -160,6 +193,7 @@ impl ServiceState {
             provider: self.config.provider,
             base_url: self.config.base_url.clone(),
             model: self.config.model.clone(),
+            cli_path: self.config.cli_path.clone(),
             has_key: self.api_key.is_some(),
             revision: self.revision.clone(),
         }
@@ -206,11 +240,89 @@ impl Default for TransportLimits {
     }
 }
 
-struct PreparedTarget {
-    provider: AiProvider,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HttpProvider {
+    Openai,
+    Ollama,
+}
+
+impl HttpProvider {
+    fn from_provider(provider: AiProvider) -> Option<Self> {
+        match provider {
+            AiProvider::Openai => Some(Self::Openai),
+            AiProvider::Ollama => Some(Self::Ollama),
+            AiProvider::Codex
+            | AiProvider::ClaudeCode
+            | AiProvider::Antigravity
+            | AiProvider::Workbuddy => None,
+        }
+    }
+}
+
+struct HttpTarget {
+    provider: HttpProvider,
     endpoint: Url,
     model: String,
     api_key: Option<Zeroizing<String>>,
+}
+
+enum PreparedTarget {
+    Http(HttpTarget),
+    Cli {
+        provider: AiProvider,
+        cli_path: String,
+        model: String,
+    },
+}
+
+impl PersistedAiConfig {
+    fn validated(
+        enabled: bool,
+        provider: AiProvider,
+        base_url: &str,
+        model: &str,
+        cli_path: &str,
+    ) -> Result<Self, AiError> {
+        Ok(Self {
+            enabled,
+            provider,
+            base_url: normalize_base_url(provider, base_url)?,
+            model: normalize_model(provider, model, enabled)?,
+            cli_path: normalize_cli_path(provider, cli_path)?,
+        })
+    }
+
+    fn target(&self, api_key: Option<Zeroizing<String>>) -> Result<PreparedTarget, AiError> {
+        if let Some(provider) = HttpProvider::from_provider(self.provider) {
+            if provider == HttpProvider::Openai && api_key.is_none() {
+                return Err(AiError::Key);
+            }
+            Ok(PreparedTarget::Http(HttpTarget {
+                provider,
+                endpoint: build_endpoint_url(provider, &self.base_url)?,
+                model: self.model.clone(),
+                api_key,
+            }))
+        } else {
+            Ok(PreparedTarget::Cli {
+                provider: self.provider,
+                cli_path: self.cli_path.clone(),
+                model: self.model.clone(),
+            })
+        }
+    }
+}
+
+impl AiConfig {
+    fn validated(&self, enabled: bool) -> Result<PersistedAiConfig, AiError> {
+        PersistedAiConfig::validated(
+            enabled,
+            self.provider,
+            &self.base_url,
+            &self.model,
+            &self.cli_path,
+        )
+    }
 }
 
 pub struct AiService {
@@ -242,24 +354,9 @@ impl AiService {
     }
 
     pub fn save(&self, request: AiConfig) -> Result<AiSettings, AiError> {
-        let normalized_base_url = normalize_base_url(request.provider, &request.base_url)?;
-        let normalized_model = normalize_model(&request.model, request.enabled)?;
-
+        let persisted = request.validated(request.enabled)?;
         let mut state = lock_unpoisoned(&self.state);
-        let next_key = resolve_key(
-            request.enabled,
-            request.provider,
-            &normalized_base_url,
-            request.api_key.as_deref(),
-            &state,
-        )?;
-
-        let persisted = PersistedAiConfig {
-            enabled: request.enabled,
-            provider: request.provider,
-            base_url: normalized_base_url,
-            model: normalized_model,
-        };
+        let next_key = resolve_key(&persisted, request.api_key.as_deref(), &state)?;
         write_persisted_config(&self.dir, &persisted)?;
 
         state.config = persisted;
@@ -279,39 +376,27 @@ impl AiService {
     }
 
     pub async fn test(&self, request: AiConfig) -> Result<(), AiError> {
-        let normalized_base_url = normalize_base_url(request.provider, &request.base_url)?;
-        let normalized_model = normalize_model(&request.model, true)?;
-        let endpoint = build_endpoint_url(request.provider, &normalized_base_url)?;
-
-        let api_key = {
-            let state = lock_unpoisoned(&self.state);
-            resolve_key(
-                true,
-                request.provider,
-                &normalized_base_url,
-                request.api_key.as_deref(),
-                &state,
-            )?
+        let config = request.validated(true)?;
+        let api_key = resolve_key(
+            &config,
+            request.api_key.as_deref(),
+            &lock_unpoisoned(&self.state),
+        )?;
+        let target = config.target(api_key)?;
+        // API connection tests also check that the server accepts our tool schema.
+        let mode = if config.provider.is_cli() {
+            ChatMode::PlainText
+        } else {
+            ChatMode::WithTools
         };
-
-        let target = PreparedTarget {
-            provider: request.provider,
-            endpoint,
-            model: normalized_model,
-            api_key,
-        };
-
-        let messages = build_test_messages();
-        let client = self.http_client()?;
-        let reply = execute_chat_request(
-            client,
-            &target,
-            &messages,
-            ChatMode::WithTools,
-            self.limits.test_timeout,
-            self.limits.max_response_bytes,
-        )
-        .await?;
+        let reply = self
+            .execute_target(
+                &target,
+                &build_test_messages(),
+                mode,
+                self.limits.test_timeout,
+            )
+            .await?;
         match reply {
             Reply::Text(_) => Ok(()),
             _ => Err(AiError::Response),
@@ -335,6 +420,7 @@ impl AiService {
         request_id: String,
         revision: &str,
         prompt: &str,
+        clarifications: &[Clarification],
     ) -> Result<(PreparedTarget, oneshot::Receiver<CancelReason>), AiError> {
         let state = lock_unpoisoned(&self.state);
         if !state.config.enabled {
@@ -343,22 +429,16 @@ impl AiService {
         if revision != state.revision {
             return Err(AiError::Changed);
         }
-        if state.config.provider == AiProvider::Openai && state.api_key.is_none() {
-            return Err(AiError::Key);
-        }
-        if state.config.model.is_empty() {
-            return Err(AiError::Config);
-        }
-
+        let target = state.config.target(state.api_key.clone())?;
         validate_request_id(&request_id)?;
-        if prompt.trim().is_empty() {
+        if prompt.trim().is_empty() || prompt.contains('\0') {
             return Err(AiError::Config);
         }
         if prompt.len() > MAX_PROMPT_BYTES {
             return Err(AiError::Limit);
         }
+        validate_clarifications(clarifications)?;
 
-        let endpoint = build_endpoint_url(state.config.provider, &state.config.base_url)?;
         let mut active = lock_unpoisoned(&self.active);
         if active.is_some() {
             return Err(AiError::Busy);
@@ -370,12 +450,6 @@ impl AiService {
             cancel_tx: Some(cancel_tx),
         });
 
-        let target = PreparedTarget {
-            provider: state.config.provider,
-            endpoint,
-            model: state.config.model.clone(),
-            api_key: state.api_key.clone(),
-        };
         Ok((target, cancel_rx))
     }
 
@@ -384,12 +458,14 @@ impl AiService {
         request_id: String,
         revision: String,
         prompt: String,
-        run: impl FnOnce(PreparedTarget, String) -> F,
+        clarifications: Vec<Clarification>,
+        run: impl FnOnce(PreparedTarget, String, Vec<Clarification>) -> F,
     ) -> Result<T, AiError>
     where
         F: std::future::Future<Output = Result<T, AiError>>,
     {
-        let (target, cancel_rx) = self.reserve_generation(request_id, &revision, &prompt)?;
+        let (target, cancel_rx) =
+            self.reserve_generation(request_id, &revision, &prompt, &clarifications)?;
         let _guard = ActiveGuard {
             active: &self.active,
         };
@@ -400,7 +476,7 @@ impl AiService {
                 Ok(CancelReason::Changed) => Err(AiError::Changed),
                 _ => Err(AiError::Cancelled),
             },
-            response = run(target, prompt) => response,
+            response = run(target, prompt, clarifications) => response,
         };
 
         if result.is_ok() {
@@ -421,26 +497,42 @@ impl AiService {
         prompt: String,
         attachment: impl std::future::Future<Output = Result<Option<String>, AiError>>,
     ) -> Result<Reply, AiError> {
-        self.run_reserved(request_id, revision, prompt, |target, prompt| async move {
-            let text = attachment.await?;
-            if text
-                .as_ref()
-                .is_some_and(|source| source.len() > MAX_TEXT_BYTES)
-            {
-                return Err(AiError::Limit);
-            }
-            let client = self.http_client()?;
-            let messages = build_generate_messages(&prompt, text.as_deref());
-            execute_chat_request(
-                client,
-                &target,
-                &messages,
-                ChatMode::WithTools,
-                self.limits.request_timeout,
-                self.limits.max_response_bytes,
-            )
+        self.generate_with_clarifications(request_id, revision, prompt, Vec::new(), attachment)
             .await
-        })
+    }
+
+    /// Reserve the generation before loading an attachment so cancellation also covers disk I/O.
+    pub async fn generate_with_clarifications(
+        &self,
+        request_id: String,
+        revision: String,
+        prompt: String,
+        clarifications: Vec<Clarification>,
+        attachment: impl std::future::Future<Output = Result<Option<String>, AiError>>,
+    ) -> Result<Reply, AiError> {
+        self.run_reserved(
+            request_id,
+            revision,
+            prompt,
+            clarifications,
+            |target, prompt, clarifications| async move {
+                let text = attachment.await?;
+                if text
+                    .as_ref()
+                    .is_some_and(|source| source.len() > MAX_TEXT_BYTES)
+                {
+                    return Err(AiError::Limit);
+                }
+                let messages = build_generate_messages(&prompt, text.as_deref(), &clarifications);
+                self.execute_target(
+                    &target,
+                    &messages,
+                    ChatMode::WithTools,
+                    self.limits.request_timeout,
+                )
+                .await
+            },
+        )
         .await
     }
 
@@ -452,28 +544,71 @@ impl AiService {
         prompt: String,
         attachment: impl std::future::Future<Output = Result<String, AiError>>,
     ) -> Result<String, AiError> {
-        self.run_reserved(request_id, revision, prompt, |target, prompt| async move {
-            let text = attachment.await?;
-            if text.len() > MAX_TEXT_BYTES {
-                return Err(AiError::Limit);
-            }
-            let client = self.http_client()?;
-            let messages = build_transform_messages(&prompt, &text);
-            let reply = execute_chat_request(
-                client,
-                &target,
-                &messages,
-                ChatMode::PlainText,
-                self.limits.request_timeout,
-                self.limits.max_response_bytes,
-            )
-            .await?;
-            match reply {
-                Reply::Text(output) => Ok(output),
-                _ => Err(AiError::Response),
-            }
-        })
+        self.run_reserved(
+            request_id,
+            revision,
+            prompt,
+            Vec::new(),
+            |target, prompt, _| async move {
+                let text = attachment.await?;
+                if text.len() > MAX_TEXT_BYTES {
+                    return Err(AiError::Limit);
+                }
+                let messages = build_transform_messages(&prompt, &text);
+                let reply = self
+                    .execute_target(
+                        &target,
+                        &messages,
+                        ChatMode::PlainText,
+                        self.limits.request_timeout,
+                    )
+                    .await?;
+                match reply {
+                    Reply::Text(output) => Ok(output),
+                    _ => Err(AiError::Response),
+                }
+            },
+        )
         .await
+    }
+
+    async fn execute_target(
+        &self,
+        target: &PreparedTarget,
+        messages: &[ChatMessage],
+        mode: ChatMode,
+        timeout: Duration,
+    ) -> Result<Reply, AiError> {
+        match target {
+            PreparedTarget::Http(http_target) => {
+                let client = self.http_client()?;
+                execute_http_request(
+                    client,
+                    http_target,
+                    messages,
+                    mode,
+                    timeout,
+                    self.limits.max_response_bytes,
+                )
+                .await
+            }
+            PreparedTarget::Cli {
+                provider,
+                cli_path,
+                model,
+            } => {
+                cli::execute(
+                    *provider,
+                    cli_path,
+                    model,
+                    messages,
+                    mode,
+                    timeout,
+                    self.limits.max_response_bytes,
+                )
+                .await
+            }
+        }
     }
 
     pub fn cancel(&self, request_id: &str) -> Result<(), AiError> {
@@ -537,16 +672,15 @@ fn load_persisted_state(dir: &Path) -> Option<ServiceState> {
     }
 
     let persisted: PersistedAiConfig = serde_json::from_slice(&raw).ok()?;
-    let normalized_base_url = normalize_base_url(persisted.provider, &persisted.base_url).ok()?;
-    let normalized_model = normalize_model(&persisted.model, persisted.enabled).ok()?;
-
     Some(ServiceState {
-        config: PersistedAiConfig {
-            enabled: persisted.enabled,
-            provider: persisted.provider,
-            base_url: normalized_base_url,
-            model: normalized_model,
-        },
+        config: PersistedAiConfig::validated(
+            persisted.enabled,
+            persisted.provider,
+            &persisted.base_url,
+            &persisted.model,
+            &persisted.cli_path,
+        )
+        .ok()?,
         api_key: None,
         revision: Uuid::new_v4().to_string(),
     })
@@ -572,6 +706,10 @@ fn write_persisted_config(dir: &Path, config: &PersistedAiConfig) -> Result<(), 
 }
 
 fn normalize_base_url(provider: AiProvider, raw: &str) -> Result<String, AiError> {
+    let Some(http_provider) = HttpProvider::from_provider(provider) else {
+        return Ok(String::new());
+    };
+
     let trimmed = raw.trim();
     let candidate = if trimmed.is_empty() {
         provider.default_base_url()
@@ -607,13 +745,13 @@ fn normalize_base_url(provider: AiProvider, raw: &str) -> Result<String, AiError
     }
 
     let loopback = is_loopback_host(&url);
-    match provider {
-        AiProvider::Openai => match url.scheme() {
+    match http_provider {
+        HttpProvider::Openai => match url.scheme() {
             "https" => {}
             "http" if loopback => {}
             _ => return Err(AiError::Config),
         },
-        AiProvider::Ollama => match url.scheme() {
+        HttpProvider::Ollama => match url.scheme() {
             "http" | "https" if loopback => {}
             _ => return Err(AiError::Config),
         },
@@ -631,21 +769,50 @@ fn is_loopback_host(url: &Url) -> bool {
     }
 }
 
-fn build_endpoint_url(provider: AiProvider, normalized_base_url: &str) -> Result<Url, AiError> {
+fn build_endpoint_url(provider: HttpProvider, normalized_base_url: &str) -> Result<Url, AiError> {
     let suffix = match provider {
-        AiProvider::Openai => "/chat/completions",
-        AiProvider::Ollama => "/api/chat",
+        HttpProvider::Openai => "/chat/completions",
+        HttpProvider::Ollama => "/api/chat",
     };
     let full = format!("{normalized_base_url}{suffix}");
     Url::parse(&full).map_err(|_| AiError::Config)
 }
 
-fn normalize_model(raw: &str, required: bool) -> Result<String, AiError> {
-    let trimmed = raw.trim();
-    if trimmed.len() > MAX_MODEL_BYTES || trimmed.chars().any(|c| c.is_control()) {
+fn normalize_cli_path(provider: AiProvider, raw: &str) -> Result<String, AiError> {
+    if !provider.is_cli() {
+        return Ok(String::new());
+    }
+    if raw.chars().any(char::is_control) {
         return Err(AiError::Config);
     }
-    if required && trimmed.is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > MAX_CLI_PATH_BYTES || !Path::new(trimmed).is_absolute() {
+        return Err(AiError::Config);
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn normalize_model(provider: AiProvider, raw: &str, required: bool) -> Result<String, AiError> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_MODEL_BYTES || trimmed.chars().any(char::is_control) {
+        return Err(AiError::Config);
+    }
+    if provider.is_cli() {
+        // Model IDs are single values. Keep them safe for npm Windows launchers too.
+        if raw.chars().any(char::is_control)
+            || trimmed.starts_with('-')
+            || trimmed.chars().any(char::is_whitespace)
+            || (matches!(provider, AiProvider::Codex | AiProvider::ClaudeCode)
+                && !trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-:/@+[]".contains(&b)))
+        {
+            return Err(AiError::Config);
+        }
+    } else if required && trimmed.is_empty() {
         return Err(AiError::Config);
     }
     Ok(trimmed.to_owned())
@@ -663,30 +830,20 @@ fn validate_api_key(raw: &str) -> Result<Zeroizing<String>, AiError> {
 }
 
 fn resolve_key(
-    enabled: bool,
-    provider: AiProvider,
-    normalized_base_url: &str,
+    config: &PersistedAiConfig,
     requested_key: Option<&str>,
     current: &ServiceState,
 ) -> Result<Option<Zeroizing<String>>, AiError> {
-    if !enabled {
+    if !config.enabled || config.provider != AiProvider::Openai {
         return Ok(None);
     }
-    match provider {
-        AiProvider::Ollama => Ok(None),
-        AiProvider::Openai => match requested_key {
-            Some(raw) => Ok(Some(validate_api_key(raw)?)),
-            None => {
-                if current.config.provider == AiProvider::Openai
-                    && current.config.base_url == normalized_base_url
-                {
-                    current.api_key.clone().ok_or(AiError::Key).map(Some)
-                } else {
-                    Err(AiError::Key)
-                }
-            }
-        },
+    if let Some(raw) = requested_key {
+        return validate_api_key(raw).map(Some);
     }
+    if current.config.provider == config.provider && current.config.base_url == config.base_url {
+        return current.api_key.clone().ok_or(AiError::Key).map(Some);
+    }
+    Err(AiError::Key)
 }
 
 fn validate_request_id(request_id: &str) -> Result<(), AiError> {
@@ -696,6 +853,29 @@ fn validate_request_id(request_id: &str) -> Result<(), AiError> {
         || request_id.chars().any(|c| c.is_control())
     {
         return Err(AiError::Config);
+    }
+    Ok(())
+}
+
+fn validate_clarifications(clarifications: &[Clarification]) -> Result<(), AiError> {
+    if clarifications.len() > MAX_CLARIFICATIONS {
+        return Err(AiError::Limit);
+    }
+    let mut total_bytes = 0usize;
+    for item in clarifications {
+        if item.question.trim().is_empty()
+            || item.answer.trim().is_empty()
+            || item.question.contains('\0')
+            || item.answer.contains('\0')
+        {
+            return Err(AiError::Config);
+        }
+        total_bytes = total_bytes
+            .saturating_add(item.question.len())
+            .saturating_add(item.answer.len());
+        if total_bytes > MAX_CLARIFICATION_BYTES {
+            return Err(AiError::Limit);
+        }
     }
     Ok(())
 }
@@ -754,17 +934,31 @@ fn format_user_instruction(prompt: &str, text: Option<&str>) -> String {
     }
 }
 
-fn build_generate_messages(prompt: &str, text: Option<&str>) -> Vec<ChatMessage> {
-    vec![
-        ChatMessage {
-            role: "system",
-            content: tools::instructions(),
-        },
-        ChatMessage {
+fn build_generate_messages(
+    prompt: &str,
+    text: Option<&str>,
+    clarifications: &[Clarification],
+) -> Vec<ChatMessage> {
+    let mut messages = Vec::with_capacity(2 + clarifications.len() * 2);
+    messages.push(ChatMessage {
+        role: "system",
+        content: tools::instructions(),
+    });
+    messages.push(ChatMessage {
+        role: "user",
+        content: format_user_instruction(prompt, text),
+    });
+    for item in clarifications {
+        messages.push(ChatMessage {
+            role: "assistant",
+            content: item.question.trim().to_owned(),
+        });
+        messages.push(ChatMessage {
             role: "user",
-            content: format_user_instruction(prompt, text),
-        },
-    ]
+            content: item.answer.trim().to_owned(),
+        });
+    }
+    messages
 }
 
 fn build_transform_messages(prompt: &str, text: &str) -> Vec<ChatMessage> {
@@ -780,9 +974,9 @@ fn build_transform_messages(prompt: &str, text: &str) -> Vec<ChatMessage> {
     ]
 }
 
-async fn execute_chat_request(
+async fn execute_http_request(
     client: &Client,
-    target: &PreparedTarget,
+    target: &HttpTarget,
     messages: &[ChatMessage],
     mode: ChatMode,
     timeout: Duration,
@@ -802,7 +996,7 @@ async fn execute_chat_request(
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-    if target.provider == AiProvider::Openai {
+    if target.provider == HttpProvider::Openai {
         let key = target.api_key.as_ref().ok_or(AiError::Key)?;
         let auth_raw = Zeroizing::new(format!("Bearer {}", key.as_str()));
         let mut auth_header = HeaderValue::from_str(&auth_raw).map_err(|_| AiError::Key)?;
@@ -826,8 +1020,8 @@ async fn execute_chat_request(
 
     let response_bytes = read_limited_body(response, max_response_bytes).await?;
     match target.provider {
-        AiProvider::Openai => parse_openai_response_with_mode(&response_bytes, mode),
-        AiProvider::Ollama => parse_ollama_response_with_mode(&response_bytes, mode),
+        HttpProvider::Openai => parse_openai_response_with_mode(&response_bytes, mode),
+        HttpProvider::Ollama => parse_ollama_response_with_mode(&response_bytes, mode),
     }
 }
 

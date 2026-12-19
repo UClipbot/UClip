@@ -13,8 +13,9 @@ mod storage;
 pub use contracts::*;
 pub use desktop::{AuxiliaryWindow, AuxiliaryWindowSize, WindowPlacement};
 pub use history::{
-    pattern as history_pattern, ClipPayload, HistoryFilter, HistoryMatchField, QuickPasteSlot,
-    MAX_HISTORY_ITEMS, MAX_HISTORY_ITEMS_PER_TAB, MAX_IMAGE_PIXELS, MAX_TEXT_BYTES,
+    pattern as history_pattern, ClipPayload, HistoryContentFormat, HistoryFilter,
+    HistoryMatchField, QuickPasteSlot, MAX_HISTORY_ITEMS, MAX_HISTORY_ITEMS_PER_TAB,
+    MAX_IMAGE_PIXELS, MAX_TEXT_BYTES,
 };
 pub use keyboard::*;
 pub use replica::{

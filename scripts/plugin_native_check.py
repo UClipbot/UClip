@@ -86,9 +86,32 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     switch('main')
     assert not execute('return !!document.querySelector(".plugin-result")')
     switch('settings')
+    click(ready('[data-settings-page=appearance]'))
+    wait(lambda: execute("""return !!document.querySelector('#hover-plugin-select option[value="app.uclip.qr-scanner"]')"""), 'plugins in display settings')
+    execute('document.querySelector("#lineCounts").scrollIntoView({block:"center"})')
+    click('#rowNumbers')
+    click('#lineCounts')
+    for plugin in (encoder, scanner):
+        execute('''const select = document.querySelector('#hover-plugin-select');
+            select.value = arguments[0];
+            select.dispatchEvent(new Event('change', { bubbles: true }));''', [plugin])
+    wait(lambda: execute('return document.querySelectorAll(".hover-plugin-chip").length') == 2, 'hover preferences')
+    capture('history-display-settings')
     close_settings()
     main_id = subprocess.check_output(['xdotool', 'search', '--onlyvisible', '--name', '^UClip$'], text=True).splitlines()[-1]
     subprocess.run(['xdotool','windowfocus','--sync',main_id], check=True)
+    click('[data-row-main]')
+    execute('document.querySelector("[data-row-main]").focus()')
+    ready('.row-line-count')
+    assert execute('return document.querySelector(".row-line-count").innerText') == '2 行'
+    assert not execute('return !!document.querySelector(".row-leading")')
+    assert not execute("""return !!document.querySelector('[data-testid="hover-plugin-app.uclip.qr-scanner"]')""")
+    hover = button('hover-plugin-' + encoder)
+    wait(lambda: execute('return getComputedStyle(document.querySelector(".row-plugin-buttons")).opacity') == '1', 'hover buttons visible')
+    capture('history-hover-buttons')
+    click(hover)
+    button('plugin-result-image')
+    click(button('plugin-result-close'))
     click('[data-row-main]')
     execute('document.querySelector("[data-row-main]").focus()')
     key('alt+e')

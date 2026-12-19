@@ -1,8 +1,11 @@
 """Exercise WebKit, Tauri ACLs, a loopback model and disposable clipboard history."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 import subprocess
 import threading
+import tempfile
+from pathlib import Path
 
 
 def run(invoke, invoke_current, execute, click, wait, switch, close_settings, capture):
@@ -38,6 +41,33 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     def shown(selector):
         wait(lambda: execute('return !!document.querySelector(arguments[0])?.getClientRects().length', [selector]), selector, 6)
 
+    def check_split(left):
+        assert execute('''
+            const list = document.querySelector(arguments[0]);
+            const panel = document.querySelector('#ai-assistant-panel');
+            const a = list.getBoundingClientRect(), b = panel.getBoundingClientRect();
+            const log = panel.querySelector('[role=log]').getBoundingClientRect();
+            const input = panel.querySelector('#ai-prompt-input').getBoundingClientRect();
+            return a.width > 0 && a.right <= b.left && b.right <= innerWidth &&
+                parseFloat(getComputedStyle(panel).borderInlineStartWidth) >= 1 &&
+                a.bottom > b.top && a.top < b.bottom && b.bottom <= innerHeight &&
+                log.height > 0 && log.bottom <= input.top && input.bottom <= b.bottom &&
+                panel.scrollWidth <= panel.clientWidth && list.scrollWidth <= list.clientWidth;
+        ''', [left]), f'Expected {left} to the left of the assistant with the input visible'
+
+    results = '[data-testid=ai-search-results]'
+    row = results + ' [data-row-main]'
+
+    def press_row(code, ctrl=False):
+        execute("""const row = document.querySelector(arguments[0]);
+            row.focus();
+            row.dispatchEvent(new KeyboardEvent('keydown',
+              {key:arguments[1],code:arguments[1],ctrlKey:arguments[2],bubbles:true,cancelable:true}));""",
+            [row, code, ctrl])
+
+    def transcript():
+        return execute('return document.querySelector("#ai-assistant-panel [role=log]").innerText')
+
     def history(trash=False):
         query = dict(query='', regex=False, offset=0, kind=None, collectionId=None, expectedRevision=None)
         return action('history_query', request=query, trash=trash)['items']
@@ -48,8 +78,9 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
         click('[data-testid=ai-send]')
         shown(selector)
 
-    def tool(name, query='临时', **filters):
-        call = dict(name=name, arguments=json.dumps({'query': query, 'kind': 'text', **filters}))
+    def tool(name, **filters):
+        arguments = filters if name == 'ask_user' else {'kind': 'text', **filters}
+        call = dict(name=name, arguments=json.dumps(arguments))
         return {'content': None, 'tool_calls': [{'type': 'function', 'function': call, 'id': 'call_1'}]}
 
     assert not action('ai_settings')['enabled']
@@ -62,11 +93,9 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     action('change_clip_pin', request=dict(id=pinned['id'], expectedRevision=pinned['revision'], pinned=True))
     shown('[data-row-main]')
     field('#history-search', '临时')
-    click('[data-testid=footer-ai]')
-    shown('[data-testid=ai-guide-settings]')
-    assert execute('return document.querySelector("#history-search-panel").hidden')
+    assert not execute('return !!document.querySelector("[data-testid=footer-ai]")')
     capture('ai-setup')
-    click('[data-testid=ai-guide-settings]')
+    action('open_ai_settings')
     wait(lambda: switch('settings'), 'AI settings')
     shown('[data-testid=ai-settings-page]')
     assert not invoke_current('confirm_ai_trash', {'token': 'test'})['ok']
@@ -74,6 +103,152 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     shown('#sync-heading')
     action('open_ai_settings')
     shown('[data-testid=ai-settings-page]')
+
+    shown('#ai-cli-path')
+    assert execute('return document.querySelector("[data-testid=ai-provider-codex]").ariaChecked') == 'true'
+    assert not execute('return !!document.querySelector("#ai-base-url, #ai-api-key")')
+    with tempfile.TemporaryDirectory() as directory:
+        cli = Path(directory) / 'fixture codex'
+        cli.write_text("""#!/usr/bin/python3
+import json, sys
+prompt = sys.stdin.read()
+if 'Reply with OK.' in prompt:
+    text = 'OK'
+elif '取消测试' in prompt:
+    import time
+    time.sleep(15)
+    text = json.dumps(dict(kind='text', text='late response'))
+elif '查找包含设计稿或周报的记录' in prompt:
+    assert 'regex' in prompt and 'base64' in prompt and '项目周报草稿' not in prompt
+    text = json.dumps(dict(kind='tool', name='search_history', arguments=dict(query='设计稿|周报', regex=True)))
+elif '帮我润色这份周报' in prompt:
+    assert 'ask_user' in prompt and '项目周报草稿' in prompt and '会议链接' not in prompt
+    if '希望用哪种语气？' in prompt:
+        if '延迟回答测试' in prompt:
+            import time
+            time.sleep(15)
+        assert '简明正式' in prompt
+        text = json.dumps(dict(kind='text', text='本周项目进展汇总'))
+    else:
+        questions = [dict(title='希望用哪种语气？', options=['简明正式', '轻松活泼'])]
+        text = json.dumps(dict(kind='tool', name='ask_user', arguments=dict(questions=questions)))
+else:
+    assert 'UClip' in prompt and 'search_history' in prompt and 'trash_history' in prompt
+    assert '会议链接' not in prompt
+    text = json.dumps(dict(kind='text', text='CLI reply'))
+print(json.dumps(dict(type='item.completed', item=dict(type='agent_message', text=text))))
+print(json.dumps(dict(type='turn.completed')))
+""")
+        cli.chmod(0o700)
+        field('#ai-cli-path', str(cli))
+        click('[data-testid=ai-test-connection]')
+        shown('.ai-settings-message--ok')
+        assert not invoke_current('ai_settings')['value']['enabled']
+        click('[data-testid=ai-enable-toggle]')
+        click('[data-testid=ai-save-settings]')
+        wait(lambda: invoke_current('ai_settings')['value']['enabled'], 'CLI enabled')
+        capture('ai-cli-settings')
+        close_settings()
+        shown('[data-testid=footer-ai]')
+        window = subprocess.check_output(
+            ['xdotool', 'search', '--onlyvisible', '--name', '^UClip$'], text=True
+        ).splitlines()[-1]
+        base_width, base_height, list_width = execute('''
+            return [innerWidth, innerHeight, document.querySelector('.history-panel').clientWidth];
+        ''')
+        def geometry():
+            raw = subprocess.check_output(['xdotool', 'getwindowgeometry', '--shell', window], text=True)
+            return {key:int(value) for key, value in (line.split('=') for line in raw.splitlines())}
+        right = execute('return screen.availWidth') - geometry()['WIDTH'] - 20
+        for x in (right, 32):
+            subprocess.run(['xdotool', 'windowmove', window, str(x), '30'], check=True)
+            wait(lambda: abs(geometry()['X'] - x) <= 5, 'position main window')
+            click('[data-testid=footer-ai]')
+            shown('#ai-prompt-input')
+            wait(lambda: execute('return innerWidth') == base_width + 360, 'AI window expanded')
+            assert execute('return innerHeight') == base_height
+            assert abs(execute('return document.querySelector(".history-panel").clientWidth') - list_width) < 2
+            rect = geometry()
+            assert rect['X'] + rect['WIDTH'] <= execute('return screen.availWidth') + 2, rect
+            if x == 32:
+                assert abs(rect['X'] - x) <= 5
+                break
+            click('[data-testid=footer-ai]')
+            wait(lambda: execute('return innerWidth') == base_width and abs(geometry()['X'] - x) <= 5, 'restore normal window')
+        if os.environ.get('UCLIP_FIXTURE_WM_PID'):
+            action('toggle_window_maximized')
+            wait(lambda: action('is_window_maximized') and execute('return innerWidth') > base_width + 360, 'maximize with AI')
+            click('[data-testid=footer-ai]')
+            assert action('is_window_maximized')
+            action('toggle_window_maximized')
+            wait(lambda: execute('return innerWidth') == base_width, 'close AI when maximized then restore')
+            click('[data-testid=footer-ai]')
+            shown('#ai-prompt-input')
+            wait(lambda: execute('return innerWidth') == base_width + 360, 'reopen AI after restoring')
+        check_split('.history-panel')
+        assert execute('return document.querySelector("#history-search-panel").hidden')
+        assert 'Codex' in execute('return document.querySelector(".ai-target-text").innerText')
+        field('#ai-prompt-input', '取消测试')
+        click('[data-testid=ai-send]')
+        shown('[data-testid=ai-cancel]')
+        assert '取消测试' in transcript()
+        click('[data-testid=ai-cancel]')
+        wait(lambda: '已取消' in transcript(), 'cancellation feedback')
+        field('#ai-prompt-input', '你有哪些功能？')
+        click('[data-testid=ai-send]')
+        shown('[data-testid=ai-result]')
+        assert execute('return document.querySelector(".ai-result-text").innerText') == 'CLI reply'
+        field('#ai-prompt-input', '查找包含设计稿或周报的记录')
+        assert '你有哪些功能？' in transcript() and 'CLI reply' in transcript()
+        click('[data-testid=ai-send]')
+        shown(row)
+        check_split(results)
+        assert '查找包含设计稿或周报的记录' in transcript() and 'CLI reply' in transcript()
+        assert 'late response' not in transcript()
+        shown(results + ' .history-scroll')
+        assert not execute('return !!document.querySelector(".ai-result-actions")')
+        assert execute('return document.querySelectorAll(arguments[0]).length', [row]) == 2
+        assert '正则' in execute('return document.querySelector(".ai-match-filters").innerText')
+        click(row)
+        shown(results + ' .clip-row.selected')
+        assert not execute('return !!document.querySelector("[data-testid=ai-attached-clip]")')
+        click('[data-testid=ai-attach-selected]')
+        assert execute('return document.querySelector("[data-testid=ai-attached-clip]").innerText.includes("项目周报草稿")')
+        field('#ai-prompt-input', '帮我润色这份周报')
+        click('[data-testid=ai-send]')
+        shown('[data-testid=ai-questions]')
+        assert not execute('return !!document.querySelector(".ai-matches, [data-testid=ai-search-results], [data-testid=ai-processed-preview]")')
+        click('[data-testid=ai-other]')
+        field('[data-testid=ai-answer-input]', '延迟回答测试')
+        click('[data-testid=ai-submit-answers]')
+        shown('[data-testid=ai-cancel]')
+        click('[data-testid=ai-cancel]')
+        shown('[data-testid=ai-answer-input]')
+        assert execute('return document.querySelector("[data-testid=ai-answer-input]").value') == '延迟回答测试'
+        click('[data-testid=ai-option]')
+        click('[data-testid=ai-submit-answers]')
+        shown('[data-testid=ai-processed-preview]')
+        assert '简明正式' in transcript() and '本周项目进展汇总' in transcript()
+        assert '延迟回答测试' not in transcript()
+        action('open_ai_settings')
+        wait(lambda: switch('settings'), 'disable AI')
+        shown('#ai-cli-path')
+        wait(lambda: execute('return document.querySelector("[data-testid=ai-enable-toggle]").checked'), 'CLI loaded')
+        click('[data-testid=ai-enable-toggle]')
+        click('[data-testid=ai-save-settings]')
+        wait(lambda: not invoke_current('ai_settings')['value']['enabled'], 'AI disabled')
+        close_settings()
+        shown('#history-search')
+        wait(lambda: execute('return innerWidth') == base_width, 'disabling AI restores width')
+        assert execute('return document.querySelector("#history-search").value') == '临时'
+        assert not execute('return !!document.querySelector("[data-testid=footer-ai], #ai-assistant-panel")')
+    action('open_ai_settings')
+    wait(lambda: switch('settings'), 'select API')
+    shown('[data-testid=ai-mode-api]')
+    wait(lambda: execute('return !document.querySelector("[data-testid=ai-mode-api]").disabled'), 'modes ready')
+    click('[data-testid=ai-mode-api]')
+    shown('#ai-base-url')
+    assert not execute('return !!document.querySelector("#ai-cli-path")')
 
     with ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -91,7 +266,10 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
             execute('document.querySelector(".settings-content").scrollTop = 0')
             capture('ai-settings')
             close_settings()
+            shown('[data-testid=footer-ai]')
+            click('[data-testid=footer-ai]')
             shown('.ai-target-text strong')
+            assert 'CLI reply' not in transcript()
             click('[data-testid=footer-ai]')
             assert execute('return document.querySelector("#history-search").value') == '临时'
             field('#history-search', '')
@@ -102,23 +280,45 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
             execute('''const e = document.querySelector('#ai-prompt-input');
                 e.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter',code:'Enter',isComposing:true,bubbles:true}));''')
             assert len(requests) == 1
-            submit('查找临时记录', tool('search_history'), '.ai-match')
-            assert execute('return document.querySelectorAll(".ai-match").length') == 3
+            submit('查找临时记录', tool('search_history', query='临时'), row)
+            check_split(results)
+            assert '查找临时记录' in transcript() and '本机找到 3 条记录' in transcript()
+            assert '上周的会议链接' not in transcript()
+            assert execute('return document.querySelector(".capture-toggle [aria-live]").innerText') == '3'
+            assert execute('return document.querySelectorAll(arguments[0]).length', [row]) == 3
             assert not execute('return !!document.querySelector(".ai-confirm-trash")')
             capture('ai-search')
+            click(row)
+            press_row('Space')
+            shown('.detail-panel')
+            check_split('.detail-panel')
+            wait(lambda: execute('return document.querySelector(".detail-panel").innerText.includes("置顶保留")'), 'AI search preview')
+            click('.detail-toolbar button')
+            shown(row)
+            press_row('KeyA', True)
+            wait(lambda: execute('return document.querySelectorAll(".clip-row.selected").length') == 3, 'only AI matches selected')
+            click(results + ' .row-more')
+            shown('[data-testid=move-to-collection]')
+            shown('[data-testid=delete-history-item]')
+            assert not execute('return !!document.querySelector("[data-testid=edit-clip]")')
+            execute('document.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",code:"Escape",bubbles:true}))')
+            wait(lambda: not execute('return !!document.querySelector(".action-menu")'), 'menu closed')
+            assert len(requests) == 2
             prompt = '删除内容中带有“临时”的文本'
             # Only a structured tool call should trigger a preview, regardless of prompt or prose.
             submit(prompt, {'content': 'trash_history({"query":"临时"})'}, '[data-testid=ai-result]')
+            check_split('.history-panel')
+            assert '查找临时记录' not in str(requests[-1])
             assert not execute('return !!document.querySelector(".ai-matches")')
-            submit(prompt, tool('trash_history', None), '[data-testid=ai-error]')
+            submit(prompt, tool('trash_history', query=None), '[data-testid=ai-error]')
             assert not execute('return !!document.querySelector(".ai-confirm-trash")')
             report = next(item for item in history() if item['preview'] == '项目周报草稿')
             note = action('update_clip_note', request=dict(
                 id=report['id'], expectedRevision=report['revision'], note='临时备注'))
-            submit('删除备注包含临时的文本', tool('trash_history', field='note'), '.ai-confirm-trash')
+            submit('删除备注包含临时的文本', tool('trash_history', query='临时', field='note'), '.ai-confirm-trash')
             assert execute('return document.querySelectorAll(".ai-match").length') == 1
-            row = execute('return document.querySelector(".ai-match").innerText')
-            assert '项目周报草稿' in row and '临时备注' in row
+            preview_row = execute('return document.querySelector(".ai-match").innerText')
+            assert '项目周报草稿' in preview_row and '临时备注' in preview_row
             action('edit_clip', request=dict(
                 clip=dict(id=report['id'], expectedRevision=note['revision']),
                 content=dict(kind='text', value='更新后的项目周报草稿')))
@@ -128,37 +328,46 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
             click('.ai-confirm-trash')
             wait(lambda: execute('return document.querySelector(".ai-matches-title").innerText.includes("重新提交")'), 'edited preview')
             assert len(history()) == 4 and not history(True)
-            submit('删除不存在的文本', tool('trash_history', '不存在'), '.ai-matches')
+            submit('删除不存在的文本', tool('trash_history', query='不存在'), '.ai-matches')
             assert '本机找到 0 条记录' in execute('return document.querySelector(".ai-matches-title").innerText')
             assert not execute('return !!document.querySelector(".ai-confirm-trash")')
-            submit(prompt, tool('trash_history'), '.ai-confirm-trash')
+            submit(prompt, tool('trash_history', query='临时'), '.ai-confirm-trash')
             assert execute('return document.querySelectorAll(".ai-match").length') == 2
             assert '内容含「临时」' in execute('return document.querySelector(".ai-match-filters").innerText')
             assert len(history()) == 4 and not history(True)
             capture('ai-preview')
             click('.ai-match-actions .text-button')
             assert not execute('return !!document.querySelector(".ai-matches")')
+            check_split('.history-panel')
             assert len(history()) == 4 and not history(True)
-            submit(prompt, tool('trash_history'), '.ai-confirm-trash')
+            submit(prompt, tool('trash_history', query='临时'), '.ai-confirm-trash')
             click('.ai-match')
             shown('.ai-match-detail')
             action('create_text', text='临时 · 新增记录')
             click('.ai-confirm-trash')
             wait(lambda: execute('return document.querySelector(".ai-matches-title").innerText.includes("重新提交")'), 'stale preview')
             assert len(history()) == 5 and not history(True)
-            submit(prompt, tool('trash_history'), '.ai-confirm-trash')
+            submit(prompt, tool('trash_history', query='临时'), '.ai-confirm-trash')
             click('.ai-confirm-trash')
             wait(lambda: len(history(True)) == 3, 'confirmed move')
+            wait(lambda: '已将 3 条记录移入回收站' in transcript(), 'confirmation in transcript')
+            check_split('.history-panel')
             assert len(history()) == 2 and history()[0]['pinned']
             assert len(requests) == 9
             assert all('项目周报' not in str(req) and '会议链接' not in str(req) for req in requests)
             wait(lambda: execute('return document.querySelectorAll("[data-row-main]").length') == 2, 'remaining rows')
             click('.clip-row:last-of-type [data-row-main]')
             click('[data-testid=ai-attach-selected]')
-            submit('翻译成英文', {'content': 'Weekly report draft'}, '[data-testid=ai-result]')
+            submit('翻译成英文', {'content': 'Weekly report draft'}, '[data-testid=ai-copy-result]')
+            assert '翻译成英文' in transcript() and 'Weekly report draft' in transcript()
+            assert execute('return document.querySelector(".history-panel").innerText.includes("Weekly report draft")')
             path, auth, body = requests[-1]
             assert path == '/v1/chat/completions' and auth == 'Bearer fixture-token'
-            assert {t['function']['name'] for t in body['tools']} == {'search_history', 'trash_history'}
+            schemas = {t['function']['name']: t['function']['parameters']['properties'] for t in body['tools']}
+            assert set(schemas) == {'search_history', 'trash_history', 'ask_user'}
+            assert 'questions' in schemas['ask_user']
+            assert {'format', 'regex'} <= schemas['search_history'].keys()
+            assert not {'format', 'regex'}.intersection(schemas['trash_history'])
             assert '项目周报草稿' in body['messages'][1]['content']
             assert '置顶保留' not in str(body)
             capture('ai-text')
@@ -167,7 +376,150 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
             assert len(history()) == 2
             click('[data-testid=ai-save-result]')
             wait(lambda: len(history()) == 3, 'saved new record')
+            wait(lambda: not execute('return !!document.querySelector("[data-testid=ai-processed-preview]")'), 'temporary preview cleared')
             assert any(i['preview'] == 'Weekly report draft' for i in history())
-            print('PASS AI settings, local search, versioned Trash confirmation, explicit attachment, copy and save')
+            if execute('return !!document.querySelector("[data-testid=ai-remove-attached]")'):
+                click('[data-testid=ai-remove-attached]')
+            encoded = 'SGVsbG8sIFVDbGlwIQ=='
+            action('create_text', text=encoded)
+            action('create_text', text='这段说明提到了 Base64，但内容没有经过编码。')
+            submit('查找 Base64 编码的记录', tool('search_history', format='base64'), row)
+            assert execute('return document.querySelectorAll(arguments[0]).length', [row]) == 1
+            assert encoded in execute('return document.querySelector(arguments[0]).innerText', [row])
+            assert 'base64' in execute('return document.querySelector(".ai-match-filters").innerText').lower()
+            assert encoded not in str(requests) and '这段说明' not in str(requests)
+            assert not execute('return !!document.querySelector(".ai-confirm-trash")')
+            capture('ai-format-search')
+            # Use the same row menu and keyboard paths as ordinary history. No extra AI calls.
+            before = len(requests)
+            click(row)
+            press_row('KeyC', True)
+            wait(lambda: subprocess.run(['xclip', '-selection', 'clipboard', '-o'], capture_output=True, timeout=3).stdout == encoded.encode(), 'copy search result')
+            execute('document.querySelector(arguments[0]).dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true}))', [row])
+            shown('[data-testid=edit-clip]')
+            shown('[data-testid=edit-note]')
+            shown('[data-testid=toggle-pin]')
+            capture('ai-result-menu')
+            click('[data-testid=toggle-pin]')
+            wait(lambda: execute('return document.querySelector(arguments[0]).textContent.includes("置顶")', [row]), 'pin refreshed')
+            click(row)
+            click(results + ' .row-more')
+            click('[data-testid=toggle-pin]')
+            wait(lambda: execute('return !document.querySelector(arguments[0]).textContent.includes("置顶")', [row]), 'unpin refreshed')
+            click(row)
+            press_row('Delete')
+            shown(results + ' .empty-state')
+            shown('.toast .text-button')
+            click('.toast .text-button')
+            shown(row)
+            click(row)
+            click(results + ' .row-more')
+            click('[data-testid=edit-clip]')
+            shown('.clip-editor textarea')
+            field('.clip-editor textarea', '现在已经不是编码文本了')
+            click('.clip-editor button[type=submit]')
+            shown(results + ' .empty-state')
+            assert len(requests) == before
+            click(results + ' .ai-matches-title button')
+            shown('.history-panel [data-row-main]')
+            assert not execute('return !!document.querySelector(arguments[0])', [results])
+            # Start with an empty conversation so a question and both ways to answer are visible.
+            click('[data-testid=footer-ai]')
+            click('[data-testid=footer-ai]')
+            shown('#ai-prompt-input')
+            ask = '帮我查一下之前复制的资料'
+            first = dict(title='要查找哪类资料？', options=['项目周报', '会议记录', '设计稿'])
+            submit(ask, tool('ask_user', questions=[first]), '[data-testid=ai-questions]')
+            before = len(requests)
+            assert execute('return document.querySelector("[data-testid=ai-submit-answers]").disabled')
+            click('[data-testid=ai-option]')
+            assert not execute('return document.querySelector("[data-testid=ai-submit-answers]").disabled')
+            capture('ai-choice')
+            click('[data-testid=ai-other]')
+            shown('[data-testid=ai-answer-input]')
+            field('[data-testid=ai-answer-input]', '  ')
+            assert execute('return document.querySelector("[data-testid=ai-submit-answers]").disabled')
+            field('[data-testid=ai-answer-input]', '  产品需求文档  ')
+            execute('''document.querySelector("[data-testid=ai-answer-input]").dispatchEvent(
+                new KeyboardEvent("keydown", {key:"Enter", code:"Enter", isComposing:true, bubbles:true}));''')
+            assert len(requests) == before
+            capture('ai-other')
+            answers.append({'content': ''})
+            click('[data-testid=ai-submit-answers]')
+            shown('[data-testid=ai-error]')
+            assert execute('return document.querySelector("[data-testid=ai-answer-input]").value.trim()') == '产品需求文档'
+            assert [m['role'] for m in requests[-1][2]['messages']] == ['system', 'user', 'assistant', 'user']
+            assert [m['content'] for m in requests[-1][2]['messages'][1:]] == [ask, first['title'], '产品需求文档']
+            assert 'Weekly report draft' not in str(requests[-1])
+            click('[data-testid=ai-option]')
+            second = [dict(title='匹配哪个字段？', options=['正文', '备注']), dict(title='还有什么条件？')]
+            answers.append(tool('ask_user', questions=second))
+            click('[data-testid=ai-submit-answers]')
+            wait(lambda: second[1]['title'] in transcript(), 'next questions')
+            click('[data-testid=ai-option]')
+            assert execute('return document.querySelector("[data-testid=ai-submit-answers]").disabled')
+            field('[data-testid=ai-answer-input]', '只看文本')
+            answers.append(tool('search_history', query='项目周报', field='content'))
+            click('[data-testid=ai-submit-answers]')
+            shown(row)
+            assert [m['content'] for m in requests[-1][2]['messages'][1:]] == [
+                ask, first['title'], '项目周报', second[0]['title'], '正文', second[1]['title'], '只看文本']
+            assert '产品需求文档' not in str(requests[-1])
+            assert not execute('return !!document.querySelector("[data-testid=ai-questions]")')
+            assert '只看文本' in transcript() and '本机找到 1 条记录' in transcript()
+            check_split(results)
+            capture('ai-answered')
+            subprocess.run(['xdotool', 'windowsize', window, '480', '390'], check=True)
+            wait(lambda: execute('return innerWidth === 480 && innerHeight === 390'), 'compact AI window')
+            check_split(results)
+            capture('ai-compact')
+            submit('再问我一次', tool('ask_user', questions=[first]), '[data-testid=ai-questions]')
+            before = len(requests)
+            click('[data-testid=ai-other]')
+            field('[data-testid=ai-answer-input]', '不发送的草稿')
+            assert execute('''const log = document.querySelector(".ai-thread");
+                return log.scrollWidth <= log.clientWidth && log.clientHeight > 0''')
+            capture('ai-question-compact')
+            click('[data-testid=ai-skip-questions]')
+            shown('#ai-prompt-input')
+            assert len(requests) == before and '不发送的草稿' not in transcript()
+            long_reply = 'response-' * 200
+            submit('长回复', {'content': long_reply}, '[data-testid=ai-copy-result]')
+            wait(lambda: long_reply in transcript(), 'long reply')
+            check_split('.history-panel')
+            assert '只看文本' in transcript() and 'Weekly report draft' not in transcript()
+            assert len(requests[-1][2]['messages']) == 2 and '不发送的草稿' not in str(requests[-1])
+            # Providers can also ask simple questions without a structured tool call.
+            listed = '你想要哪种格式？\n1. 表格\n2. 列表\n3. 其他'
+            submit('先确定格式', {'content': listed}, '[data-testid=ai-questions]')
+            assert execute('return document.querySelectorAll("[data-testid=ai-option]").length') == 2
+            click('[data-testid=ai-skip-questions]')
+            shown('[data-testid=ai-copy-result]')
+            assert listed in transcript()
+            submit('需要确认时间', {'content': '你要查哪一天？'}, '[data-testid=ai-answer-question]')
+            click('[data-testid=ai-answer-question]')
+            shown('[data-testid=ai-answer-input]')
+            field('[data-testid=ai-answer-input]', '上周一')
+            answers.append({'content': '已收到日期'})
+            execute('''document.querySelector('[data-testid=ai-answer-input]').dispatchEvent(
+                new KeyboardEvent('keydown', {key:'Enter', code:'Enter', bubbles:true}));''')
+            wait(lambda: '已收到日期' in transcript(), 'answer text question')
+            assert [m['content'] for m in requests[-1][2]['messages'][1:]] == ['需要确认时间', '你要查哪一天？', '上周一']
+            # A filtered window past the first 100 results must not fall back to ordinary history.
+            for i in range(107):
+                action('create_text', text=f'分页记录 {i:03d}')
+            action('create_text', text='无关内容')
+            submit('列出分页记录', tool('search_history', query='分页记录'), row)
+            before = len(requests)
+            execute('''const list = document.querySelector(".history-scroll");
+                list.scrollTop = list.scrollHeight;''')
+            shown(results + ' [data-history-index="106"] [data-row-main]')
+            assert execute('''return document.querySelector('[data-history-index="106"]').textContent.includes('分页记录 000')''')
+            assert len(requests) == before
+            execute('''document.querySelector('#ai-prompt-input').dispatchEvent(
+                new KeyboardEvent('keydown', {key:'Escape', code:'Escape', bubbles:true}));''')
+            shown('#history-search')
+            assert not execute('return !!document.querySelector(".ai-matches, #ai-assistant-panel")')
+            print('PASS AI split view, interactive questions and retries, CLI and API settings, local search, main row actions, versioned Trash confirmation, explicit attachment, copy and save')
         finally:
             server.shutdown()

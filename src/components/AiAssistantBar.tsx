@@ -1,34 +1,73 @@
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type KeyboardEvent,
-  type RefObject,
-} from 'react';
+import { Fragment, useEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import type { Clip } from '../demo/clips';
 import { t } from '../i18n';
 import {
   aiClient,
   aiErrorMessageKey,
-  clipExcerpt,
   createRequestId,
-  formatAiEndpoint,
+  describeAiTarget,
   getAiReadiness,
+  listedAiQuestion,
   parseAiErrorCode,
   toAttachedClip,
-  type AiErrorCode,
-  type HistoryResult,
+  type AiClarification,
+  type AiPreview,
+  type AiQuestion,
   type AiSettingsSnapshot,
   type AttachedClip,
+  type HistoryResult,
 } from '../platform/ai';
-import { AiHistoryResult } from './AiHistoryResult';
+import { AiHistoryResult, formatAiHistoryFilters } from './AiHistoryResult';
+import { AiQuestions } from './AiQuestions';
 import { Icon } from './Icon';
 
-interface AiResultState {
-  kind: 'text';
-  text: string;
+// Keep only a summary of previous tool calls. Only the active preview needs the items and token.
+type Reply =
+  | { kind: 'pending' }
+  | { kind: 'text'; text: string }
+  | {
+      kind: 'questions';
+      questions: AiQuestion[];
+      initialAnswers?: string[];
+      error?: string;
+      originalText?: string;
+    }
+  | { kind: 'skipped'; questions: AiQuestion[] }
+  | { kind: 'error'; key: string }
+  | { kind: 'history'; total: number; filters: HistoryResult['filters']; feedback?: string };
+
+interface AiTurn {
+  id: string;
+  prompt: string;
+  clarifications: AiClarification[];
   attachedClip: AttachedClip | null;
+  reply: Reply;
+}
+
+function UserMessage({ text, clip }: { text: string; clip?: AttachedClip | null }) {
+  return (
+    <div className="ai-message ai-message--user" data-role="user">
+      <div className="ai-message-role">
+        <strong>{t('ai_role_user')}</strong>
+      </div>
+      <p className="ai-message-text">{text}</p>
+      {clip && (
+        <span className="ai-message-attached" title={clip.excerpt}>
+          <Icon name="paperclip" size={11} />
+          <span>{clip.excerpt}</span>
+        </span>
+      )}
+    </div>
+  );
+}
+
+function AssistantLabel() {
+  return (
+    <div className="ai-message-role">
+      <Icon name="robot" size={13} className="ai-target-icon" />
+      <strong>{t('ai_role_assistant')}</strong>
+    </div>
+  );
 }
 
 const QUICK_PROMPTS = [
@@ -38,10 +77,13 @@ const QUICK_PROMPTS = [
 ] as const;
 
 export interface AiAssistantBarProps {
-  native: boolean;
+  settings: AiSettingsSnapshot;
+  refreshSettings: () => Promise<void>;
   panelRef?: RefObject<HTMLElement | null>;
   attachableClip: Clip | null;
   savingDisabled?: boolean;
+  preview: AiPreview | null;
+  onPreviewChange: (preview: AiPreview | null) => void;
   onClose: () => void;
   onOpenSettings: () => void;
   onSaveResult: (text: string) => Promise<boolean>;
@@ -49,120 +91,108 @@ export interface AiAssistantBarProps {
 }
 
 export default function AiAssistantBar({
-  native,
+  settings,
+  refreshSettings,
   panelRef,
-  attachableClip,
+  attachableClip: selectedClip,
   savingDisabled = false,
+  preview,
+  onPreviewChange,
   onClose,
   onOpenSettings,
   onSaveResult,
   onNotify,
 }: AiAssistantBarProps) {
-  const [settings, setSettings] = useState<AiSettingsSnapshot | null>(null);
-  const [loadError, setLoadError] = useState('');
   const [prompt, setPrompt] = useState('');
   const [attachedClip, setAttachedClip] = useState<AttachedClip | null>(null);
-  const [generating, setGenerating] = useState(false);
-  const [result, setResult] = useState<AiResultState | HistoryResult | null>(null);
-  const [error, setError] = useState('');
-  const [errorCode, setErrorCode] = useState<AiErrorCode | 'unknown' | null>(null);
-  const [copyingResult, setCopyingResult] = useState(false);
-  const [savingResult, setSavingResult] = useState(false);
+  const [expandedId, setExpandedId] = useState<string>();
+  const [turns, setTurns] = useState<AiTurn[]>([]);
+  const [copying, setCopying] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const latest = turns[turns.length - 1];
+  const generating = latest?.reply.kind === 'pending';
+  const awaitingAnswers = latest?.reply.kind === 'questions';
+  const history = preview?.kind === 'history' ? preview : null;
+  const attachableClip = selectedClip && toAttachedClip(selectedClip);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const threadRef = useRef<HTMLDivElement>(null);
+  const questionRef = useRef<HTMLDivElement>(null);
   const composingRef = useRef(false);
   const mountedRef = useRef(true);
-  const settingsGenRef = useRef(0);
-  const activeRequestIdRef = useRef<string | null>(null);
-  const clearResult = useCallback(() => {
-    const id = activeRequestIdRef.current;
-    activeRequestIdRef.current = null;
-    if (id) void aiClient.cancel(id).catch(() => {});
-    setGenerating(false);
-    setResult(null);
-  }, []);
-  const settingsRevision = useRef('');
+  // The desktop also holds the last completed reply for copy or Trash approval.
+  const active = useRef<{ id: string; pending: boolean; retry?: AiTurn } | null>(null);
+  const settingsRevision = useRef(settings.revision);
 
-  const refreshSettings = useCallback(async () => {
-    if (!native) return;
-    const generation = ++settingsGenRef.current;
-    try {
-      const next = await aiClient.getSettings();
-      if (!mountedRef.current || generation !== settingsGenRef.current) return;
-      if (settingsRevision.current && settingsRevision.current !== next.revision) {
-        clearResult();
-        setAttachedClip(null);
-        setError('');
-        setErrorCode(null);
-      }
-      settingsRevision.current = next.revision;
-      setSettings(next);
-      setLoadError('');
-    } catch (failure) {
-      if (!mountedRef.current || generation !== settingsGenRef.current) return;
-      setLoadError(aiErrorMessageKey(failure));
-    }
-  }, [native, clearResult]);
+  function releaseRequest() {
+    const request = active.current;
+    active.current = null;
+    if (request) void aiClient.cancel(request.id).catch(() => {});
+  }
+
+  useEffect(() => {
+    if (settingsRevision.current === settings.revision) return;
+    settingsRevision.current = settings.revision;
+    releaseRequest();
+    setTurns([]);
+    setAttachedClip(null);
+    onPreviewChange(null);
+  }, [settings.revision, onPreviewChange]);
 
   useEffect(() => {
     mountedRef.current = true;
-    requestAnimationFrame(() => {
-      inputRef.current?.focus({ preventScroll: true });
-    });
+    const frame = requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
     return () => {
+      cancelAnimationFrame(frame);
       mountedRef.current = false;
-      const pendingRequestId = activeRequestIdRef.current;
-      activeRequestIdRef.current = null;
-      if (pendingRequestId) {
-        void aiClient.cancel(pendingRequestId).catch(() => {});
-      }
+      releaseRequest();
     };
   }, []);
 
   useEffect(() => {
-    if (!native) return;
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    void refreshSettings();
-    const onFocus = () => {
-      if (!disposed) void refreshSettings();
-    };
-    window.addEventListener('focus', onFocus);
-    void aiClient
-      .onSettingsChanged(() => {
-        if (!disposed) void refreshSettings();
-      })
-      .then((stop) => {
-        if (disposed) stop();
-        else unlisten = stop;
-      })
-      .catch(() => {});
-    return () => {
-      disposed = true;
-      window.removeEventListener('focus', onFocus);
-      unlisten?.();
-    };
-  }, [native, refreshSettings]);
-
-  useEffect(() => {
     const element = inputRef.current;
-    if (!element) return;
+    if (!element || awaitingAnswers) return;
     element.style.height = 'auto';
     element.style.height = `${Math.min(element.scrollHeight, 84)}px`;
-  }, [prompt]);
+  }, [prompt, awaitingAnswers]);
 
-  const readiness = getAiReadiness(settings, native, loadError);
-  const canSubmit = native && readiness === 'ready' && !generating && prompt.trim().length > 0;
-  const endpointHost = settings ? formatAiEndpoint(settings.baseUrl) : '';
-  const targetSummary =
-    settings && (settings.model.trim() || endpointHost)
-      ? [settings.model.trim(), endpointHost].filter(Boolean).join(' · ')
-      : '';
+  useEffect(() => {
+    const element = threadRef.current;
+    if (!element) return;
+    if (questionRef.current) {
+      // A long form should open at the first question, even in the smallest window.
+      questionRef.current.scrollIntoView({ block: 'start' });
+      if (document.activeElement === document.body)
+        questionRef.current.focus({ preventScroll: true });
+      return;
+    }
+    const scrollToEnd = () => {
+      element.scrollTop = element.scrollHeight;
+    };
+    scrollToEnd();
+    let atEnd = true;
+    const trackScroll = () => {
+      atEnd = element.scrollHeight - element.scrollTop - element.clientHeight < 2;
+    };
+    const observer = new ResizeObserver(() => {
+      if (atEnd) scrollToEnd();
+    });
+    observer.observe(element);
+    element.addEventListener('scroll', trackScroll);
+    return () => {
+      observer.disconnect();
+      element.removeEventListener('scroll', trackScroll);
+    };
+  }, [turns]);
+
+  const readiness = getAiReadiness(settings, true);
+  const canSubmit =
+    readiness === 'ready' && !generating && !awaitingAnswers && prompt.trim().length > 0;
+  const target = describeAiTarget(settings, t);
   const attachableDiffers = !!(
     attachedClip &&
     attachableClip &&
-    (attachableClip.id !== attachedClip.id ||
-      (attachableClip.revision ?? 'demo') !== attachedClip.revision)
+    (attachableClip.id !== attachedClip.id || attachableClip.revision !== attachedClip.revision)
   );
 
   function focusInputEnd() {
@@ -177,65 +207,128 @@ export default function AiAssistantBar({
 
   function applyQuickPrompt(promptKey: string) {
     if (generating) return;
-    clearResult();
+    if (history?.token) dismissHistory();
     setPrompt(t(promptKey));
-    setError('');
-    setErrorCode(null);
     focusInputEnd();
   }
 
   function attachCurrentClip() {
     if (generating || !attachableClip) return;
-    setAttachedClip(toAttachedClip(attachableClip));
-    clearResult();
-    setError('');
-    setErrorCode(null);
+    setAttachedClip(attachableClip);
     focusInputEnd();
   }
 
   function removeAttachedClip() {
     if (generating) return;
+    if (history?.token) dismissHistory();
     setAttachedClip(null);
-    clearResult();
-    setError('');
-    setErrorCode(null);
     focusInputEnd();
   }
 
-  function handleCancel() {
-    clearResult();
-    focusInputEnd();
-    setErrorCode('cancelled');
-    setError('ai_error_cancelled');
+  function finishTurn(id: string, reply: Reply) {
+    setTurns((current) => current.map((turn) => (turn.id === id ? { ...turn, reply } : turn)));
   }
 
-  async function handleSubmit() {
-    if (!canSubmit || !settings || (activeRequestIdRef.current && !result)) return;
-    const requestId = createRequestId();
-    activeRequestIdRef.current = requestId;
-    setResult(null);
-    setGenerating(true);
-    setError('');
-    setErrorCode(null);
+  function finishHistory(message?: string, keepPreview = false) {
+    if (!latest || latest.reply.kind !== 'history') return;
+    if (message) finishTurn(latest.id, { ...latest.reply, feedback: message });
+    if (keepPreview || active.current?.id !== latest.id) return;
+    releaseRequest();
+    onPreviewChange(null);
+    if (document.activeElement !== inputRef.current) focusInputEnd();
+  }
 
+  function dismissHistory() {
+    const failed = latest?.reply.kind === 'history' && latest.reply.feedback;
+    finishHistory(history?.token && !failed ? t('ai_trash_cancelled') : undefined);
+  }
+
+  function failRequest(key: string) {
+    const request = active.current;
+    if (!request?.pending) return;
+    releaseRequest();
+    const { retry, id } = request;
+    if (retry?.reply.kind === 'questions') {
+      const restored: AiTurn = { ...retry, id, reply: { ...retry.reply, error: key } };
+      setTurns((current) => current.map((turn) => (turn.id === id ? restored : turn)));
+    } else {
+      finishTurn(id, { kind: 'error', key });
+      focusInputEnd();
+    }
+  }
+
+  function skipQuestions() {
+    if (!latest || latest.reply.kind !== 'questions' || active.current?.pending) return;
+    if (latest.reply.originalText && active.current?.id === latest.id) {
+      const reply = { kind: 'text', text: latest.reply.originalText } as const;
+      finishTurn(latest.id, reply);
+      if (latest.attachedClip) onPreviewChange(reply);
+    } else {
+      releaseRequest();
+      finishTurn(latest.id, { kind: 'skipped', questions: latest.reply.questions });
+    }
+    focusInputEnd();
+  }
+
+  async function handleSubmit(answers?: string[]) {
+    if (active.current?.pending || readiness !== 'ready') return;
+    const id = createRequestId();
+    let retry: AiTurn | undefined;
+    let question = prompt.trim();
+    let clarifications: AiClarification[] = [];
+    if (answers) {
+      if (!latest || latest.reply.kind !== 'questions') return;
+      const { questions } = latest.reply;
+      if (questions.length !== answers.length || answers.some((answer) => !answer.trim())) return;
+      question = latest.prompt;
+      clarifications = [
+        ...latest.clarifications,
+        ...questions.map(({ title }, index) => ({
+          question: title,
+          answer: answers[index]!.trim(),
+        })),
+      ];
+      retry = { ...latest, reply: { ...latest.reply, initialAnswers: answers } };
+    } else if (!canSubmit) return;
+    releaseRequest();
+    active.current = { id, pending: true, retry };
+    onPreviewChange(null);
+    setExpandedId(undefined);
+    if (!answers) setPrompt('');
+    setTurns((current) => [
+      ...(answers ? current.slice(0, -1) : current),
+      { id, prompt: question, clarifications, attachedClip, reply: { kind: 'pending' } },
+    ]);
+    focusInputEnd();
     try {
       const output = await aiClient.generate({
-        requestId,
+        requestId: id,
         revision: settings.revision,
-        prompt: prompt.trim(),
+        prompt: question,
+        clarifications,
         clip: attachedClip ? { id: attachedClip.id, revision: attachedClip.revision } : null,
       });
-      if (!mountedRef.current || activeRequestIdRef.current !== requestId) return;
-      setGenerating(false);
-      if (settingsRevision.current !== settings.revision) return;
-      setResult(output.kind === 'history' ? output : { ...output, attachedClip });
+      if (active.current?.id !== id || settingsRevision.current !== settings.revision) return;
+      active.current = { id, pending: false };
+      if (output.kind === 'history') {
+        finishTurn(id, { kind: 'history', filters: output.filters, total: output.total });
+        onPreviewChange({ ...output, requestId: id });
+      } else if (output.kind === 'text') {
+        const question = listedAiQuestion(output.text);
+        if (question) {
+          finishTurn(id, { kind: 'questions', questions: [question], originalText: output.text });
+        } else {
+          finishTurn(id, output);
+          if (attachedClip) onPreviewChange(output);
+        }
+      } else {
+        finishTurn(id, output);
+      }
     } catch (failure) {
-      if (!mountedRef.current || activeRequestIdRef.current !== requestId) return;
-      activeRequestIdRef.current = null;
-      setGenerating(false);
+      if (active.current?.id !== id) return;
+      failRequest(aiErrorMessageKey(failure));
+      if (!answers) setPrompt(question);
       const code = parseAiErrorCode(failure);
-      setErrorCode(code);
-      setError(aiErrorMessageKey(failure));
       if (code === 'changed' || code === 'disabled' || code === 'key' || code === 'config') {
         void refreshSettings();
       }
@@ -257,27 +350,30 @@ export default function AiAssistantBar({
     }
   }
 
-  async function handleCopyResult() {
-    if (result?.kind !== 'text' || copyingResult || !native) return;
-    setCopyingResult(true);
+  async function handleCopy(text: string) {
+    if (copying) return;
+    setCopying(true);
     try {
-      await aiClient.copyResult(result.text);
+      await aiClient.copyResult(text);
       if (mountedRef.current) onNotify(t('ai_result_copied'));
     } catch (failure) {
       if (mountedRef.current) onNotify(t(aiErrorMessageKey(failure)));
     } finally {
-      if (mountedRef.current) setCopyingResult(false);
+      if (mountedRef.current) setCopying(false);
     }
   }
 
-  async function handleSaveResult() {
-    if (result?.kind !== 'text' || savingResult || savingDisabled || !native) return;
-    setSavingResult(true);
+  async function handleSave(turn: AiTurn) {
+    if (turn.reply.kind !== 'text' || saving || savingDisabled) return;
+    setSaving(true);
     try {
-      const saved = await onSaveResult(result.text);
-      if (mountedRef.current && saved) onNotify(t('ai_result_saved'));
+      const saved = await onSaveResult(turn.reply.text);
+      if (mountedRef.current && saved) {
+        onNotify(t('ai_result_saved'));
+        if (active.current?.id === turn.id) onPreviewChange(null);
+      }
     } finally {
-      if (mountedRef.current) setSavingResult(false);
+      if (mountedRef.current) setSaving(false);
     }
   }
 
@@ -288,7 +384,7 @@ export default function AiAssistantBar({
         ? 'ai_key_required_status'
         : 'ai_not_configured_status';
 
-  return (
+  const panel = (
     <section
       ref={panelRef}
       id="ai-assistant-panel"
@@ -297,36 +393,23 @@ export default function AiAssistantBar({
       data-testid="ai-assistant-panel"
     >
       <div className="ai-panel-header">
-        <div className="ai-target-info">
+        <div className={`ai-target-info ${readiness === 'ready' ? '' : 'ai-target-setup'}`}>
           <Icon name="robot" size={14} className="ai-target-icon" />
-          {readiness === 'demo' ? (
-            <span className="ai-status-pill ai-status-pill--muted">
-              {t('ai_desktop_only_badge')}
-            </span>
-          ) : readiness === 'loading' ? (
-            <span className="ai-target-text">{t('ai_loading_settings')}</span>
-          ) : readiness === 'error' ? (
-            <>
-              <span className="ai-status-pill ai-status-pill--danger">{t(loadError)}</span>
-              <button
-                type="button"
-                className="ai-inline-link"
-                onClick={() => void refreshSettings()}
-              >
-                {t('ai_retry_load')}
-              </button>
-            </>
-          ) : readiness === 'ready' && settings ? (
-            <span className="ai-target-text" title={`${settings.model} · ${settings.baseUrl}`}>
-              <strong>{settings.model}</strong>
-              {endpointHost && <span className="ai-target-host">{endpointHost}</span>}
+          {readiness === 'ready' ? (
+            <span className="ai-target-text" title={target.summary}>
+              <strong>{target.primary}</strong>
+              {target.secondary && (
+                <span className={target.usesDefaultModel ? 'ai-target-detail' : 'ai-target-host'}>
+                  {target.secondary}
+                </span>
+              )}
             </span>
           ) : (
             <>
               <span className="ai-status-pill ai-status-pill--warn">{t(setupStatusKey)}</span>
-              {targetSummary && (
-                <span className="ai-target-host" title={settings?.baseUrl}>
-                  {targetSummary}
+              {target.summary && (
+                <span className="ai-target-host" title={target.summary}>
+                  {target.summary}
                 </span>
               )}
               <button
@@ -364,208 +447,296 @@ export default function AiAssistantBar({
         </div>
       </div>
 
-      {readiness === 'demo' && (
-        <div className="ai-notice ai-notice--info" role="status">
-          <span>{t('ai_desktop_only_hint')}</span>
-          <button type="button" className="ai-inline-link" onClick={onOpenSettings}>
-            {t('ai_open_settings')}
-          </button>
-        </div>
-      )}
-
-      <div className={`ai-input-box ${generating ? 'is-busy' : ''}`}>
-        <label className="sr-only" htmlFor="ai-prompt-input">
-          {t('ai_prompt_label')}
-        </label>
-        <textarea
-          ref={inputRef}
-          id="ai-prompt-input"
-          rows={1}
-          autoComplete="off"
-          spellCheck={false}
-          value={prompt}
-          readOnly={generating}
-          placeholder={t('ai_prompt_placeholder')}
-          aria-label={t('ai_prompt_label')}
-          onChange={(event) => {
-            if (result?.kind === 'history') clearResult();
-            setPrompt(event.target.value);
-            if (error) {
-              setError('');
-              setErrorCode(null);
-            }
-          }}
-          onCompositionStart={() => {
-            composingRef.current = true;
-          }}
-          onCompositionEnd={() => {
-            composingRef.current = false;
-          }}
-          onKeyDown={handleKeyDown}
-        />
-        {generating ? (
-          <button
-            type="button"
-            className="ai-action-btn ai-action-btn--cancel"
-            aria-label={t('ai_cancel')}
-            title={t('ai_cancel')}
-            data-testid="ai-cancel"
-            onClick={handleCancel}
-          >
-            <Icon name="stop" size={13} />
-            <span>{t('ai_cancel')}</span>
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="ai-action-btn ai-action-btn--send"
-            aria-label={t('ai_send')}
-            title={t('ai_send')}
-            data-testid="ai-send"
-            disabled={!canSubmit}
-            onClick={() => void handleSubmit()}
-          >
-            <Icon name="send" size={14} />
-          </button>
-        )}
-      </div>
-
-      <div className="ai-toolbar">
-        {attachedClip ? (
-          <div className="ai-quick-chips" role="group" aria-label={t('ai_assistant')}>
-            {QUICK_PROMPTS.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className="ai-chip"
-                disabled={generating}
-                onClick={() => applyQuickPrompt(item.promptKey)}
-              >
-                {t(item.labelKey)}
-              </button>
-            ))}
+      <div
+        ref={threadRef}
+        className="ai-thread"
+        role="log"
+        tabIndex={0}
+        aria-live="polite"
+        aria-label={t('ai_thread_region')}
+        data-testid="ai-thread"
+      >
+        {turns.length === 0 ? (
+          <div className="ai-thread-empty">
+            <Icon name="robot" size={20} className="ai-target-icon" />
+            <p>{t('ai_thread_empty')}</p>
           </div>
         ) : (
-          <span className="ai-field-hint">{t('ai_prompt_scope')}</span>
+          turns.map((turn) => {
+            const { reply } = turn;
+            const isLatest = turn === latest;
+            const currentHistory = isLatest ? history : null;
+            const cancelled = reply.kind === 'error' && reply.key === 'ai_error_cancelled';
+            return (
+              <div className="ai-turn" key={turn.id}>
+                <UserMessage text={turn.prompt} clip={turn.attachedClip} />
+                {turn.clarifications.map(({ question, answer }, index) => (
+                  <Fragment key={index}>
+                    <div className="ai-message ai-message--assistant" data-role="assistant">
+                      <AssistantLabel />
+                      <p className="ai-message-text">{question}</p>
+                    </div>
+                    <UserMessage text={answer} />
+                  </Fragment>
+                ))}
+                {reply.kind === 'error' ? (
+                  <div
+                    className={`ai-feedback ${cancelled ? 'ai-feedback--muted' : 'ai-feedback--error'}`}
+                    role={cancelled ? 'status' : 'alert'}
+                    data-testid={isLatest ? 'ai-error' : undefined}
+                  >
+                    <span>{t(reply.key)}</span>
+                  </div>
+                ) : (
+                  <div
+                    ref={reply.kind === 'questions' ? questionRef : undefined}
+                    tabIndex={reply.kind === 'questions' ? -1 : undefined}
+                    className="ai-message ai-message--assistant"
+                    data-role="assistant"
+                    data-testid={isLatest && reply.kind === 'text' ? 'ai-result' : undefined}
+                  >
+                    <AssistantLabel />
+                    {reply.kind === 'questions' && isLatest && (
+                      <>
+                        {reply.error && (
+                          <div
+                            role="alert"
+                            className="ai-feedback ai-feedback--error"
+                            data-testid="ai-error"
+                          >
+                            <span>{t(reply.error)}</span>
+                          </div>
+                        )}
+                        <AiQuestions
+                          questions={reply.questions}
+                          initialAnswers={reply.initialAnswers}
+                          onSubmit={(answers) => void handleSubmit(answers)}
+                          onSkip={skipQuestions}
+                        />
+                      </>
+                    )}
+                    {reply.kind === 'skipped' && (
+                      <>
+                        <p className="ai-message-text">
+                          {reply.questions.map(({ title }) => title).join('\n')}
+                        </p>
+                        <span className="ai-field-hint">{t('ai_questions_skipped')}</span>
+                      </>
+                    )}
+                    {reply.kind === 'pending' && (
+                      <div className="ai-status-line" role="status">
+                        <span className="ai-spinner" aria-hidden="true" />
+                        <span>{t('ai_generating')}</span>
+                      </div>
+                    )}
+                    {reply.kind === 'history' && (
+                      <>
+                        <div className="ai-message-text">
+                          {reply.feedback ||
+                            t(
+                              currentHistory?.token ? 'ai_trash_preview' : 'ai_local_results_count',
+                              { 0: reply.total },
+                            )}
+                        </div>
+                        <div className="ai-summary-filters">
+                          {formatAiHistoryFilters(reply.filters)}
+                        </div>
+                      </>
+                    )}
+                    {reply.kind === 'text' && (
+                      <pre className="ai-message-text ai-result-text">{reply.text}</pre>
+                    )}
+                    {reply.kind === 'text' && isLatest && (
+                      <div className="ai-result-actions">
+                        {turn.attachedClip?.id === attachedClip?.id &&
+                          turn.attachedClip?.revision === attachedClip?.revision &&
+                          reply.text.length <= 512 &&
+                          /[?？]\s*$/.test(reply.text) && (
+                            <button
+                              type="button"
+                              className="secondary-button ai-result-btn"
+                              data-testid="ai-answer-question"
+                              onClick={() => {
+                                onPreviewChange(null);
+                                finishTurn(turn.id, {
+                                  kind: 'questions',
+                                  questions: [{ title: reply.text.trim(), options: [] }],
+                                  originalText: reply.text,
+                                });
+                              }}
+                            >
+                              {t('ai_answer_question')}
+                            </button>
+                          )}
+                        <button
+                          type="button"
+                          className="secondary-button ai-result-btn"
+                          disabled={copying}
+                          title={t('ai_result_copy')}
+                          aria-label={t('ai_result_copy')}
+                          data-testid="ai-copy-result"
+                          onClick={() => void handleCopy(reply.text)}
+                        >
+                          <Icon name="copy" size={12} />
+                          <span>{t('ai_result_copy')}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="primary-button ai-result-btn"
+                          disabled={saving || savingDisabled}
+                          data-testid="ai-save-result"
+                          onClick={() => void handleSave(turn)}
+                        >
+                          <Icon name="plus" size={12} />
+                          <span>{t(saving ? 'ai_result_saving' : 'ai_result_save_new')}</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })
         )}
-        {!attachedClip ? (
-          <button
-            type="button"
-            className="ai-chip ai-chip--attach"
-            data-testid="ai-attach-selected"
-            disabled={generating || !attachableClip}
-            title={
-              attachableClip
-                ? clipExcerpt(attachableClip.content || attachableClip.title, 90)
-                : t('ai_attach_selected_hint')
-            }
-            onClick={attachCurrentClip}
-          >
-            <Icon name="paperclip" size={12} />
-            <span>{t('ai_attach_selected')}</span>
-          </button>
-        ) : attachableDiffers ? (
-          <button
-            type="button"
-            className="ai-chip ai-chip--attach"
-            data-testid="ai-replace-attached"
-            disabled={generating}
-            title={clipExcerpt(attachableClip.content || attachableClip.title, 90)}
-            onClick={attachCurrentClip}
-          >
-            <Icon name="paperclip" size={12} />
-            <span>{t('ai_replace_attached')}</span>
-          </button>
-        ) : null}
       </div>
 
-      {attachedClip && (
-        <div className="ai-attached-clip" data-testid="ai-attached-clip">
-          <Icon name="paperclip" size={12} />
-          <span className="ai-attached-tag">{t('ai_attached_label')}</span>
-          <span className="ai-attached-excerpt" title={attachedClip.excerpt}>
-            {attachedClip.excerpt}
-          </span>
-          <button
-            type="button"
-            className="ai-attached-remove"
-            aria-label={t('ai_remove_attached')}
-            title={t('ai_remove_attached')}
-            data-testid="ai-remove-attached"
-            disabled={generating}
-            onClick={removeAttachedClip}
-          >
-            <Icon name="close" size={12} />
-          </button>
-        </div>
-      )}
-
-      {generating && (
-        <div className="ai-status-line" role="status">
-          <span className="ai-spinner" aria-hidden="true" />
-          <span>{t('ai_generating')}</span>
-        </div>
-      )}
-
-      {error && (
-        <div
-          className={`ai-feedback ${errorCode === 'cancelled' ? 'ai-feedback--muted' : 'ai-feedback--error'}`}
-          role={errorCode === 'cancelled' ? 'status' : 'alert'}
-          data-testid="ai-error"
-        >
-          <span>{t(error)}</span>
-        </div>
-      )}
-
-      {result?.kind === 'history' && <AiHistoryResult result={result} dismiss={clearResult} />}
-      {result?.kind === 'text' && (
-        <div className="ai-result" data-testid="ai-result">
-          <div className="ai-result-header">
-            <span className="ai-result-meta">
-              <strong>{t('ai_result_title')}</strong>
-              <span className="ai-result-scope">
-                {result.attachedClip
-                  ? `${t('ai_result_from_attached')}: ${clipExcerpt(result.attachedClip.excerpt, 36)}`
-                  : t('ai_result_prompt_only')}
-              </span>
+      <div className="ai-composer" hidden={awaitingAnswers}>
+        {attachedClip && (
+          <div className="ai-attached-clip" data-testid="ai-attached-clip">
+            <Icon name="paperclip" size={12} />
+            <span className="ai-attached-tag">{t('ai_attached_label')}</span>
+            <span className="ai-attached-excerpt" title={attachedClip.excerpt}>
+              {attachedClip.excerpt}
             </span>
             <button
               type="button"
-              className="icon-button ai-header-button"
-              aria-label={t('ai_result_dismiss')}
-              title={t('ai_result_dismiss')}
-              onClick={clearResult}
+              className="ai-attached-remove"
+              aria-label={t('ai_remove_attached')}
+              title={t('ai_remove_attached')}
+              data-testid="ai-remove-attached"
+              disabled={generating}
+              onClick={removeAttachedClip}
             >
-              <Icon name="close" size={13} />
+              <Icon name="close" size={12} />
             </button>
           </div>
-          <div className="ai-result-body">
-            <pre className="ai-result-text">{result.text}</pre>
-          </div>
-          <div className="ai-result-actions">
+        )}
+
+        <div className="ai-toolbar">
+          {attachedClip ? (
+            <div className="ai-quick-chips" role="group" aria-label={t('ai_assistant')}>
+              {QUICK_PROMPTS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="ai-chip"
+                  disabled={generating}
+                  onClick={() => applyQuickPrompt(item.promptKey)}
+                >
+                  {t(item.labelKey)}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <span className="ai-field-hint">{t('ai_prompt_scope')}</span>
+          )}
+          {!attachedClip ? (
             <button
               type="button"
-              className="secondary-button ai-result-btn"
-              disabled={!native || copyingResult}
-              data-testid="ai-copy-result"
-              onClick={() => void handleCopyResult()}
+              className="ai-chip ai-chip--attach"
+              data-testid="ai-attach-selected"
+              disabled={generating || !attachableClip}
+              title={attachableClip?.excerpt ?? t('ai_attach_selected_hint')}
+              onClick={attachCurrentClip}
             >
-              <Icon name="copy" size={13} />
-              <span>{t('ai_result_copy')}</span>
+              <Icon name="paperclip" size={12} />
+              <span>{t('ai_attach_selected')}</span>
             </button>
+          ) : attachableDiffers ? (
             <button
               type="button"
-              className="primary-button ai-result-btn"
-              disabled={!native || savingResult || savingDisabled}
-              data-testid="ai-save-result"
-              onClick={() => void handleSaveResult()}
+              className="ai-chip ai-chip--attach"
+              data-testid="ai-replace-attached"
+              disabled={generating}
+              title={attachableClip.excerpt}
+              onClick={attachCurrentClip}
             >
-              <Icon name="plus" size={13} />
-              <span>{savingResult ? t('ai_result_saving') : t('ai_result_save_new')}</span>
+              <Icon name="paperclip" size={12} />
+              <span>{t('ai_replace_attached')}</span>
             </button>
-          </div>
+          ) : null}
         </div>
-      )}
+
+        <div className={`ai-input-box ${generating ? 'is-busy' : ''}`}>
+          <label className="sr-only" htmlFor="ai-prompt-input">
+            {t('ai_prompt_label')}
+          </label>
+          <textarea
+            ref={inputRef}
+            id="ai-prompt-input"
+            rows={1}
+            autoComplete="off"
+            spellCheck={false}
+            value={prompt}
+            readOnly={generating}
+            placeholder={t('ai_prompt_placeholder')}
+            aria-label={t('ai_prompt_label')}
+            onChange={(event) => {
+              if (history?.token) dismissHistory();
+              setPrompt(event.target.value);
+            }}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              composingRef.current = false;
+            }}
+            onKeyDown={handleKeyDown}
+          />
+          {generating ? (
+            <button
+              type="button"
+              className="ai-action-btn ai-action-btn--cancel"
+              aria-label={t('ai_cancel')}
+              title={t('ai_cancel')}
+              data-testid="ai-cancel"
+              onClick={() => failRequest('ai_error_cancelled')}
+            >
+              <Icon name="stop" size={13} />
+              <span>{t('ai_cancel')}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="ai-action-btn ai-action-btn--send"
+              aria-label={t('ai_send')}
+              title={t('ai_send')}
+              data-testid="ai-send"
+              disabled={!canSubmit}
+              onClick={() => void handleSubmit()}
+            >
+              <Icon name="send" size={14} />
+            </button>
+          )}
+        </div>
+      </div>
     </section>
+  );
+
+  return (
+    <>
+      {history?.trash && latest && (
+        <AiHistoryResult
+          key={latest.id}
+          result={history}
+          expanded={expandedId}
+          onExpand={setExpandedId}
+          dismiss={dismissHistory}
+          onTrashConfirmed={(count) => finishHistory(t('ai_trashed', { 0: count }))}
+          onTrashFailed={(message) => finishHistory(message, true)}
+        />
+      )}
+      {panel}
+    </>
   );
 }

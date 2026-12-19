@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { PluginCopyOverlay, type PluginCopyBannerState } from '../components/PluginCopyOverlay';
 import type { Clip } from '../demo/clips';
 import { setLocale, translate } from '../i18n';
+import { hoverActionsForClip, parseHistoryDisplay } from './historyDisplay';
 import { DEFAULT_KEYS } from './keyboard';
 
 const mocks = vi.hoisted(() => ({
@@ -450,6 +451,10 @@ describe('clip filtering and in-window item shortcut matching', () => {
       enabled: false,
     };
     const all = [qrScanner, clipEncode, disabledText, uninstalledImage];
+    expect(hoverActionsForClip(all, textClip).map(({ plugin }) => plugin)).toEqual([clipEncode]);
+    expect(hoverActionsForClip(all, imageClip).map(({ plugin }) => plugin)).toEqual([qrScanner]);
+    expect(hoverActionsForClip(all, { ...textClip, deleted: true })).toEqual([]);
+    expect(hoverActionsForClip(all, { ...textClip, revision: undefined })).toEqual([]);
 
     expect(enabledPluginsForClip(all, textClip).map((p) => p.manifest.id)).toEqual([
       'app.uclip.clip-item-encode',
@@ -1210,5 +1215,29 @@ describe('v2 copy receipt helpers, preview safety, and overlay rendering', () =>
     expect(textFileHtml).toContain('data-testid="plugin-copy-as-text"');
     expect(textFileHtml).toContain('data-testid="plugin-copy-feedback"');
     expect(textFileHtml).toContain('role="alert"');
+  });
+});
+
+test('history display preserves the default list and bounds stored hover selections', () => {
+  expect(parseHistoryDisplay('invalid')).toEqual({
+    sourceIcons: true,
+    rowNumbers: true,
+    lineCounts: false,
+    hoverPlugins: [],
+  });
+  expect(
+    parseHistoryDisplay(
+      JSON.stringify({
+        sourceIcons: false,
+        rowNumbers: false,
+        lineCounts: true,
+        hoverPlugins: [null, 'a', 2, 'a', 'b', 'c', 'd'],
+      }),
+    ),
+  ).toEqual({
+    sourceIcons: false,
+    rowNumbers: false,
+    lineCounts: true,
+    hoverPlugins: ['a', 'b', 'c'],
   });
 });

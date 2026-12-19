@@ -79,6 +79,7 @@ function cacheRows(
 async function readHistory(
   request: HistoryQuery,
   trash: boolean,
+  aiSearchId?: string,
   searchSequence?: number,
   count?: number,
   onFirstPage?: (page: HistoryPage) => void,
@@ -89,6 +90,7 @@ async function readHistory(
       invoke<HistoryPage>('history_query', {
         request,
         trash,
+        aiSearchId,
         count,
         searchSequence,
         onFirstPage: onFirstPage ? new Channel(onFirstPage) : undefined,
@@ -121,8 +123,10 @@ export function useHistory(
   trash: boolean,
   previewId?: string,
   settingsOnly = false,
+  aiSearch?: HistoryPage & { requestId: string },
 ) {
-  const filterScope = JSON.stringify([type, pinnedOnly, collectionId, trash]);
+  const aiSearchId = aiSearch?.requestId;
+  const filterScope = JSON.stringify([type, pinnedOnly, collectionId, trash, aiSearchId]);
   const queryScope = JSON.stringify([filterScope, query, regex]);
   const [visit, setVisit] = useState({ scope: queryScope, id: 0 });
   if (visit.scope !== queryScope) setVisit({ scope: queryScope, id: visit.id + 1 });
@@ -162,7 +166,7 @@ export function useHistory(
   const windowTarget = current ? missingWindow(current.rows, current.total, queryRange) : undefined;
   const { offset: windowOffset, count: windowCount } = windowTarget ?? {};
   const refreshing = !current && sameVisit && !matching.partial;
-  const streamFirstPage = !!query && !refreshing;
+  const streamFirstPage = !aiSearch && !!query && !refreshing;
   const loadKey = JSON.stringify([requestKey, windowOffset, windowCount]);
   const loadKeyRef = useRef(loadKey);
   loadKeyRef.current = loadKey;
@@ -284,28 +288,33 @@ export function useHistory(
     const load = async () => {
       const sequence = nextHistorySequence();
       try {
-        const head = await readHistory(
-          { ...queryFields, offset: 0, expectedRevision: null },
-          trash,
-          sequence,
-          undefined,
-          streamFirstPage
-            ? (page) => {
-                if (active && !finished)
-                  setResult({
-                    filters: filterScope,
-                    scope: queryScope,
-                    visit: visit.id,
-                    sequence,
-                    key: requestKey,
-                    revision: page.revision,
-                    total: page.total,
-                    partial: true,
-                    rows: cacheRows(undefined, page, 0),
-                  });
-              }
-            : undefined,
-        );
+        // Reuse the validated first page. Later refreshes and range reads stay local.
+        const head =
+          aiSearch && !matching && aiSearch.revision === historyRevision
+            ? aiSearch
+            : await readHistory(
+                { ...queryFields, offset: 0, expectedRevision: null },
+                trash,
+                aiSearchId,
+                sequence,
+                undefined,
+                streamFirstPage
+                  ? (page) => {
+                      if (active && !finished)
+                        setResult({
+                          filters: filterScope,
+                          scope: queryScope,
+                          visit: visit.id,
+                          sequence,
+                          key: requestKey,
+                          revision: page.revision,
+                          total: page.total,
+                          partial: true,
+                          rows: cacheRows(undefined, page, 0),
+                        });
+                    }
+                  : undefined,
+              );
         finished = true;
         if (!active) return;
         let rows = cacheRows(undefined, head, 0);
@@ -325,6 +334,7 @@ export function useHistory(
             const next = await readHistory(
               { ...queryFields, offset, expectedRevision: head.revision },
               trash,
+              aiSearchId,
               sequence,
               count,
             );
@@ -358,6 +368,9 @@ export function useHistory(
   }, [
     native,
     trash,
+    aiSearch,
+    aiSearchId,
+    historyRevision,
     current,
     filterScope,
     refreshing,
@@ -396,6 +409,7 @@ export function useHistory(
         const next = await readHistory(
           { ...queryFields, offset, expectedRevision: current.revision },
           trash,
+          aiSearchId,
           sequence,
           count,
         );
@@ -444,6 +458,7 @@ export function useHistory(
     windowIdleTick,
     queryFields,
     trash,
+    aiSearchId,
     requestKey,
     loadKey,
     refresh,
@@ -607,6 +622,7 @@ export function useHistory(
           item.kind === 'image'
             ? t('image_0_1', { 0: item.width ?? 0, 1: item.height ?? 0 })
             : item.preview,
+        sourceApp: item.manual ? undefined : (item.sourceApp ?? undefined),
         source: item.manual ? t('manually_created') : (item.sourceApp ?? t('unknown_source')),
         time: formatHistoryTime(Number(item.capturedAt)),
         day: formatHistoryDate(Number(item.capturedAt)),
@@ -651,12 +667,21 @@ export function useHistory(
     [cachedItems, page?.total, removedPositions],
   );
   const items = useMemo(() => [...itemsByPosition.values()], [itemsByPosition]);
+  const visibleRows = useMemo(() => {
+    const rows: Clip[] = [];
+    for (let index = queryRange.start; index < queryRange.end; index++) {
+      const clip = itemsByPosition.get(index);
+      if (clip) rows.push(clip);
+    }
+    return rows;
+  }, [itemsByPosition, queryRange]);
   async function readRange(start: number, count: number) {
     if (!current || pending) throw safeError({ code: 'conflict' });
     if (count > 1000) throw safeError({ code: 'limit_exceeded' });
     const window = await readHistory(
       { ...queryFields, offset: start, expectedRevision: current.revision },
       trash,
+      aiSearchId,
       undefined,
       count,
     );
@@ -667,6 +692,7 @@ export function useHistory(
     collections: collections?.items ?? [],
     items,
     itemsByPosition,
+    visibleRows,
     displayedScope,
     snapshotKey: page?.key ?? '',
     hasSnapshot: !!page,

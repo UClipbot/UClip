@@ -1,10 +1,13 @@
 .ai-matches {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
   font-size: 12px;
   color: var(--text);
-  padding: 4px 10px 8px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
   background: var(--panel);
+  overflow: hidden;
   overflow-wrap: anywhere;
 }
 .ai-matches-title,
@@ -14,69 +17,169 @@
   gap: 8px;
   align-items: center;
 }
+.ai-matches-title {
+  flex-shrink: 0;
+  padding: 8px 10px 6px;
+}
+.ai-matches-title > svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.ai-matches-title strong {
+  min-width: 0;
+  flex: 1;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
 .ai-matches-title .icon-button {
   margin-left: auto;
   width: 24px;
   height: 24px;
   flex-shrink: 0;
 }
-.ai-match-filters,
+.ai-match-filters {
+  max-height: 24%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  flex-shrink: 0;
+  padding: 0 10px 6px;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
 .ai-match small {
   color: var(--muted);
-  line-height: 1.65;
+  line-height: 1.55;
 }
-.ai-matches p {
-  margin: 4px 0;
+.ai-match-notice {
+  flex-shrink: 0;
+  margin: 0 10px 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--subtle);
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.45;
 }
 .ai-match-list {
-  margin-top: 5px;
+  flex: 1;
+  min-height: 0;
   border-top: 1px solid var(--border-subtle);
-  max-height: min(30vh, 260px);
+  padding: 4px 6px 8px;
   overflow-y: auto;
+  overflow-x: hidden;
   overscroll-behavior: contain;
+}
+.ai-match-item:nth-child(even) {
+  background: var(--list-stripe);
+  border-radius: 7px;
+}
+.ai-match-empty {
+  flex: 1;
+  min-height: 0;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 20px 14px;
+  color: var(--muted);
+  text-align: center;
 }
 .ai-match {
   text-align: left;
   width: 100%;
-  padding: 6px 4px;
-  border-radius: 5px;
+  min-width: 0;
+  padding: 8px;
+  border-radius: 7px;
   color: var(--prose);
 }
-.ai-match:hover,
-.ai-match[aria-expanded='true'] {
+.ai-match > svg {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+.ai-match:hover {
   background: var(--hover);
 }
-.ai-match > span {
+.ai-match[aria-expanded='true'] {
+  background: var(--selected);
+  box-shadow: inset 0 0 0 1px var(--selected-border);
+}
+.ai-match[aria-expanded='true'] .ai-match-chevron {
+  transform: rotate(180deg);
+}
+.ai-match-chevron {
+  transition: transform 120ms ease;
+}
+.ai-match-content {
   flex: 1;
   min-width: 0;
 }
-.ai-match > span > * {
+.ai-match-content > * {
   display: block;
   white-space: nowrap;
   text-overflow: ellipsis;
   overflow: hidden;
 }
-.ai-match > span > span {
-  font-size: 13px;
+.ai-match-content > span {
+  font-size: 14px;
+  color: var(--text);
 }
 .ai-match small {
   font-size: 11px;
 }
 .ai-match-detail {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   user-select: text;
   -webkit-user-select: text;
-  padding: 6px 8px;
+  margin: 2px 4px 6px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--subtle);
+  color: var(--text);
   line-height: 1.55;
 }
+.ai-match-detail-note {
+  margin-bottom: 5px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--muted);
+  font-size: 11.5px;
+}
 .ai-match-detail img {
+  display: block;
   max-width: 100%;
   max-height: 160px;
+  border-radius: 5px;
+}
+.ai-match-error {
+  margin: 2px 4px 6px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--danger-border);
+  background: var(--danger-background);
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.ai-match-loading {
+  margin: 2px 4px 6px;
+  padding: 6px 9px;
+  color: var(--muted);
+  font-size: 11.5px;
 }
 .ai-match-actions {
+  flex-shrink: 0;
+  flex-wrap: wrap;
   justify-content: flex-end;
   border-top: 1px solid var(--border-subtle);
-  padding-top: 7px;
+  padding: 8px 10px;
+  background: var(--panel);
 }
 .ai-confirm-trash {
   color: var(--danger);
@@ -89,4 +192,18 @@
 }
 .ai-confirm-trash:hover:not(:disabled) {
   border-color: var(--danger);
+}
+@media (max-width: 520px) {
+  .ai-matches-title {
+    padding: 7px 8px 5px;
+  }
+  .ai-match-filters {
+    padding: 0 8px 5px;
+  }
+  .ai-match-notice {
+    margin: 0 8px 5px;
+  }
+  .ai-match-actions {
+    padding: 6px 8px;
+  }
 }

@@ -412,6 +412,34 @@ impl CoreService {
         self.operation(move |s| s.transfer_clips(request)).await
     }
 
+    /// Count full records on demand without sending clipboard content to the WebView.
+    pub async fn text_line_counts(
+        &self,
+        clips: Vec<crate::ClipVersion>,
+    ) -> Result<std::collections::HashMap<String, usize>, AppError> {
+        if clips.len() > 32 {
+            return Err(AppError::new(ErrorCode::LimitExceeded));
+        }
+        self.read_only(move |connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT text FROM clips WHERE id=?1 AND revision=?2 AND kind='text'",
+            )?;
+            let mut counts = std::collections::HashMap::with_capacity(clips.len());
+            for clip in clips {
+                let mut rows =
+                    statement.query(rusqlite::params![clip.id, clip.expected_revision])?;
+                if let Some(row) = rows.next()? {
+                    let text = row
+                        .get_ref(0)?
+                        .as_str()
+                        .map_err(|_| AppError::new(ErrorCode::Storage))?;
+                    counts.insert(clip.id, text.split('\n').count());
+                }
+            }
+            Ok(counts)
+        })
+        .await
+    }
     pub async fn editable_content(
         &self,
         clip: crate::ClipVersion,
@@ -473,6 +501,29 @@ impl CoreService {
     ) -> Result<crate::HistoryPage, AppError> {
         self.history_read_only(move |conn| Storage::filter_history_on(conn, filter, limit))
             .await
+    }
+    pub async fn filter_history_window(
+        &self,
+        filter: crate::HistoryFilter,
+        offset: u32,
+        expected_revision: Option<String>,
+        count: Option<u32>,
+        is_current: impl Fn() -> bool + Send + 'static,
+    ) -> Result<crate::HistoryPage, AppError> {
+        if count.is_some() && expected_revision.is_none() {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        self.history_read_only(move |conn| {
+            Storage::filter_history_window_on(
+                conn,
+                filter,
+                offset,
+                expected_revision,
+                count,
+                is_current,
+            )
+        })
+        .await
     }
     pub async fn history_content(
         &self,
@@ -955,5 +1006,89 @@ mod tests {
             .any(|item| item.id == first || item.id == second));
 
         service.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn filtered_windows_check_revision_and_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreService::open(dir.path().join("filtered.sqlite3"))
+            .await
+            .unwrap();
+        for text in ["match 1", "other", "match 2", "match 3"] {
+            core.create_text(text.into()).await.unwrap();
+        }
+        let filter = crate::HistoryFilter {
+            query: "match".into(),
+            ..Default::default()
+        };
+        let first = core.filter_history(filter.clone(), 1).await.unwrap();
+        assert_eq!(first.total, 3);
+        let page = |revision, current| {
+            core.filter_history_window(filter.clone(), 1, revision, Some(2), move || current)
+        };
+        let rest = page(Some(first.revision.clone()), true).await.unwrap();
+        assert_eq!(rest.items.len(), 2);
+        assert_eq!(rest.items[0].preview, "match 2");
+        assert_eq!(rest.items[1].preview, "match 1");
+        assert_eq!(
+            page(None, true).await.unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            page(Some(first.revision.clone()), false)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+        core.create_text("match 4".into()).await.unwrap();
+        assert_eq!(
+            page(Some(first.revision), true).await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn line_counts_use_complete_versioned_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreService::open(dir.path().join("lines.sqlite3"))
+            .await
+            .unwrap();
+        let contents = "x".repeat(1000) + "\r\n\nlast";
+        let id = core.create_text(contents).await.unwrap();
+        let item = core
+            .filter_history(Default::default(), 1)
+            .await
+            .unwrap()
+            .items
+            .remove(0);
+        let clip = crate::ClipVersion {
+            id: id.clone(),
+            expected_revision: item.revision,
+        };
+        assert_eq!(
+            core.text_line_counts(vec![clip.clone()]).await.unwrap()[&id],
+            3
+        );
+        core.edit_clip(crate::EditClip {
+            clip: clip.clone(),
+            content: crate::EditableContent::Text("changed".into()),
+        })
+        .await
+        .unwrap();
+        assert!(core
+            .text_line_counts(vec![clip.clone()])
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            core.text_line_counts(vec![clip; 33])
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::LimitExceeded
+        );
+        core.shutdown().await.unwrap();
     }
 }

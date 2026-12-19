@@ -4,7 +4,8 @@ import {
   aiClient,
   aiErrorMessageKey,
   createRequestId,
-  formatAiEndpoint,
+  describeAiTarget,
+  getAiReadiness,
   type AiSettingsSnapshot,
 } from '../platform/ai';
 import {
@@ -59,8 +60,9 @@ export function TransformModal({
   const request = useRef<string | null>(null);
   const automatic = useRef(input.kind === 'selection');
   const locale = getLocale();
-  const disabled =
-    settings && (!settings.enabled || (settings.provider === 'openai' && !settings.hasKey));
+  const readiness = getAiReadiness(settings ?? null, true);
+  const disabled = settings !== undefined && readiness !== 'ready';
+  const targetInfo = settings ? describeAiTarget(settings, t) : null;
   const title = plugin ? localizedPluginLabel(plugin.manifest.name, locale) : t('translate');
   const source = input.kind === 'selection' ? input.text : input.excerpt;
   const disclosure = guide
@@ -125,8 +127,7 @@ export function TransformModal({
         .then((next) => {
           if (!live || current !== generation) return;
           setSettings(next);
-          if (automatic.current && next.enabled && (next.provider !== 'openai' || next.hasKey))
-            void run(next);
+          if (automatic.current && getAiReadiness(next, true) === 'ready') void run(next);
           automatic.current = false;
         })
         .catch((failure) => {
@@ -305,21 +306,23 @@ export function TransformModal({
         {!busy && !result && (
           <div className="transform-help">
             {file && <p>{t('transform_file_hint')}</p>}
-            {disabled || !settings ? (
+            {disabled || !settings || !targetInfo ? (
               <p>
                 {t(
                   !settings
                     ? 'ai_loading_settings'
-                    : !settings.enabled
+                    : readiness === 'disabled'
                       ? 'ai_error_disabled'
-                      : 'ai_error_key',
+                      : readiness === 'missing_key'
+                        ? 'ai_error_key'
+                        : 'ai_error_config',
                 )}
               </p>
             ) : (
               <p>
                 {t(disclosure, {
-                  0: formatAiEndpoint(settings.baseUrl),
-                  1: settings.model,
+                  0: targetInfo.destination,
+                  1: targetInfo.modelLabel,
                 })}
               </p>
             )}

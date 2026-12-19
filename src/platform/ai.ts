@@ -1,25 +1,64 @@
-import type { ClipKind, HistoryItem } from '../generated/contracts';
+import type { ClipKind, HistoryPage } from '../generated/contracts';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { Clip, ClipType } from '../demo/clips';
 
-export type AiProvider = 'openai' | 'ollama';
+export const AI_CLI_PROVIDERS = ['codex', 'claude-code', 'antigravity', 'workbuddy'] as const;
+export type AiCliProvider = (typeof AI_CLI_PROVIDERS)[number];
+
+export const AI_API_PROVIDERS = ['openai', 'ollama'] as const;
+export type AiApiProvider = (typeof AI_API_PROVIDERS)[number];
+
+export type AiProvider = AiCliProvider | AiApiProvider;
+export type AiConnectionMode = 'cli' | 'api';
+
+export const AI_DEFAULT_PROVIDER = AI_CLI_PROVIDERS[0];
+
+export function isCliProvider(provider: AiProvider): provider is AiCliProvider {
+  return AI_CLI_PROVIDERS.some((value) => value === provider);
+}
+
+export function getAiConnectionMode(provider: AiProvider): AiConnectionMode {
+  return isCliProvider(provider) ? 'cli' : 'api';
+}
 
 export interface AiSettingsSnapshot {
   enabled: boolean;
   provider: AiProvider;
   baseUrl: string;
+  cliPath: string;
   model: string;
   hasKey: boolean;
   revision: string;
+}
+
+type RawAiSettingsSnapshot = Omit<AiSettingsSnapshot, 'cliPath'> & {
+  cliPath?: string | null;
+};
+
+export function normalizeAiSettingsSnapshot(raw: RawAiSettingsSnapshot): AiSettingsSnapshot {
+  return {
+    ...raw,
+    cliPath: typeof raw.cliPath === 'string' ? raw.cliPath : '',
+  };
 }
 
 export interface SaveAiSettingsRequest {
   enabled: boolean;
   provider: AiProvider;
   baseUrl: string;
+  cliPath?: string;
   model: string;
   apiKey: string | null;
+}
+
+export interface AiSettingsDraft {
+  enabled: boolean;
+  provider: AiProvider;
+  baseUrl: string;
+  cliPath: string;
+  model: string;
+  apiKey: string;
 }
 
 export interface AiClipRef {
@@ -27,16 +66,18 @@ export interface AiClipRef {
   revision: string;
 }
 
-export type HistoryResult = {
+export type HistoryContentFormat = 'base64' | 'json';
+
+export type HistoryResult = HistoryPage & {
   kind: 'history';
   trash: boolean;
-  total: number;
-  items: HistoryItem[];
   token: string | null;
   filters: {
     kind: ClipKind | null;
     query: string | null;
+    regex: boolean | null;
     field: 'any' | 'content' | 'note' | null;
+    format: HistoryContentFormat | null;
     source: string | null;
     collection: string | null;
     pinned: boolean | null;
@@ -45,13 +86,46 @@ export type HistoryResult = {
   };
 };
 
-export type AiOutput = { kind: 'text'; text: string } | HistoryResult;
+export interface AiQuestion {
+  title: string;
+  options: string[];
+}
+
+// Some models answer with a short Markdown list even when ask_user is available.
+// Only offer choices for a complete question followed exclusively by list items.
+export function listedAiQuestion(text: string): AiQuestion | null {
+  if (text.length > 2048) return null;
+  const [title, ...lines] = text
+    .trim()
+    .split(/\n+/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!title || !/[?？]$/.test(title) || lines.length < 2 || lines.length > 7) return null;
+  const options: string[] = [];
+  for (const line of lines) {
+    const match = /^(?:[-*•]\s+|[1-7A-Ga-g][.)、）]\s*)(.+)$/.exec(line);
+    const option = match?.[1]?.trim();
+    if (!option || option.length > 128 || options.includes(option)) return null;
+    if (!/^(?:other|其他|其它)$/i.test(option)) options.push(option);
+  }
+  return options.length >= 2 && options.length <= 6 ? { title, options } : null;
+}
+
+export interface AiClarification {
+  question: string;
+  answer: string;
+}
+
+type AiText = { kind: 'text'; text: string };
+export type AiPreview = AiText | (HistoryResult & { requestId: string });
+export type AiOutput = AiText | HistoryResult | { kind: 'questions'; questions: AiQuestion[] };
 
 export interface AiGenerateRequest {
   requestId: string;
   revision: string;
   prompt: string;
   clip: AiClipRef | null;
+  clarifications?: AiClarification[];
 }
 
 export interface AttachedClip {
@@ -62,10 +136,27 @@ export interface AttachedClip {
   type: ClipType;
 }
 
-export const AI_DEFAULT_BASE_URLS: Readonly<Record<AiProvider, string>> = {
+export const AI_DEFAULT_BASE_URLS: Readonly<Record<AiApiProvider, string>> = {
   openai: 'https://api.openai.com/v1',
   ollama: 'http://127.0.0.1:11434',
 };
+
+export function getDefaultBaseUrl(provider: AiProvider): string {
+  return isCliProvider(provider) ? '' : AI_DEFAULT_BASE_URLS[provider];
+}
+
+const AI_PROVIDER_LABEL_KEYS: Readonly<Record<AiProvider, string>> = {
+  codex: 'ai_provider_codex',
+  'claude-code': 'ai_provider_claude_code',
+  antigravity: 'ai_provider_antigravity',
+  workbuddy: 'ai_provider_workbuddy',
+  openai: 'ai_provider_openai',
+  ollama: 'ai_provider_ollama',
+};
+
+export function aiProviderLabelKey(provider: AiProvider): string {
+  return AI_PROVIDER_LABEL_KEYS[provider];
+}
 
 export const AI_ERROR_CODES = [
   'disabled',
@@ -84,6 +175,8 @@ export const AI_ERROR_CODES = [
   'truncated',
   'storage',
   'clipboard',
+  'cliNotFound',
+  'cliFailed',
 ] as const;
 
 export type AiErrorCode = (typeof AI_ERROR_CODES)[number];
@@ -128,24 +221,86 @@ export function canReuseSavedKey(
   return normalizeEndpoint(baseUrl) === normalizeEndpoint(snapshot.baseUrl);
 }
 
+export function draftFromAiSettingsSnapshot(snapshot: AiSettingsSnapshot): AiSettingsDraft {
+  const cli = isCliProvider(snapshot.provider);
+  return {
+    enabled: snapshot.enabled,
+    provider: snapshot.provider,
+    baseUrl: cli ? '' : snapshot.baseUrl || getDefaultBaseUrl(snapshot.provider),
+    cliPath: cli ? snapshot.cliPath : '',
+    model: snapshot.model,
+    apiKey: '',
+  };
+}
+
+export function switchAiProviderDraft(
+  current: AiSettingsDraft,
+  next: AiProvider,
+  snapshot: AiSettingsSnapshot | null,
+): AiSettingsDraft {
+  if (next === current.provider) return current;
+  if (snapshot?.provider === next) {
+    return { ...draftFromAiSettingsSnapshot(snapshot), enabled: current.enabled };
+  }
+  return {
+    enabled: current.enabled,
+    provider: next,
+    baseUrl: getDefaultBaseUrl(next),
+    cliPath: '',
+    model: '',
+    apiKey: '',
+  };
+}
+
+export function switchAiConnectionModeDraft(
+  current: AiSettingsDraft,
+  mode: AiConnectionMode,
+  snapshot: AiSettingsSnapshot | null,
+): AiSettingsDraft {
+  if (getAiConnectionMode(current.provider) === mode) return current;
+  const defaultProvider = mode === 'cli' ? AI_DEFAULT_PROVIDER : AI_API_PROVIDERS[0];
+  const next =
+    snapshot && getAiConnectionMode(snapshot.provider) === mode
+      ? snapshot.provider
+      : defaultProvider;
+  return switchAiProviderDraft(current, next, snapshot);
+}
+
 export type AiSettingsRequestResult =
   { ok: true; request: SaveAiSettingsRequest } | { ok: false; code: 'config' | 'key' };
 
 export function buildAiSettingsRequest(
-  input: {
-    enabled: boolean;
-    provider: AiProvider;
-    baseUrl: string;
-    model: string;
-    apiKey: string;
-  },
+  input: AiSettingsDraft,
   snapshot: AiSettingsSnapshot | null,
   mode: 'save' | 'test',
 ): AiSettingsRequestResult {
-  const baseUrl = input.baseUrl.trim();
   const model = input.model.trim();
-  const trimmedKey = input.apiKey.trim();
   const effectiveEnabled = mode === 'test' ? true : input.enabled;
+
+  if (isCliProvider(input.provider)) {
+    const cliPath = input.cliPath.trim();
+    if (
+      /[\x00-\x1f\x7f]/.test(input.cliPath) ||
+      (cliPath && !/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(cliPath)) ||
+      /(^-|\s)/.test(model)
+    ) {
+      return { ok: false, code: 'config' };
+    }
+    return {
+      ok: true,
+      request: {
+        enabled: effectiveEnabled,
+        provider: input.provider,
+        baseUrl: '',
+        cliPath,
+        model,
+        apiKey: null,
+      },
+    };
+  }
+
+  const baseUrl = input.baseUrl.trim();
+  const trimmedKey = input.apiKey.trim();
 
   if (effectiveEnabled && (!baseUrl || !model)) {
     return { ok: false, code: 'config' };
@@ -186,9 +341,50 @@ export function getAiReadiness(
   if (loadError) return 'error';
   if (!snapshot) return 'loading';
   if (!snapshot.enabled) return 'disabled';
+  if (isCliProvider(snapshot.provider)) return 'ready';
   if (!snapshot.baseUrl.trim() || !snapshot.model.trim()) return 'unconfigured';
   if (snapshot.provider === 'openai' && !snapshot.hasKey) return 'missing_key';
   return 'ready';
+}
+
+export interface AiTargetDisplay {
+  primary: string;
+  secondary: string;
+  summary: string;
+  destination: string;
+  modelLabel: string;
+  usesDefaultModel: boolean;
+}
+
+export function describeAiTarget(
+  snapshot: AiSettingsSnapshot,
+  translateFn: (key: string, params?: Record<string, string | number>) => string,
+): AiTargetDisplay {
+  if (isCliProvider(snapshot.provider)) {
+    const providerName = translateFn(aiProviderLabelKey(snapshot.provider));
+    const trimmedModel = snapshot.model.trim();
+    const usesDefaultModel = !trimmedModel;
+    const modelLabel = trimmedModel || translateFn('ai_cli_default_model');
+    return {
+      primary: providerName,
+      secondary: modelLabel,
+      summary: `${providerName} · ${modelLabel}`,
+      destination: translateFn('ai_cli_target_0', { 0: providerName }),
+      modelLabel,
+      usesDefaultModel,
+    };
+  }
+
+  const endpointHost = formatAiEndpoint(snapshot.baseUrl);
+  const trimmedModel = snapshot.model.trim();
+  return {
+    primary: trimmedModel,
+    secondary: endpointHost,
+    summary: [trimmedModel, endpointHost].filter(Boolean).join(' · '),
+    destination: endpointHost || translateFn(aiProviderLabelKey(snapshot.provider)),
+    modelLabel: trimmedModel,
+    usesDefaultModel: false,
+  };
 }
 
 export function clipExcerpt(text: string, maxChars = 68): string {
@@ -242,12 +438,16 @@ async function invokeAi<T>(command: string, args?: Record<string, unknown>): Pro
 }
 
 export const aiClient = {
-  getSettings: () => invokeAi<AiSettingsSnapshot>('ai_settings'),
+  getSettings: () =>
+    invokeAi<RawAiSettingsSnapshot>('ai_settings').then(normalizeAiSettingsSnapshot),
   saveSettings: (request: SaveAiSettingsRequest) =>
-    invokeAi<AiSettingsSnapshot>('save_ai_settings', { request }),
+    invokeAi<RawAiSettingsSnapshot>('save_ai_settings', { request }).then(
+      normalizeAiSettingsSnapshot,
+    ),
   testConnection: (request: SaveAiSettingsRequest) =>
     invokeAi<void>('test_ai_connection', { request }),
   openSettings: () => invokeAi<void>('open_ai_settings'),
+  setPanelOpen: (open: boolean) => invokeAi<void>('set_ai_panel_open', { open }),
   generate: (request: AiGenerateRequest) => invokeAi<AiOutput>('ai_generate', { request }),
   confirmTrash: (token: string) => invokeAi<number>('confirm_ai_trash', { token }),
   cancel: (requestId: string) => invokeAi<void>('cancel_ai', { requestId }),

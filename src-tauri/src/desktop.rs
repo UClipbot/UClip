@@ -1,4 +1,6 @@
 //! Desktop lifetime stays native. UI only supplies settings and transient interaction guards.
+mod ai_panel;
+
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
     Mutex,
@@ -19,6 +21,7 @@ pub struct DesktopState {
     #[cfg(target_os = "linux")]
     portals: Mutex<std::collections::HashMap<Shortcut, crate::wayland_portal::Session>>,
     shortcut_recording: Mutex<Option<ShortcutRecording>>,
+    ai_panel: Mutex<ai_panel::State>,
     pub protected: AtomicBool,
     pub geometry_epoch: AtomicU64,
     pub restoring: AtomicBool,
@@ -568,11 +571,16 @@ pub async fn restore(app: &tauri::AppHandle) -> Result<(), AppError> {
     desktop.restoring.store(false, Ordering::SeqCst);
     result
 }
+#[tauri::command]
+pub(crate) fn set_ai_panel_open(window: tauri::WebviewWindow, open: bool) -> Result<(), AppError> {
+    ai_panel::set_open(window, open)
+}
+
 pub async fn save_placement(app: &tauri::AppHandle) -> Result<(), AppError> {
     let Some(window) = app.get_webview_window("main") else {
         return Ok(());
     };
-    if window.is_minimized().unwrap_or(true) {
+    if window.is_minimized().unwrap_or(true) || window.is_fullscreen().unwrap_or(false) {
         return Ok(());
     }
     let maximized = window.is_maximized().map_err(|_| unavailable())?;
@@ -591,13 +599,16 @@ pub async fn save_placement(app: &tauri::AppHandle) -> Result<(), AppError> {
     } else {
         let p = window.outer_position().map_err(|_| unavailable())?;
         let size = window.inner_size().map_err(|_| unavailable())?;
-        WindowPlacement {
-            x: p.x,
-            y: p.y,
-            width: size.width,
-            height: size.height,
-            maximized: false,
-        }
+        ai_panel::normalize_placement(
+            &window,
+            WindowPlacement {
+                x: p.x,
+                y: p.y,
+                width: size.width,
+                height: size.height,
+                maximized: false,
+            },
+        )
     };
     core.save_window_placement(placement).await
 }
@@ -652,6 +663,7 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
         {
             crate::hover_preview::main_geometry_changed(window);
             let epoch = state.geometry_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            ai_panel::resume_after_restore(window, epoch);
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(350)).await;

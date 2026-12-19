@@ -2,18 +2,30 @@ import { describe, expect, test } from 'vitest';
 import type { Clip } from '../demo/clips';
 import { translate } from '../i18n';
 import {
+  AI_CLI_PROVIDERS,
   AI_DEFAULT_BASE_URLS,
+  AI_DEFAULT_PROVIDER,
   AI_ERROR_CODES,
   aiErrorMessageKey,
+  aiProviderLabelKey,
   buildAiSettingsRequest,
   canReuseSavedKey,
   clipExcerpt,
   createRequestId,
+  describeAiTarget,
+  draftFromAiSettingsSnapshot,
   formatAiEndpoint,
+  getAiConnectionMode,
   getAiReadiness,
+  getDefaultBaseUrl,
   isAttachableClip,
+  isCliProvider,
+  listedAiQuestion,
+  normalizeAiSettingsSnapshot,
   normalizeEndpoint,
   parseAiErrorCode,
+  switchAiConnectionModeDraft,
+  switchAiProviderDraft,
   toAttachedClip,
   type AiSettingsSnapshot,
 } from './ai';
@@ -37,13 +49,26 @@ const savedOpenAi: AiSettingsSnapshot = {
   enabled: true,
   provider: 'openai',
   baseUrl: 'https://api.openai.com/v1',
+  cliPath: '',
   model: 'gpt-4o-mini',
   hasKey: true,
   revision: 'ai-rev-1',
 };
 
+const savedCodex: AiSettingsSnapshot = {
+  enabled: true,
+  provider: 'codex',
+  baseUrl: '',
+  cliPath: '/Users/alice/private/bin/codex',
+  model: '',
+  hasKey: false,
+  revision: 'ai-rev-cli-1',
+};
+
 describe('AI error mapping', () => {
-  test('maps all 16 fixed error codes to translated bilingual messages', () => {
+  test('maps all fixed error codes to translated bilingual messages', () => {
+    expect(AI_ERROR_CODES).toContain('cliNotFound');
+    expect(AI_ERROR_CODES).toContain('cliFailed');
     for (const code of AI_ERROR_CODES) {
       expect(parseAiErrorCode(code)).toBe(code);
       const key = aiErrorMessageKey(code);
@@ -72,7 +97,45 @@ describe('AI error mapping', () => {
   });
 });
 
-describe('endpoint and API key reuse rules', () => {
+describe('provider modes, defaults, and snapshot compatibility', () => {
+  test('defaults to local CLI codex and classifies CLI vs API providers', () => {
+    expect(AI_DEFAULT_PROVIDER).toBe('codex');
+    for (const cli of AI_CLI_PROVIDERS) {
+      expect(isCliProvider(cli)).toBe(true);
+      expect(getAiConnectionMode(cli)).toBe('cli');
+      expect(getDefaultBaseUrl(cli)).toBe('');
+      const labelKey = aiProviderLabelKey(cli);
+      expect(translate('en', labelKey)).not.toBe(labelKey);
+      expect(translate('zh-CN', labelKey)).not.toBe(labelKey);
+    }
+    expect(isCliProvider('openai')).toBe(false);
+    expect(isCliProvider('ollama')).toBe(false);
+    expect(getAiConnectionMode('openai')).toBe('api');
+    expect(getAiConnectionMode('ollama')).toBe('api');
+    expect(getDefaultBaseUrl('openai')).toBe(AI_DEFAULT_BASE_URLS.openai);
+    expect(getDefaultBaseUrl('ollama')).toBe(AI_DEFAULT_BASE_URLS.ollama);
+  });
+
+  test('normalizes legacy snapshots missing cliPath to empty string', () => {
+    const legacy = normalizeAiSettingsSnapshot({
+      enabled: true,
+      provider: 'openai',
+      baseUrl: AI_DEFAULT_BASE_URLS.openai,
+      model: 'gpt-4o-mini',
+      hasKey: true,
+      revision: 'legacy-1',
+    });
+    expect(legacy.cliPath).toBe('');
+
+    const withPath = normalizeAiSettingsSnapshot({
+      ...savedCodex,
+      cliPath: '/opt/bin/codex',
+    });
+    expect(withPath.cliPath).toBe('/opt/bin/codex');
+  });
+});
+
+describe('endpoint, CLI, and API key reuse rules', () => {
   test('normalizes trailing slashes and formats compact host display', () => {
     expect(normalizeEndpoint(' https://api.openai.com/v1/// ')).toBe('https://api.openai.com/v1');
     expect(formatAiEndpoint('https://api.openai.com/v1')).toBe('api.openai.com');
@@ -83,17 +146,63 @@ describe('endpoint and API key reuse rules', () => {
     expect(formatAiEndpoint('not-a-url')).toBe('not-a-url');
   });
 
-  test('reuses saved OpenAI key only for the same endpoint', () => {
+  test('reuses saved OpenAI key only for the same OpenAI endpoint and never for CLI or Ollama', () => {
     expect(canReuseSavedKey(savedOpenAi, 'openai', 'https://api.openai.com/v1/')).toBe(true);
     expect(canReuseSavedKey(savedOpenAi, 'openai', 'https://api.deepseek.com/v1')).toBe(false);
     expect(canReuseSavedKey(savedOpenAi, 'ollama', 'https://api.openai.com/v1')).toBe(false);
+    for (const cli of AI_CLI_PROVIDERS) {
+      expect(canReuseSavedKey(savedOpenAi, cli, 'https://api.openai.com/v1')).toBe(false);
+      expect(canReuseSavedKey(savedCodex, cli, '')).toBe(false);
+    }
     expect(
       canReuseSavedKey({ ...savedOpenAi, hasKey: false }, 'openai', 'https://api.openai.com/v1'),
     ).toBe(false);
     expect(canReuseSavedKey(null, 'openai', 'https://api.openai.com/v1')).toBe(false);
   });
 
-  test('builds save and test requests with strict key semantics', () => {
+  test('CLI accepts optional path and model and never sends API settings', () => {
+    const stale = { ...draftFromAiSettingsSnapshot(savedOpenAi), apiKey: 'sk-must-not-leak' };
+    for (const provider of AI_CLI_PROVIDERS) {
+      const input = { ...stale, provider, cliPath: '  ', model: '  ' };
+      expect(buildAiSettingsRequest(input, savedOpenAi, 'save')).toEqual({
+        ok: true,
+        request: { enabled: true, provider, baseUrl: '', cliPath: '', model: '', apiKey: null },
+      });
+    }
+    const cliPath = 'C:\\Program Files\\Claude Code\\claude.exe';
+    const draft = {
+      ...stale,
+      enabled: false,
+      provider: 'claude-code' as const,
+      cliPath: '  ' + cliPath,
+      model: ' sonnet ',
+    };
+    for (const mode of ['save', 'test'] as const) {
+      expect(buildAiSettingsRequest(draft, savedOpenAi, mode)).toEqual({
+        ok: true,
+        request: {
+          enabled: mode === 'test',
+          provider: draft.provider,
+          baseUrl: '',
+          cliPath,
+          model: 'sonnet',
+          apiKey: null,
+        },
+      });
+    }
+    for (const bad of [
+      { cliPath: '/usr/bin/agy\n--extra' },
+      { cliPath: 'relative/command' },
+      { model: '--flag' },
+    ]) {
+      expect(buildAiSettingsRequest({ ...draft, ...bad }, null, 'test')).toEqual({
+        ok: false,
+        code: 'config',
+      });
+    }
+  });
+
+  test('builds API save and test requests with strict key semantics and no cliPath leak', () => {
     // Disabling AI clears key by sending null even when provider is openai and model is blank.
     expect(
       buildAiSettingsRequest(
@@ -101,6 +210,7 @@ describe('endpoint and API key reuse rules', () => {
           enabled: false,
           provider: 'openai',
           baseUrl: AI_DEFAULT_BASE_URLS.openai,
+          cliPath: '/usr/local/bin/codex',
           model: '',
           apiKey: 'sk-ignored-when-disabled',
         },
@@ -125,6 +235,7 @@ describe('endpoint and API key reuse rules', () => {
           enabled: true,
           provider: 'openai',
           baseUrl: 'https://api.openai.com/v1/',
+          cliPath: '/should/not/be/sent',
           model: 'gpt-4o-mini',
           apiKey: '',
         },
@@ -146,6 +257,7 @@ describe('endpoint and API key reuse rules', () => {
     expect(
       buildAiSettingsRequest(
         {
+          cliPath: '',
           enabled: true,
           provider: 'openai',
           baseUrl: 'https://other.example.com/v1',
@@ -157,10 +269,27 @@ describe('endpoint and API key reuse rules', () => {
       ),
     ).toEqual({ ok: false, code: 'key' });
 
+    // Switching from saved CLI to OpenAI requires entering an API key.
+    expect(
+      buildAiSettingsRequest(
+        {
+          cliPath: '',
+          enabled: true,
+          provider: 'openai',
+          baseUrl: AI_DEFAULT_BASE_URLS.openai,
+          model: 'gpt-4o-mini',
+          apiKey: '',
+        },
+        savedCodex,
+        'save',
+      ),
+    ).toEqual({ ok: false, code: 'key' });
+
     // Providing a new key for a changed endpoint succeeds.
     expect(
       buildAiSettingsRequest(
         {
+          cliPath: '',
           enabled: true,
           provider: 'openai',
           baseUrl: 'https://other.example.com/v1',
@@ -181,13 +310,14 @@ describe('endpoint and API key reuse rules', () => {
       },
     });
 
-    // Ollama never requires or sends an API key, even when testing while disabled.
+    // Ollama never requires or sends an API key or cliPath, even when testing while disabled.
     expect(
       buildAiSettingsRequest(
         {
           enabled: false,
           provider: 'ollama',
           baseUrl: AI_DEFAULT_BASE_URLS.ollama,
+          cliPath: '/opt/codex',
           model: 'qwen3:4b',
           apiKey: 'should-not-send',
         },
@@ -209,6 +339,7 @@ describe('endpoint and API key reuse rules', () => {
     expect(
       buildAiSettingsRequest(
         {
+          cliPath: '',
           enabled: true,
           provider: 'ollama',
           baseUrl: AI_DEFAULT_BASE_URLS.ollama,
@@ -222,8 +353,40 @@ describe('endpoint and API key reuse rules', () => {
   });
 });
 
-describe('readiness, attachment rules, and request IDs', () => {
-  test('computes AI readiness accurately across states', () => {
+describe('connection switching', () => {
+  test('switching discards drafts and only restores the saved provider’s own settings', () => {
+    const api = draftFromAiSettingsSnapshot(savedOpenAi);
+    const cli = switchAiConnectionModeDraft({ ...api, apiKey: 'secret' }, 'cli', savedOpenAi);
+    expect(cli).toEqual({
+      enabled: true,
+      provider: 'codex',
+      baseUrl: '',
+      cliPath: '',
+      model: '',
+      apiKey: '',
+    });
+    const edited = { ...cli, cliPath: '/usr/local/bin/codex', model: 'custom' };
+    const claude = switchAiProviderDraft(edited, 'claude-code', savedOpenAi);
+    expect(claude).toEqual({ ...cli, provider: 'claude-code' });
+    expect(switchAiConnectionModeDraft(edited, 'api', savedOpenAi)).toEqual(api);
+
+    const saved = {
+      ...savedCodex,
+      provider: 'claude-code' as const,
+      cliPath: '/opt/claude',
+      model: 'sonnet',
+    };
+    const original = draftFromAiSettingsSnapshot(saved);
+    const fresh = switchAiConnectionModeDraft(original, 'api', saved);
+    expect(fresh).toEqual({ ...api, model: '' });
+    expect(
+      switchAiConnectionModeDraft({ ...fresh, enabled: false, apiKey: 'secret' }, 'cli', saved),
+    ).toEqual({ ...original, enabled: false });
+  });
+});
+
+describe('readiness, target display, attachment rules, and request IDs', () => {
+  test('computes AI readiness accurately across CLI and API states', () => {
     expect(getAiReadiness(null, false)).toBe('demo');
     expect(getAiReadiness(null, true)).toBe('loading');
     expect(getAiReadiness(null, true, 'ai_error_storage')).toBe('error');
@@ -237,6 +400,7 @@ describe('readiness, attachment rules, and request IDs', () => {
           enabled: true,
           provider: 'ollama',
           baseUrl: AI_DEFAULT_BASE_URLS.ollama,
+          cliPath: '',
           model: 'qwen3:4b',
           hasKey: false,
           revision: 'ai-rev-2',
@@ -244,6 +408,38 @@ describe('readiness, attachment rules, and request IDs', () => {
         true,
       ),
     ).toBe('ready');
+
+    for (const provider of AI_CLI_PROVIDERS) {
+      const cli = { ...savedCodex, provider, cliPath: '' };
+      expect(getAiReadiness({ ...cli, enabled: false }, true)).toBe('disabled');
+      expect(getAiReadiness(cli, true)).toBe('ready');
+    }
+  });
+
+  test('CLI disclosures show the provider and model without paths or stale URLs', () => {
+    for (const locale of ['en', 'zh-CN'] as const) {
+      const tr = (key: string, params?: Record<string, string | number>) =>
+        translate(locale, key, params);
+      const target = describeAiTarget({ ...savedCodex, baseUrl: 'https://stale.example.com' }, tr);
+      expect(target.summary).toBe('Codex · ' + tr('ai_cli_default_model'));
+      expect(target.usesDefaultModel).toBe(true);
+      expect(JSON.stringify(target)).not.toMatch(/private|stale/);
+      for (const key of [
+        'transform_disclosure',
+        'redact_disclosure',
+        'image_disclosure',
+        'guide_disclosure',
+      ]) {
+        expect(tr(key, { 0: target.destination, 1: target.modelLabel })).toContain('Codex');
+      }
+      const custom = describeAiTarget(
+        { ...savedCodex, provider: 'claude-code', model: 'sonnet' },
+        tr,
+      );
+      expect(custom.summary).toBe('Claude Code · sonnet');
+      expect(custom.usesDefaultModel).toBe(false);
+      expect(describeAiTarget(savedOpenAi, tr).summary).toBe('gpt-4o-mini · api.openai.com');
+    }
   });
 
   test('allows attaching only a single non-deleted text clip', () => {
@@ -277,5 +473,31 @@ describe('readiness, attachment rules, and request IDs', () => {
     const second = createRequestId();
     expect(first).not.toBe(second);
     expect(first).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+  });
+});
+
+describe('listedAiQuestion', () => {
+  test('offers only the actual choices for short, complete lists', () => {
+    expect(listedAiQuestion('选哪一种？\n\n1. 表格\n2. 列表\n3. 其他')).toEqual({
+      title: '选哪一种？',
+      options: ['表格', '列表'],
+    });
+    expect(listedAiQuestion('Which one?\r\n- Red\r\n- Blue\r\n- Other')?.options).toEqual([
+      'Red',
+      'Blue',
+    ]);
+    expect(listedAiQuestion('选一个？\nA、现在\nB、明天')?.options).toEqual(['现在', '明天']);
+  });
+  test('keeps ordinary answers, incomplete questions and ambiguous lists as text', () => {
+    for (const text of [
+      '购物清单\n1. 鸡蛋\n2. 牛奶',
+      '什么时候？',
+      '这是什么？\n以下是两个例子\n- A\n- B',
+      '选哪个？\n- A\n- A',
+      '选择？\n- 1\n- 其他',
+      '选哪个？\n- A\n- B\n结束。',
+      '选哪个？\n- A\n- B\n- C\n- D\n- E\n- F\n- G',
+    ])
+      expect(listedAiQuestion(text)).toBeNull();
   });
 });

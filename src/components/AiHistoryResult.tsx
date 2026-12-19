@@ -6,17 +6,18 @@ import { useClipDetail } from '../platform/useClipDetail';
 import { Icon } from './Icon';
 import './aiHistory.css';
 
-function filterSummary(f: HistoryResult['filters']) {
-  const contains =
-    f.field === 'content'
-      ? 'ai_content_contains'
-      : f.field === 'note'
-        ? 'ai_note_contains'
-        : 'ai_contains';
+export function formatAiHistoryFilters(f: HistoryResult['filters']) {
+  const queryKey = {
+    content: f.regex ? 'ai_content_matches_regex' : 'ai_content_contains',
+    note: f.regex ? 'ai_note_matches_regex' : 'ai_note_contains',
+    any: f.regex ? 'ai_matches_regex' : 'ai_contains',
+  } as const;
   return [
     !f.collection && t('all_history'),
     f.kind && t(f.kind === 'files' ? 'file' : f.kind),
-    f.query && t(contains, { 0: f.query }),
+    f.format === 'base64' && t('ai_format_base64'),
+    f.format === 'json' && t('ai_format_json'),
+    f.query && t(queryKey[f.field ?? 'any'], { 0: f.query }),
     f.source && t('ai_source', { 0: f.source }),
     f.collection && t('ai_collection', { 0: f.collection }),
     f.from && t('ai_from', { 0: f.from }),
@@ -27,57 +28,22 @@ function filterSummary(f: HistoryResult['filters']) {
     .join(' · ');
 }
 
-function ItemDetail({ item }: { item: HistoryItem }) {
-  const { detail, detailError } = useClipDetail(true, item.id, { expectedRevision: item.revision });
-  if (detailError) return <div role="alert">{t(detailError)}</div>;
-  if (!detail) return <div role="status">…</div>;
-  return (
-    <div className="ai-match-detail">
-      {item.note && (
-        <div>
-          {t('note')} · {item.note}
-        </div>
-      )}
-      {detail.imageDataUrl ? <img alt={t('image')} src={detail.imageDataUrl} /> : detail.text}
-    </div>
-  );
-}
-
-export function AiHistoryResult({
+export function AiHistoryHeader({
   result,
+  total,
+  busy,
+  message,
   dismiss,
 }: {
   result: HistoryResult;
+  total: number;
+  busy?: boolean;
+  message?: string;
   dismiss: () => void;
 }) {
-  const { total, items, token, trash, filters } = result;
-  const [expanded, setExpanded] = useState<string>();
-  const [message, setMessage] = useState('');
-  const [busy, setBusy] = useState(false);
-  const sent = useRef(false);
-  async function confirm() {
-    if (!token || sent.current) return;
-    sent.current = true;
-    setBusy(true);
-    try {
-      const count = await aiClient.confirmTrash(token);
-      setMessage(t('ai_trashed', { 0: count }));
-    } catch (error) {
-      setMessage(
-        t(
-          error === 'changed'
-            ? 'ai_preview_changed'
-            : error === 'limit'
-              ? 'ai_trash_full'
-              : 'ai_trash_failed',
-        ),
-      );
-    } finally {
-      setBusy(false);
-    }
-  }
+  const { trash, token, filters } = result;
   return (
-    <section className="ai-matches" aria-label={t('ai_local_results')}>
+    <>
       <div className="ai-matches-title">
         <Icon name={trash ? 'trash' : 'search'} size={15} />
         <strong role="status">
@@ -89,34 +55,122 @@ export function AiHistoryResult({
           disabled={busy}
           onClick={dismiss}
           aria-label={t('ai_result_dismiss')}
+          title={t('ai_result_dismiss')}
         >
           <Icon name="close" size={14} />
         </button>
       </div>
+      {!message && <div className="ai-match-filters">{formatAiHistoryFilters(filters)}</div>}
+    </>
+  );
+}
+
+function ItemDetail({ item }: { item: HistoryItem }) {
+  const { detail, detailError } = useClipDetail(true, item.id, { expectedRevision: item.revision });
+  if (detailError)
+    return (
+      <div className="ai-match-error" role="alert">
+        {t(detailError)}
+      </div>
+    );
+  if (!detail)
+    return (
+      <div className="ai-match-loading" role="status">
+        …
+      </div>
+    );
+  return (
+    <div className="ai-match-detail">
+      {item.note && (
+        <div className="ai-match-detail-note">
+          {t('note')} · {item.note}
+        </div>
+      )}
+      {detail.imageDataUrl ? <img alt={t('image')} src={detail.imageDataUrl} /> : detail.text}
+    </div>
+  );
+}
+
+export function AiHistoryResult({
+  result,
+  dismiss,
+  expanded,
+  onExpand,
+  onTrashConfirmed,
+  onTrashFailed,
+}: {
+  result: HistoryResult;
+  dismiss: () => void;
+  expanded?: string;
+  onExpand: (id?: string) => void;
+  onTrashConfirmed: (count: number) => void;
+  onTrashFailed: (message: string) => void;
+}) {
+  const { total, items, token, trash, filters } = result;
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const sent = useRef(false);
+
+  async function confirm() {
+    if (!token || sent.current) return;
+    sent.current = true;
+    setBusy(true);
+    try {
+      const count = await aiClient.confirmTrash(token);
+      onTrashConfirmed(count);
+    } catch (error) {
+      const failure = t(
+        error === 'changed'
+          ? 'ai_preview_changed'
+          : error === 'limit'
+            ? 'ai_trash_full'
+            : 'ai_trash_failed',
+      );
+      setMessage(failure);
+      onTrashFailed(failure);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section
+      className="ai-matches"
+      aria-label={t('ai_local_results')}
+      data-testid="ai-history-panel"
+    >
+      <AiHistoryHeader
+        result={result}
+        total={total}
+        busy={busy}
+        message={message}
+        dismiss={dismiss}
+      />
       {!message && (
         <>
-          <div className="ai-match-filters">{filterSummary(filters)}</div>
           {total > items.length && (
-            <p role="status">
+            <p className="ai-match-notice" role="status">
               {t(trash ? 'ai_narrow_trash' : 'ai_first_matches', { 0: items.length })}
             </p>
           )}
-          {items.length > 0 && (
+          {items.length > 0 ? (
             <div className="ai-match-list">
               {items.map((item) => {
                 const kind = item.kind === 'files' ? 'file' : item.kind;
                 const open = expanded === item.id;
                 const showNote = !!item.note && !!filters.query && filters.field !== 'content';
                 return (
-                  <div key={item.id}>
+                  <div className="ai-match-item" key={item.id}>
                     <button
                       className="ai-match"
                       type="button"
                       aria-expanded={open}
-                      onClick={() => setExpanded(open ? undefined : item.id)}
+                      onClick={() => onExpand(open ? undefined : item.id)}
                     >
-                      <Icon name={kind} size={15} />
-                      <span>
+                      <span className={`row-type-badge row-type-badge--${kind}`}>
+                        <Icon name={kind} size={13} />
+                      </span>
+                      <span className="ai-match-content">
                         <span>
                           {(!showNote && item.matchPreview) ||
                             (kind === 'image'
@@ -135,12 +189,17 @@ export function AiHistoryResult({
                           · {formatTimestamp(Number(item.capturedAt))}
                         </small>
                       </span>
-                      <Icon name="chevron" size={13} />
+                      <Icon name="chevron" size={13} className="ai-match-chevron" />
                     </button>
                     {open && <ItemDetail item={item} />}
                   </div>
                 );
               })}
+            </div>
+          ) : (
+            <div className="ai-match-empty">
+              <Icon name={trash ? 'trash' : 'search'} size={22} />
+              <span>{t('no_matching_records')}</span>
             </div>
           )}
           {trash && token && (
