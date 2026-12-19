@@ -1030,6 +1030,7 @@ pub async fn pin_quick_paste_image(
     token: String,
     slot: usize,
     search: Option<u32>,
+    keep_open: Option<bool>,
 ) -> Result<(), AppError> {
     let app = window.app_handle();
     let core = app
@@ -1040,7 +1041,7 @@ pub async fn pin_quick_paste_image(
         .clone();
     let (id, revision, active) = {
         let _transition = TRANSITION.lock().await;
-        if !window.is_focused().unwrap_or(false) {
+        if !desktop::is_active(&window).unwrap_or(false) {
             return Err(target_lost());
         }
         let state = app.state::<QuickPasteState>();
@@ -1065,40 +1066,33 @@ pub async fn pin_quick_paste_image(
         .and_then(crate::pinned_image::PinnedImageData::try_from);
 
     let _transition = TRANSITION.lock().await;
-    if !active.load(Ordering::Acquire) || !window.is_focused().unwrap_or(false) {
+    if !active.load(Ordering::Acquire) || !desktop::is_active(&window).unwrap_or(false) {
         let _ = close_locked(app, &token);
         return Err(target_lost());
     }
-    let image = match image {
-        Ok(image) => image,
-        Err(error) => {
-            if let Ok(mut sessions) = app.state::<QuickPasteState>().session.lock() {
-                if let Some(session) = sessions.as_mut().filter(|s| s.view.token == token) {
-                    session.executing = false;
-                    session.view.error = Some(error.clone());
-                }
-            }
-            notify(app);
-            return Err(error);
-        }
+    let keep_open = keep_open.unwrap_or(false);
+    let result = match image {
+        Ok(image) => crate::pinned_image::open(&window, image, !keep_open).await,
+        Err(error) => Err(error),
     };
-
-    match crate::pinned_image::open(&window, image).await {
-        Ok(()) => {
-            close_locked(app, &token)?;
-            Ok(())
-        }
-        Err(error) => {
-            if let Ok(mut sessions) = app.state::<QuickPasteState>().session.lock() {
-                if let Some(session) = sessions.as_mut().filter(|s| s.view.token == token) {
-                    session.executing = false;
-                    session.view.error = Some(error.clone());
-                }
-            }
-            notify(app);
-            Err(error)
+    if result.is_ok() && !keep_open {
+        return close_locked(app, &token);
+    }
+    {
+        let state = app.state::<QuickPasteState>();
+        let mut sessions = state.session.lock().map_err(|_| unavailable())?;
+        if let Some(session) = sessions.as_mut().filter(|s| s.view.token == token) {
+            session.executing = false;
+            session.view.error = result.as_ref().err().cloned();
         }
     }
+    // A real blur during open was deferred while the session was executing.
+    if !active.load(Ordering::Acquire) {
+        close_locked(app, &token)?;
+    } else {
+        notify(app);
+    }
+    result
 }
 
 #[tauri::command]

@@ -69,6 +69,7 @@ pub fn open(
     image: PinnedImageData,
     placement: PinPlacement,
     labels: PinLabels,
+    activate: bool,
 ) -> Result<(), AppError> {
     let img_w = image.width;
     let img_h = image.height;
@@ -439,7 +440,10 @@ pub fn open(
     WINDOWS.with(|map| {
         map.borrow_mut().insert(id, window.clone());
     });
+    window.set_focus_on_map(activate);
     window.show_all();
-    window.present();
+    if activate {
+        window.present();
+    }
     Ok(())
 }

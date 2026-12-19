@@ -5,6 +5,7 @@ mod contracts;
 mod desktop;
 pub mod extensions;
 mod history;
+mod image_insights;
 mod keyboard;
 mod replica;
 mod service;
@@ -17,6 +18,7 @@ pub use history::{
     HistoryMatchField, QuickPasteSlot, MAX_HISTORY_ITEMS, MAX_HISTORY_ITEMS_PER_TAB,
     MAX_IMAGE_PIXELS, MAX_TEXT_BYTES,
 };
+pub use image_insights::{ImageCriteria, ImageInsight};
 pub use keyboard::*;
 pub use replica::{
     replica_paste_time_ceiling, validate_replica_paste_order, FileReplacement, FileTicket,

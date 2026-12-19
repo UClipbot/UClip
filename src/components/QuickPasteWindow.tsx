@@ -759,7 +759,14 @@ export function QuickPasteWindow() {
               role="menuitem"
               onClick={() => {
                 if (canActivateSlot(view, menu.slot)) {
-                  void act(view, () => pinQuickPasteImage(menu.token, menu.slot, menu.request));
+                  void act(view, () =>
+                    pinQuickPasteImage(menu.token, menu.slot, menu.request, true),
+                  ).then(() =>
+                    requestAnimationFrame(() => {
+                      if (current.current?.token === menu.token && document.hasFocus())
+                        menu.anchor.focus({ preventScroll: true });
+                    }),
+                  );
                 }
               }}
             >

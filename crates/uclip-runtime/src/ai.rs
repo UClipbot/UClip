@@ -1,7 +1,11 @@
-//! Opt-in, stateless text generation. The model may request a local history tool.
+//! Opt-in, stateless text and image requests. Only text planning can request history tools.
 mod cli;
+mod models;
 mod tools;
+mod vision;
+pub use models::{codex_models, ModelChoice, ModelOptions};
 pub use tools::{Filters, Question, Reply};
+pub use vision::ImageScan;
 
 use std::{
     fmt,
@@ -52,6 +56,8 @@ pub enum AiError {
     Key,
     Changed,
     Clip,
+    Vision,
+    ScanChanged,
     Limit,
     Busy,
     Cancelled,
@@ -99,6 +105,18 @@ pub struct Clarification {
     pub answer: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImageQuery {
+    Object,
+    Text,
+}
+
+pub enum AssistantInput {
+    Text(String),
+    Image(uclip_core::ClipPayload),
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AiSettings {
@@ -106,6 +124,8 @@ pub struct AiSettings {
     pub provider: AiProvider,
     pub base_url: String,
     pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     pub cli_path: String,
     pub has_key: bool,
     pub revision: String,
@@ -120,6 +140,7 @@ pub struct AiConfig {
     pub base_url: String,
     #[serde(default)]
     pub model: String,
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub cli_path: String,
     #[serde(default)]
@@ -133,6 +154,7 @@ impl fmt::Debug for AiConfig {
             .field("provider", &self.provider)
             .field("base_url", &self.base_url)
             .field("model", &self.model)
+            .field("reasoning_effort", &self.reasoning_effort)
             .field("cli_path", &self.cli_path)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .finish()
@@ -156,6 +178,8 @@ struct PersistedAiConfig {
     base_url: String,
     #[serde(default)]
     model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
     #[serde(default)]
     cli_path: String,
 }
@@ -167,6 +191,7 @@ impl Default for PersistedAiConfig {
             provider: AiProvider::Codex,
             base_url: String::new(),
             model: String::new(),
+            reasoning_effort: None,
             cli_path: String::new(),
         }
     }
@@ -193,6 +218,7 @@ impl ServiceState {
             provider: self.config.provider,
             base_url: self.config.base_url.clone(),
             model: self.config.model.clone(),
+            reasoning_effort: self.config.reasoning_effort.clone(),
             cli_path: self.config.cli_path.clone(),
             has_key: self.api_key.is_some(),
             revision: self.revision.clone(),
@@ -262,7 +288,7 @@ impl HttpProvider {
 struct HttpTarget {
     provider: HttpProvider,
     endpoint: Url,
-    model: String,
+    options: ModelOptions,
     api_key: Option<Zeroizing<String>>,
 }
 
@@ -271,7 +297,7 @@ enum PreparedTarget {
     Cli {
         provider: AiProvider,
         cli_path: String,
-        model: String,
+        options: ModelOptions,
     },
 }
 
@@ -281,18 +307,37 @@ impl PersistedAiConfig {
         provider: AiProvider,
         base_url: &str,
         model: &str,
+        reasoning_effort: Option<&str>,
         cli_path: &str,
     ) -> Result<Self, AiError> {
+        let options = ModelOptions::validated(provider, model, reasoning_effort, enabled)?;
         Ok(Self {
             enabled,
             provider,
             base_url: normalize_base_url(provider, base_url)?,
-            model: normalize_model(provider, model, enabled)?,
+            model: options.model,
+            reasoning_effort: options.reasoning_effort,
             cli_path: normalize_cli_path(provider, cli_path)?,
         })
     }
 
-    fn target(&self, api_key: Option<Zeroizing<String>>) -> Result<PreparedTarget, AiError> {
+    fn target(
+        &self,
+        api_key: Option<Zeroizing<String>>,
+        selection: Option<ModelOptions>,
+    ) -> Result<PreparedTarget, AiError> {
+        let options = match selection {
+            Some(value) => ModelOptions::validated(
+                self.provider,
+                &value.model,
+                value.reasoning_effort.as_deref(),
+                true,
+            )?,
+            None => ModelOptions {
+                model: self.model.clone(),
+                reasoning_effort: self.reasoning_effort.clone(),
+            },
+        };
         if let Some(provider) = HttpProvider::from_provider(self.provider) {
             if provider == HttpProvider::Openai && api_key.is_none() {
                 return Err(AiError::Key);
@@ -300,14 +345,14 @@ impl PersistedAiConfig {
             Ok(PreparedTarget::Http(HttpTarget {
                 provider,
                 endpoint: build_endpoint_url(provider, &self.base_url)?,
-                model: self.model.clone(),
+                options,
                 api_key,
             }))
         } else {
             Ok(PreparedTarget::Cli {
                 provider: self.provider,
                 cli_path: self.cli_path.clone(),
-                model: self.model.clone(),
+                options,
             })
         }
     }
@@ -320,6 +365,7 @@ impl AiConfig {
             self.provider,
             &self.base_url,
             &self.model,
+            self.reasoning_effort.as_deref(),
             &self.cli_path,
         )
     }
@@ -382,7 +428,7 @@ impl AiService {
             request.api_key.as_deref(),
             &lock_unpoisoned(&self.state),
         )?;
-        let target = config.target(api_key)?;
+        let target = config.target(api_key, None)?;
         // API connection tests also check that the server accepts our tool schema.
         let mode = if config.provider.is_cli() {
             ChatMode::PlainText
@@ -394,6 +440,7 @@ impl AiService {
                 &target,
                 &build_test_messages(),
                 mode,
+                &[],
                 self.limits.test_timeout,
             )
             .await?;
@@ -421,6 +468,7 @@ impl AiService {
         revision: &str,
         prompt: &str,
         clarifications: &[Clarification],
+        selection: Option<ModelOptions>,
     ) -> Result<(PreparedTarget, oneshot::Receiver<CancelReason>), AiError> {
         let state = lock_unpoisoned(&self.state);
         if !state.config.enabled {
@@ -429,7 +477,7 @@ impl AiService {
         if revision != state.revision {
             return Err(AiError::Changed);
         }
-        let target = state.config.target(state.api_key.clone())?;
+        let target = state.config.target(state.api_key.clone(), selection)?;
         validate_request_id(&request_id)?;
         if prompt.trim().is_empty() || prompt.contains('\0') {
             return Err(AiError::Config);
@@ -459,13 +507,14 @@ impl AiService {
         revision: String,
         prompt: String,
         clarifications: Vec<Clarification>,
+        selection: Option<ModelOptions>,
         run: impl FnOnce(PreparedTarget, String, Vec<Clarification>) -> F,
     ) -> Result<T, AiError>
     where
         F: std::future::Future<Output = Result<T, AiError>>,
     {
         let (target, cancel_rx) =
-            self.reserve_generation(request_id, &revision, &prompt, &clarifications)?;
+            self.reserve_generation(request_id, &revision, &prompt, &clarifications, selection)?;
         let _guard = ActiveGuard {
             active: &self.active,
         };
@@ -510,13 +559,48 @@ impl AiService {
         clarifications: Vec<Clarification>,
         attachment: impl std::future::Future<Output = Result<Option<String>, AiError>>,
     ) -> Result<Reply, AiError> {
+        self.generate_with_options(request_id, revision, prompt, clarifications, None, async {
+            Ok(attachment.await?.map(AssistantInput::Text))
+        })
+        .await
+    }
+
+    /// A panel selection is scoped to this request. The saved provider, endpoint,
+    /// credentials and revision always come from the same locked settings snapshot.
+    pub async fn generate_with_options(
+        &self,
+        request_id: String,
+        revision: String,
+        prompt: String,
+        clarifications: Vec<Clarification>,
+        selection: Option<ModelOptions>,
+        attachment: impl std::future::Future<Output = Result<Option<AssistantInput>, AiError>>,
+    ) -> Result<Reply, AiError> {
         self.run_reserved(
             request_id,
             revision,
             prompt,
             clarifications,
+            selection,
             |target, prompt, clarifications| async move {
-                let text = attachment.await?;
+                let text = match attachment.await? {
+                    Some(AssistantInput::Image(image)) => {
+                        let image = vision::encode(image, vision::ATTACHMENT_EDGE).await?;
+                        let mut messages = build_generate_messages(&prompt, None, &clarifications);
+                        messages[0].content = vision::ATTACHMENT_PROMPT.into();
+                        return self
+                            .execute_target(
+                                &target,
+                                &messages,
+                                ChatMode::PlainText,
+                                &[image],
+                                self.limits.request_timeout,
+                            )
+                            .await;
+                    }
+                    Some(AssistantInput::Text(text)) => Some(text),
+                    None => None,
+                };
                 if text
                     .as_ref()
                     .is_some_and(|source| source.len() > MAX_TEXT_BYTES)
@@ -528,6 +612,7 @@ impl AiService {
                     &target,
                     &messages,
                     ChatMode::WithTools,
+                    &[],
                     self.limits.request_timeout,
                 )
                 .await
@@ -549,6 +634,7 @@ impl AiService {
             revision,
             prompt,
             Vec::new(),
+            None,
             |target, prompt, _| async move {
                 let text = attachment.await?;
                 if text.len() > MAX_TEXT_BYTES {
@@ -560,6 +646,7 @@ impl AiService {
                         &target,
                         &messages,
                         ChatMode::PlainText,
+                        &[],
                         self.limits.request_timeout,
                     )
                     .await?;
@@ -577,16 +664,21 @@ impl AiService {
         target: &PreparedTarget,
         messages: &[ChatMessage],
         mode: ChatMode,
+        images: &[Vec<u8>],
         timeout: Duration,
     ) -> Result<Reply, AiError> {
-        match target {
+        let input = ChatInput {
+            messages,
+            mode,
+            images,
+        };
+        let result = match target {
             PreparedTarget::Http(http_target) => {
                 let client = self.http_client()?;
                 execute_http_request(
                     client,
                     http_target,
-                    messages,
-                    mode,
+                    input,
                     timeout,
                     self.limits.max_response_bytes,
                 )
@@ -595,19 +687,24 @@ impl AiService {
             PreparedTarget::Cli {
                 provider,
                 cli_path,
-                model,
+                options,
             } => {
                 cli::execute(
                     *provider,
                     cli_path,
-                    model,
-                    messages,
-                    mode,
+                    options,
+                    input,
                     timeout,
                     self.limits.max_response_bytes,
                 )
                 .await
             }
+        };
+        match result {
+            Err(AiError::Response | AiError::CliFailed) if !images.is_empty() => {
+                Err(AiError::Vision)
+            }
+            other => other,
         }
     }
 
@@ -678,6 +775,7 @@ fn load_persisted_state(dir: &Path) -> Option<ServiceState> {
             persisted.provider,
             &persisted.base_url,
             &persisted.model,
+            persisted.reasoning_effort.as_deref(),
             &persisted.cli_path,
         )
         .ok()?,
@@ -899,10 +997,20 @@ struct ChatMessage {
     content: String,
 }
 
+struct ChatInput<'a> {
+    messages: &'a [ChatMessage],
+    mode: ChatMode,
+    images: &'a [Vec<u8>],
+}
+
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
-    messages: &'a [ChatMessage],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think: Option<Value>,
+    messages: Value,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Value>,
@@ -977,14 +1085,57 @@ fn build_transform_messages(prompt: &str, text: &str) -> Vec<ChatMessage> {
 async fn execute_http_request(
     client: &Client,
     target: &HttpTarget,
-    messages: &[ChatMessage],
-    mode: ChatMode,
+    input: ChatInput<'_>,
     timeout: Duration,
     max_response_bytes: usize,
 ) -> Result<Reply, AiError> {
-    let payload = ChatRequest {
-        model: &target.model,
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let ChatInput {
         messages,
+        mode,
+        images,
+    } = input;
+    let mut body = serde_json::to_value(messages).map_err(|_| AiError::Config)?;
+    if !images.is_empty() {
+        // Clarifications follow the original user message. Attach pixels only once.
+        let user = &mut body[1];
+        match target.provider {
+            HttpProvider::Openai => {
+                let mut parts = vec![serde_json::json!({"type":"text","text":user["content"]})];
+                for image in images {
+                    let mut url = String::from("data:image/png;base64,");
+                    STANDARD.encode_string(image, &mut url);
+                    parts.push(serde_json::json!({"type":"image_url","image_url":{"url":url}}));
+                }
+                user["content"] = Value::Array(parts);
+            }
+            HttpProvider::Ollama => {
+                user["images"] = Value::Array(
+                    images
+                        .iter()
+                        .map(|image| Value::String(STANDARD.encode(image)))
+                        .collect(),
+                );
+            }
+        }
+    }
+    let effort = target.options.reasoning_effort.as_deref();
+    let (reasoning_effort, think) = match target.provider {
+        HttpProvider::Openai => (effort, None),
+        HttpProvider::Ollama => (
+            None,
+            effort.map(|level| match level {
+                "none" => Value::Bool(false),
+                "on" => Value::Bool(true),
+                _ => Value::String(level.to_owned()),
+            }),
+        ),
+    };
+    let payload = ChatRequest {
+        model: &target.options.model,
+        reasoning_effort,
+        think,
+        messages: body,
         stream: false,
         tools: match mode {
             ChatMode::WithTools => Some(tools::definitions()),

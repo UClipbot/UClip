@@ -3,6 +3,7 @@ fn main() {
         tauri_build::AppManifest::new().commands(&[
             "bootstrap",
             "ai_settings",
+            "ai_codex_models",
             "save_ai_settings",
             "test_ai_connection",
             "open_ai_settings",
@@ -12,6 +13,9 @@ fn main() {
             "update_translation_settings",
             "translate_button",
             "ai_generate",
+            "ai_scan_images",
+            "image_insight",
+            "clear_image_insight",
             "cancel_ai",
             "confirm_ai_trash",
             "copy_ai_result",

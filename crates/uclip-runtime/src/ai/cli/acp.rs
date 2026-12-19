@@ -1,6 +1,7 @@
 //! A single Agent Client Protocol turn over stdio. We offer no filesystem,
 //! terminal or MCP capabilities, and decline permission requests.
-use super::AiError;
+use super::{AiError, ModelOptions};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::path::Path;
 use tokio::{
@@ -91,17 +92,18 @@ impl Session {
     }
 }
 
-fn model_selector(session: &Value) -> Option<&Value> {
+fn selector<'a>(session: &'a Value, category: &str) -> Option<&'a Value> {
     session["configOptions"].as_array()?.iter().find(|option| {
-        option["type"] == "select" && (option["category"] == "model" || option["id"] == "model")
+        option["type"] == "select" && (option["category"] == category || option["id"] == category)
     })
 }
 
 pub(super) async fn prompt(
     child: &mut Child,
     cwd: &Path,
-    model: &str,
+    options: &ModelOptions,
     input: &str,
+    images: &[Vec<u8>],
     limit: usize,
 ) -> Result<String, AiError> {
     let mut client = Session {
@@ -128,6 +130,9 @@ pub(super) async fn prompt(
     if info["protocolVersion"] != 1 {
         return Err(AiError::Response);
     }
+    if !images.is_empty() && info["agentCapabilities"]["promptCapabilities"]["image"] != true {
+        return Err(AiError::Vision);
+    }
     let session = client
         .call(
             "session/new",
@@ -138,32 +143,55 @@ pub(super) async fn prompt(
         .as_str()
         .filter(|id| !id.is_empty())
         .ok_or(AiError::Response)?;
-    if !model.is_empty() {
-        if let Some(option) = model_selector(&session) {
-            if option["currentValue"] != model {
-                let updated = client
-                    .call(
-                        "session/set_config_option",
-                        json!({
-                            "sessionId":id,"configId":option["id"],"value":model
-                        }),
-                    )
-                    .await?;
-                if model_selector(&updated).is_none_or(|o| o["currentValue"] != model) {
-                    return Err(AiError::Config);
-                }
+    // Changing the model may change the available thought levels.
+    let mut config = &session;
+    let mut updated;
+    for (category, value) in [
+        (
+            "model",
+            Some(options.model.as_str()).filter(|s| !s.is_empty()),
+        ),
+        ("thought_level", options.reasoning_effort.as_deref()),
+    ] {
+        let Some(value) = value else { continue };
+        let Some(option) = selector(config, category) else {
+            if category != "model" {
+                return Err(AiError::Config);
             }
-        } else if session["models"]["currentModelId"] != model {
-            client
-                .call("session/set_model", json!({"sessionId":id,"modelId":model}))
-                .await?;
+            if session["models"]["currentModelId"] != value {
+                client
+                    .call("session/set_model", json!({"sessionId":id,"modelId":value}))
+                    .await?;
+            }
+            continue;
+        };
+        if option["currentValue"] == value {
+            continue;
+        }
+        updated = client
+            .call(
+                "session/set_config_option",
+                json!({
+                    "sessionId":id,"configId":option["id"],"value":value
+                }),
+            )
+            .await?;
+        config = &updated;
+        if selector(config, category).is_none_or(|o| o["currentValue"] != value) {
+            return Err(AiError::Config);
         }
     }
+    let mut prompt = vec![json!({"type":"text","text":input})];
+    prompt.extend(images.iter().map(|image| {
+        json!({
+            "type":"image","mimeType":"image/png","data":STANDARD.encode(image)
+        })
+    }));
     let result = client
         .call(
             "session/prompt",
             json!({
-                "sessionId":id,"prompt":[{"type":"text","text":input}]
+                "sessionId":id,"prompt":prompt
             }),
         )
         .await?;

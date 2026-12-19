@@ -83,7 +83,11 @@ def main():
 
     def request(method, path, payload=None):
         data = None if payload is None else json.dumps(payload).encode()
-        req = urllib.request.Request(base + path, data=data, method=method, headers={'Content-Type': 'application/json'})
+        # Keep tauri-driver for launch and capability negotiation. Its proxy can
+        # reset the connection during long AI runs. Use the established WebKit
+        # session directly so a failed click never has to be replayed.
+        endpoint = f'http://127.0.0.1:{native_port}' if args.ai_only and path.startswith('/session/') else base
+        req = urllib.request.Request(endpoint + path, data=data, method=method, headers={'Content-Type': 'application/json'})
         # The native driver can reset a connection during window switches. Only
         # reads and selecting the same handle are safe to replay.
         repeatable = method == 'GET' or (method == 'POST' and path.endswith('/window'))
@@ -107,6 +111,14 @@ def main():
         # Existing fixtures address Chinese labels explicitly; do not depend on host language.
         env['LANGUAGE'] = 'zh_CN:zh'
         env['LC_ALL'] = 'zh_CN.UTF-8'
+        if args.ai_only:
+            cache = Path(directory, 'codex')
+            cache.mkdir()
+            env['CODEX_HOME'] = str(cache)
+            (cache / 'models_cache.json').write_text(json.dumps({'models': [
+                dict(slug='fixture-model', visibility='list',
+                     supported_reasoning_levels=[dict(effort='low'), dict(effort='high')]),
+            ]}))
         for name, suffix in [('XDG_DATA_HOME', 'data'), ('XDG_CONFIG_HOME', 'config'), ('XDG_CACHE_HOME', 'cache')]:
             env[name] = str(Path(directory, suffix))
         autostart_failure = args.desktop_defaults_only and env.get('UCLIP_FIXTURE_AUTOSTART_FAILURE') == '1'

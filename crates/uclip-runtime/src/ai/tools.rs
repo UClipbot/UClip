@@ -39,6 +39,27 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Filters {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    visual: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    image_text: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    has_text: Option<bool>,
+    // Only the local classifier may narrow a result set to particular image IDs.
+    #[serde(skip)]
+    matches: Option<std::sync::Arc<HashSet<String>>>,
     #[serde(default, deserialize_with = "present")]
     query: Option<String>,
     #[serde(default, deserialize_with = "present")]
@@ -95,6 +116,9 @@ pub(super) fn definitions() -> Value {
         "before": {"type":"string","description":"Exclusive capture date YYYY-MM-DD (local)."}
     });
     let mut search = literal.clone();
+    search["visual"] = json!({"type":"string","description":"Object or scene depicted in images. Use a short noun like ruler, preserving the user's language. Omit for metadata-only searches. UClip asks before sending images."});
+    search["has_text"] = json!({"type":"boolean","enum":[true],"description":"Use true to find images with any readable writing, even without a specific phrase."});
+    search["image_text"] = json!({"type":"string","description":"Exact text to find inside images, without surrounding quotes. Do not use query for text inside images."});
     search["query"]["description"] = json!("Case-insensitive literal substring by default. For a pattern set regex to true. Omit unused filters, never send null.");
     search["regex"] = json!({"type":"boolean","description":"Only with query. Use true for a Rust regular expression, e.g. to match email addresses or alternatives. No lookaround or backreferences."});
     search["format"] = json!({"type":"string","enum":["base64","json"],"description":"Check the entire text clip locally for likely Base64 (including URL-safe, wrapped or data URLs) or a JSON object or array. Omit query unless an additional match is required."});
@@ -156,12 +180,21 @@ fn parse_object_args<T: for<'de> Deserialize<'de>>(arguments: &Value) -> Result<
 
 fn parse_filters(arguments: &Value) -> Result<Filters, AiError> {
     let filters: Filters = parse_object_args(arguments)?;
+    if filters.has_text == Some(false) {
+        return Err(AiError::Response);
+    }
     if (filters.field.is_some() || filters.regex.is_some()) && filters.query.is_none() {
         return Err(AiError::Response);
     }
-    for term in [&filters.query, &filters.source, &filters.collection]
-        .into_iter()
-        .flatten()
+    for term in [
+        &filters.query,
+        &filters.source,
+        &filters.collection,
+        &filters.visual,
+        &filters.image_text,
+    ]
+    .into_iter()
+    .flatten()
     {
         if term.trim().is_empty() || term.len() > 1024 || term.contains('\0') {
             return Err(AiError::Response);
@@ -244,7 +277,16 @@ pub(super) fn parse_call(calls: &Value) -> Result<Reply, AiError> {
     let function = &call["function"];
     match function["name"].as_str() {
         Some("search_history") => {
-            let filters = parse_filters(&function["arguments"])?;
+            let mut filters = parse_filters(&function["arguments"])?;
+            if filters.is_visual() {
+                if filters.kind.is_some_and(|kind| kind != ClipKind::Image)
+                    || filters.format.is_some()
+                    || (filters.query.is_some() && filters.field != Some(HistoryMatchField::Note))
+                {
+                    return Err(AiError::Response);
+                }
+                filters.kind = Some(ClipKind::Image);
+            }
             if filters.regex == Some(true) {
                 let query = filters.query.as_deref().ok_or(AiError::Response)?;
                 history_pattern(query, false).map_err(|_| AiError::Response)?;
@@ -253,7 +295,8 @@ pub(super) fn parse_call(calls: &Value) -> Result<Reply, AiError> {
         }
         Some("trash_history") => {
             let mut filters = parse_filters(&function["arguments"])?;
-            if filters.regex.is_some()
+            if filters.is_visual()
+                || filters.regex.is_some()
                 || filters.format.is_some()
                 || filters.pinned == Some(true)
                 || (filters.query.is_none()
@@ -277,6 +320,37 @@ pub(super) fn parse_call(calls: &Value) -> Result<Reply, AiError> {
 }
 
 impl Filters {
+    pub(super) fn image_query(query: super::ImageQuery, term: &str) -> Result<Self, AiError> {
+        if term.len() > 1024 {
+            return Err(AiError::Limit);
+        }
+        let field = match query {
+            super::ImageQuery::Object => "visual",
+            super::ImageQuery::Text if term.is_empty() => {
+                return parse_filters(&json!({"kind":"image", "has_text":true}));
+            }
+            super::ImageQuery::Text => "image_text",
+        };
+        parse_filters(&json!({"kind":"image", (field):term}))
+    }
+
+    pub fn is_visual(&self) -> bool {
+        self.visual.is_some() || self.image_text.is_some() || self.has_text.is_some()
+    }
+
+    pub(super) fn image_terms(&self) -> (Option<&str>, Option<&str>) {
+        (self.visual.as_deref(), self.image_text.as_deref())
+    }
+
+    pub(super) fn image_criteria(&self) -> uclip_core::ImageCriteria {
+        let (object, writing) = self.image_terms();
+        uclip_core::ImageCriteria::new(object, writing, self.has_text == Some(true))
+    }
+
+    pub(super) fn add_matches(&mut self, ids: HashSet<String>) {
+        std::sync::Arc::make_mut(self.matches.get_or_insert_with(Default::default)).extend(ids);
+    }
+
     pub fn history_filter(&self) -> Result<HistoryFilter, AiError> {
         let regex = self.regex.unwrap_or(false);
         let midnight = |value: &str| {
@@ -299,6 +373,7 @@ impl Filters {
             return Err(AiError::Response);
         }
         Ok(HistoryFilter {
+            ids: self.matches.clone(),
             query: self.query.clone().unwrap_or_default(),
             regex,
             field: self.field.unwrap_or_default(),
@@ -319,6 +394,46 @@ mod tests {
 
     fn call(name: &str, args: Value) -> Result<Reply, AiError> {
         parse_call(&json!([{"function":{"name":name,"arguments":args}}]))
+    }
+
+    #[test]
+    fn visual_search_is_image_only_and_never_authorizes_deletion() {
+        let Reply::Search(filters) = call(
+            "search_history",
+            json!({"visual":"尺子","image_text":"cm","source":"Firefox"}),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let local = filters.history_filter().unwrap();
+        assert_eq!(local.kind, Some(ClipKind::Image));
+        assert_eq!(local.source.as_deref(), Some("Firefox"));
+        assert!(local.query.is_empty());
+        for bad in [
+            json!({"has_text":false}),
+            json!({"visual":null}),
+            json!({"visual":"  "}),
+            json!({"image_text":""}),
+            json!({"visual":"ruler","kind":"text"}),
+            json!({"visual":"ruler","query":"x"}),
+            json!({"image_text":"15","format":"json"}),
+            json!({"matches":["forged"]}),
+        ] {
+            assert_eq!(call("search_history", bad), Err(AiError::Response));
+        }
+        assert!(
+            matches!(call("search_history", json!({"has_text":true})),Ok(Reply::Search(f)) if f.is_visual())
+        );
+        assert_eq!(
+            call("trash_history", json!({"has_text":true})),
+            Err(AiError::Response)
+        );
+        for key in ["visual", "image_text"] {
+            assert_eq!(
+                call("trash_history", json!({"kind":"image",(key):"ruler"})),
+                Err(AiError::Response)
+            );
+        }
     }
 
     #[test]

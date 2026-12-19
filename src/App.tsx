@@ -2036,7 +2036,11 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         );
       const target = event.target;
       const inAiPanel = target instanceof Node && !!aiPanelRef.current?.contains(target);
-      const inAiEditable = inAiPanel && target instanceof HTMLTextAreaElement;
+      const inAiEditable =
+        inAiPanel &&
+        (target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLInputElement ||
+          target instanceof HTMLSelectElement);
       if (
         is('settings') &&
         !modal &&
@@ -3243,6 +3247,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                     )}
                   {appearance.native && !menuClip.deleted && menuClip.type === 'image' && (
                     <button
+                      data-testid="pin-image"
                       role="menuitem"
                       disabled={!ready}
                       onClick={() =>

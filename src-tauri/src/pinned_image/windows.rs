@@ -37,8 +37,8 @@ use windows::{
                 SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu, UpdateLayeredWindow,
                 CS_HREDRAW, CS_VREDRAW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
                 HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, IDC_ARROW, MF_STRING,
-                SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD,
-                TPM_RIGHTBUTTON, ULW_ALPHA, WINDOWPOS, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
+                SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, SW_SHOWNOACTIVATE, TPM_NONOTIFY,
+                TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WINDOWPOS, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
                 WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
                 WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
                 WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCMBUTTONDOWN, WM_NCMOUSELEAVE,
@@ -131,6 +131,7 @@ pub fn open(
     image: PinnedImageData,
     placement: PinPlacement,
     labels: PinLabels,
+    activate: bool,
 ) -> Result<(), AppError> {
     let instance = ensure_class_registered()?;
     let scale = placement.scale_factor;
@@ -188,8 +189,12 @@ pub fn open(
     }
 
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        if activate {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
     }
     Ok(())
 }

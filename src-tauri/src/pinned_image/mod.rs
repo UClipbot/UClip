@@ -524,7 +524,13 @@ pub fn resample_premultiplied_bgra(
     }
 }
 
-pub async fn open(window: &WebviewWindow, image: PinnedImageData) -> Result<(), AppError> {
+// Menu actions leave the source window active. A Quick Paste shortcut hands
+// keyboard focus to the pin as its panel closes.
+pub async fn open(
+    window: &WebviewWindow,
+    image: PinnedImageData,
+    activate: bool,
+) -> Result<(), AppError> {
     let app = window.app_handle();
     let pointer = app
         .cursor_position()
@@ -556,13 +562,13 @@ pub async fn open(window: &WebviewWindow, image: PinnedImageData) -> Result<(), 
             cascade,
         );
         #[cfg(target_os = "linux")]
-        let result = linux::open(&handle, id, image, placement, labels);
+        let result = linux::open(&handle, id, image, placement, labels, activate);
         #[cfg(target_os = "windows")]
-        let result = windows::open(&handle, id, image, placement, labels);
+        let result = windows::open(&handle, id, image, placement, labels, activate);
         #[cfg(target_os = "macos")]
         let result = {
             let _ = (pointer, monitor);
-            macos::open(&handle, id, image, cascade, labels)
+            macos::open(&handle, id, image, cascade, labels, activate)
         };
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         let result = {

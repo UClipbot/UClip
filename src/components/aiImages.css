@@ -1,0 +1,48 @@
+.ai-scan {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  padding: 9px 10px;
+  margin-top: 6px;
+  border: 1px solid var(--selected-border);
+  border-radius: 9px;
+  background: var(--selected);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.ai-scan p {
+  margin: 0;
+  color: var(--muted);
+}
+.ai-scan .ai-result-actions {
+  margin: 0;
+}
+.ai-attachment-thumbnail {
+  width: 32px;
+  height: 26px;
+  flex: none;
+  object-fit: contain;
+  border-radius: 4px;
+}
+.ai-image-note summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.ai-image-note p {
+  overflow-wrap: anywhere;
+}
+.ai-image-note[open] .clip-note-card-body {
+  margin: 8px 0;
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.ai-toolbar select.ai-chip,
+.ai-scan select.ai-chip {
+  appearance: auto;
+  cursor: pointer;
+  padding: 2px 5px;
+  min-width: 0;
+  max-width: 100%;
+}

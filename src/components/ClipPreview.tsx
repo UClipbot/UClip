@@ -3,6 +3,7 @@ import { MAX_REMOTE_FILE_BYTES } from '../generated/contracts';
 import { useEffect, useRef } from 'react';
 import { Icon } from './Icon';
 import { ImagePreview } from './ImagePreview';
+import { ImageInsightPanel } from './AiImages';
 import { collectionNames, typeNames, type Clip } from '../demo/clips';
 import { RemoteFileButton } from './RemoteFileButton';
 import type { RemoteFilePanelState } from '../platform/useRemoteFileTransfer';
@@ -139,6 +140,7 @@ export function ClipPreview({
               pinTarget={clip.native && !clip.deleted ? { id: clip.id } : undefined}
             />
             <p className="record-context">{clip.size}</p>
+            {clip.native && !clip.deleted && <ImageInsightPanel key={clip.id} id={clip.id} />}
           </>
         ) : (
           <pre className={`full-content ${clip.language ? 'code-content' : ''}`}>

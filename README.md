@@ -46,7 +46,7 @@ UClip captures what you copy into a local SQLite library so you can search, orga
 ### Keyboard-first desktop workflow
 - **Searchable Quick Paste**: Open the compact Quick Paste panel, show search on demand, or press <kbd>1</kbd>–<kbd>9</kbd> to paste recent items immediately.
 - **Focus-free hover previews**: Hover over an item for 1.5 seconds to inspect text, images, or file paths and timestamps in a separate, resizable floating window without losing focus. Click to keep reading, or press <kbd>Esc</kbd> to dismiss.
-- **Pin images to desktop**: Pin images from full preview, hover preview, or Quick Paste as floating desktop reference windows.
+- **Pin images to desktop**. Right-click an image in history, full preview, hover preview, or Quick Paste to keep it on top. Focus stays in the current window.
 - **Refined desktop integration**: Customizable global and window shortcuts, system tray access, always-on-top and pin-on-blur modes, launch at login, light/dark themes, and optional system title bars on macOS and Linux.
 - **Bilingual UI**: Simplified Chinese and English, following your system language by default (**Settings → Appearance → Language**).
 
@@ -126,12 +126,22 @@ Connection tests use sample text only. Select **Enable AI assistant** and save t
 
 Click the robot beside Search in the bottom toolbar to expand the window to the right. UClip adjusts its position near the screen edge and retracts the extra width when you close the assistant. Press **Enter** to send or **Shift+Enter** for a new line. Your prompts and replies stay visible on the right while the assistant is open. The list on the left shows local matches or a preview of records to move to Trash. Press **Esc** to return to your previous search.
 
+Choose a model and thinking level above the prompt. These choices last until you close the assistant. Save defaults in **Settings → AI**. You can keep browsing the previous results while waiting for a reply. They stay visible if you cancel or the request fails. Changing the prompt, model, or thinking level makes a pending Trash preview read-only. Run the query again to confirm deletion.
+
 - **Answer follow-up questions.** Try “Rewrite this text and let me pick the tone first.” When the assistant uses `ask_user`, choose an option or select **Other** to write your own answer. For open questions, type directly. Choose **Submit answers** to continue or **Skip** to end the follow-up. Submitting sends the original request, the attached text and the questions and answers for this task. A new prompt starts independently.
 - **Process text.** Select a text record, click **Attach selected text**, then ask for a translation. The service receives your prompt and the full attached text. A temporary preview appears at the top of the list on the left. The original stays unchanged. Copy the answer or choose **Save as new record** to add it to your history with your normal sync settings.
 - **Find records.** Try “Find images copied from Firefox yesterday,” “Find Base64-encoded clips” or “Find notes containing an email address.” UClip checks for likely Base64 text and JSON objects or arrays locally. For other patterns the model can write a regular expression to match text, file paths or notes. Combine these searches with type, source app, collection, pinned state and local dates. Matches stay on your device. Use the same row menus, multi-selection and keyboard shortcuts as in the main list. Pinning, editing or deleting records refreshes the results locally.
 - **Move matches to Trash.** Try “Delete text records containing ‘temporary’.” Keywords match text or file paths by default. You can also specify notes alone or both content and notes. Review the filters and items before confirming. Each batch can contain up to 100 unpinned records. Submit again if history changes or the five-minute preview expires.
 
-Normal capture and search do not call a model. Check that you trust the configured service before sending prompts or attaching text.
+#### Ask about an image or search by content
+
+Choose a model that accepts images. Select one image, click **Attach image**, then choose **Read text** or type a question. Submitting sends your question and the attached image to the model.
+
+- Use **Find objects** with `ruler` to find a drawing of a ruler. Use **Find image text** with `ruler` to find that word in a screenshot. Leave the latter blank and press Enter to find images containing any readable text. Both start locally without sending the keyword. To combine filters, try “Find images of rulers copied from Firefox yesterday” in **Ask AI**. The model receives your question to choose the filters.
+- Local matches appear immediately. You can skip the remaining images or choose how many to check. Confirmation sends the search terms and images to the model in batches. UClip scales down large images and keeps notes from completed batches if you cancel.
+- UClip saves descriptions, object tags and visible text on this device for each image checked during a search. Future searches match whole tags or text fragments, ignoring case. Press **Space** on an image to view or clear **AI image notes**. These notes stay separate from your own notes and are excluded from sync.
+
+Normal capture and search do not call a model. Check that you trust the configured service before sending prompts, attaching content or confirming an image scan.
 
 ### Translation
 

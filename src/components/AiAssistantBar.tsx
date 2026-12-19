@@ -4,6 +4,7 @@ import { t } from '../i18n';
 import {
   aiClient,
   aiErrorMessageKey,
+  aiModelOptions,
   createRequestId,
   describeAiTarget,
   getAiReadiness,
@@ -11,19 +12,24 @@ import {
   parseAiErrorCode,
   toAttachedClip,
   type AiClarification,
+  type AiModelOptions,
   type AiPreview,
   type AiQuestion,
   type AiSettingsSnapshot,
   type AttachedClip,
   type HistoryResult,
+  type ImageSearch,
+  type ScanOffer,
 } from '../platform/ai';
 import { AiHistoryResult, formatAiHistoryFilters } from './AiHistoryResult';
 import { AiQuestions } from './AiQuestions';
+import { AiModelControls } from './AiModelControls';
+import { ImageScanOffer } from './AiImages';
 import { Icon } from './Icon';
 
 // Keep only a summary of previous tool calls. Only the active preview needs the items and token.
 type Reply =
-  | { kind: 'pending' }
+  | { kind: 'pending'; progress?: string }
   | { kind: 'text'; text: string }
   | {
       kind: 'questions';
@@ -33,12 +39,19 @@ type Reply =
       originalText?: string;
     }
   | { kind: 'skipped'; questions: AiQuestion[] }
-  | { kind: 'error'; key: string }
-  | { kind: 'history'; total: number; filters: HistoryResult['filters']; feedback?: string };
+  | { kind: 'error'; key: string; checked?: number }
+  | {
+      kind: 'history';
+      total: number;
+      filters: HistoryResult['filters'];
+      feedback?: string;
+      scan?: ScanOffer;
+    };
 
 interface AiTurn {
   id: string;
   prompt: string;
+  options: AiModelOptions;
   clarifications: AiClarification[];
   attachedClip: AttachedClip | null;
   reply: Reply;
@@ -75,6 +88,11 @@ const QUICK_PROMPTS = [
   { id: 'summarize', labelKey: 'ai_quick_summarize', promptKey: 'ai_prompt_summarize' },
   { id: 'polish', labelKey: 'ai_quick_polish', promptKey: 'ai_prompt_polish' },
 ] as const;
+const IMAGE_PROMPTS = [
+  { id: 'read', labelKey: 'ai_quick_read', promptKey: 'ai_prompt_read' },
+  { id: 'translate', labelKey: 'ai_quick_translate', promptKey: 'ai_prompt_image_translate' },
+  { id: 'describe', labelKey: 'ai_quick_describe', promptKey: 'ai_prompt_describe' },
+] as const;
 
 export interface AiAssistantBarProps {
   settings: AiSettingsSnapshot;
@@ -104,6 +122,8 @@ export default function AiAssistantBar({
   onNotify,
 }: AiAssistantBarProps) {
   const [prompt, setPrompt] = useState('');
+  const [imageSearch, setImageSearch] = useState<ImageSearch | ''>('');
+  const [selection, setSelection] = useState(() => aiModelOptions(settings));
   const [attachedClip, setAttachedClip] = useState<AttachedClip | null>(null);
   const [expandedId, setExpandedId] = useState<string>();
   const [turns, setTurns] = useState<AiTurn[]>([]);
@@ -113,6 +133,7 @@ export default function AiAssistantBar({
   const generating = latest?.reply.kind === 'pending';
   const awaitingAnswers = latest?.reply.kind === 'questions';
   const history = preview?.kind === 'history' ? preview : null;
+  const searchId = history && !history.trash ? history.requestId : undefined;
   const attachableClip = selectedClip && toAttachedClip(selectedClip);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -121,7 +142,9 @@ export default function AiAssistantBar({
   const composingRef = useRef(false);
   const mountedRef = useRef(true);
   // The desktop also holds the last completed reply for copy or Trash approval.
-  const active = useRef<{ id: string; pending: boolean; retry?: AiTurn } | null>(null);
+  const active = useRef<{ id: string; pending: boolean; retry?: AiTurn; checked?: number } | null>(
+    null,
+  );
   const settingsRevision = useRef(settings.revision);
 
   function releaseRequest() {
@@ -130,10 +153,20 @@ export default function AiAssistantBar({
     if (request) void aiClient.cancel(request.id).catch(() => {});
   }
 
+  // Paging follows the visible search, even across a pending or cancelled turn.
+  useEffect(() => {
+    if (!searchId) return;
+    return () => {
+      void aiClient.cancel(searchId).catch(() => {});
+    };
+  }, [searchId]);
+
   useEffect(() => {
     if (settingsRevision.current === settings.revision) return;
     settingsRevision.current = settings.revision;
     releaseRequest();
+    setSelection(aiModelOptions(settings));
+    setImageSearch('');
     setTurns([]);
     setAttachedClip(null);
     onPreviewChange(null);
@@ -185,10 +218,15 @@ export default function AiAssistantBar({
     };
   }, [turns]);
 
+  const targetSettings = { ...settings, ...aiModelOptions(selection) };
   const readiness = getAiReadiness(settings, true);
+  const localOnly = !!imageSearch && readiness === 'missing_key';
   const canSubmit =
-    readiness === 'ready' && !generating && !awaitingAnswers && prompt.trim().length > 0;
-  const target = describeAiTarget(settings, t);
+    (localOnly || (readiness === 'ready' && getAiReadiness(targetSettings, true) === 'ready')) &&
+    !generating &&
+    !awaitingAnswers &&
+    (imageSearch === 'text' || prompt.trim().length > 0);
+  const target = describeAiTarget(targetSettings, t);
   const attachableDiffers = !!(
     attachedClip &&
     attachableClip &&
@@ -207,20 +245,22 @@ export default function AiAssistantBar({
 
   function applyQuickPrompt(promptKey: string) {
     if (generating) return;
-    if (history?.token) dismissHistory();
+    revokeApproval();
     setPrompt(t(promptKey));
     focusInputEnd();
   }
 
   function attachCurrentClip() {
     if (generating || !attachableClip) return;
+    revokeApproval();
+    setImageSearch('');
     setAttachedClip(attachableClip);
     focusInputEnd();
   }
 
   function removeAttachedClip() {
     if (generating) return;
-    if (history?.token) dismissHistory();
+    revokeApproval();
     setAttachedClip(null);
     focusInputEnd();
   }
@@ -230,12 +270,31 @@ export default function AiAssistantBar({
   }
 
   function finishHistory(message?: string, keepPreview = false) {
-    if (!latest || latest.reply.kind !== 'history') return;
-    if (message) finishTurn(latest.id, { ...latest.reply, feedback: message });
-    if (keepPreview || active.current?.id !== latest.id) return;
-    releaseRequest();
+    if (!history) return;
+    if (message && latest?.id === history.requestId && latest.reply.kind === 'history')
+      finishTurn(latest.id, { ...latest.reply, feedback: message });
+    // A late confirmation can update its turn, but cannot dismiss a newer preview.
+    if (keepPreview || (message && active.current?.id !== history.requestId)) return;
+    if (active.current?.id === history.requestId) releaseRequest();
     onPreviewChange(null);
     if (document.activeElement !== inputRef.current) focusInputEnd();
+  }
+
+  function revokeApproval() {
+    if (latest?.reply.kind === 'history' && latest.reply.scan) {
+      if (active.current?.id === latest.id) releaseRequest();
+      finishTurn(latest.id, {
+        ...latest.reply,
+        scan: undefined,
+        feedback: t('ai_scan_stopped', { 0: latest.reply.total }),
+      });
+    }
+    if (!history?.token) return;
+    if (active.current?.id === history.requestId) releaseRequest();
+    if (latest?.reply.kind === 'history' && !latest.reply.feedback)
+      finishHistory(t('ai_trash_cancelled'), true);
+    // Keep the rows in place, but editing the prompt permanently revokes approval.
+    onPreviewChange({ ...history, token: null });
   }
 
   function dismissHistory() {
@@ -252,7 +311,7 @@ export default function AiAssistantBar({
       const restored: AiTurn = { ...retry, id, reply: { ...retry.reply, error: key } };
       setTurns((current) => current.map((turn) => (turn.id === id ? restored : turn)));
     } else {
-      finishTurn(id, { kind: 'error', key });
+      finishTurn(id, { kind: 'error', key, checked: request.checked });
       focusInputEnd();
     }
   }
@@ -270,8 +329,50 @@ export default function AiAssistantBar({
     focusInputEnd();
   }
 
+  function showHistory(id: string, output: HistoryResult) {
+    const { filters, total, scan } = output;
+    active.current = output.trash || scan ? { id, pending: false } : null;
+    finishTurn(id, { kind: 'history', filters, total, scan });
+    // Waiting for permission to check uncached images is not a new result.
+    if (scan && !total) return;
+    setExpandedId(undefined);
+    onPreviewChange({ ...output, requestId: scan?.token ?? id });
+  }
+
+  async function scanImages(count: number) {
+    if (
+      latest?.reply.kind !== 'history' ||
+      !latest.reply.scan ||
+      active.current?.id !== latest.id ||
+      active.current.pending
+    )
+      return;
+    const { token } = latest.reply.scan;
+    const id = createRequestId();
+    const pending = (done: number) => ({
+      kind: 'pending' as const,
+      progress: t('ai_scan_progress', { 0: done, 1: count }),
+    });
+    active.current = { id, pending: true };
+    setTurns((current) => [...current.slice(0, -1), { ...latest, id, reply: pending(0) }]);
+    try {
+      const result = await aiClient.scanImages(id, token, count, (done) => {
+        if (active.current?.id === id && active.current.pending) {
+          active.current.checked = done;
+          finishTurn(id, pending(done));
+        }
+      });
+      if (active.current?.id === id && settingsRevision.current === settings.revision)
+        showHistory(id, result);
+    } catch (failure) {
+      if (active.current?.id !== id) return;
+      failRequest(aiErrorMessageKey(failure));
+      setPrompt(latest.prompt);
+    }
+  }
+
   async function handleSubmit(answers?: string[]) {
-    if (active.current?.pending || readiness !== 'ready') return;
+    if (active.current?.pending || (!localOnly && readiness !== 'ready')) return;
     const id = createRequestId();
     let retry: AiTurn | undefined;
     let question = prompt.trim();
@@ -290,36 +391,43 @@ export default function AiAssistantBar({
       ];
       retry = { ...latest, reply: { ...latest.reply, initialAnswers: answers } };
     } else if (!canSubmit) return;
+    const options = retry?.options ?? aiModelOptions(selection);
+    revokeApproval();
     releaseRequest();
     active.current = { id, pending: true, retry };
-    onPreviewChange(null);
-    setExpandedId(undefined);
     if (!answers) setPrompt('');
     setTurns((current) => [
       ...(answers ? current.slice(0, -1) : current),
-      { id, prompt: question, clarifications, attachedClip, reply: { kind: 'pending' } },
+      { id, prompt: question, options, clarifications, attachedClip, reply: { kind: 'pending' } },
     ]);
     focusInputEnd();
     try {
       const output = await aiClient.generate({
         requestId: id,
         revision: settings.revision,
+        options,
         prompt: question,
         clarifications,
-        clip: attachedClip ? { id: attachedClip.id, revision: attachedClip.revision } : null,
+        clip: attachedClip
+          ? {
+              id: attachedClip.id,
+              revision: attachedClip.revision,
+              kind: attachedClip.type === 'image' ? 'image' : 'text',
+            }
+          : null,
+        imageSearch: imageSearch || undefined,
       });
       if (active.current?.id !== id || settingsRevision.current !== settings.revision) return;
       active.current = { id, pending: false };
       if (output.kind === 'history') {
-        finishTurn(id, { kind: 'history', filters: output.filters, total: output.total });
-        onPreviewChange({ ...output, requestId: id });
+        showHistory(id, output);
       } else if (output.kind === 'text') {
         const question = listedAiQuestion(output.text);
         if (question) {
           finishTurn(id, { kind: 'questions', questions: [question], originalText: output.text });
         } else {
           finishTurn(id, output);
-          if (attachedClip) onPreviewChange(output);
+          onPreviewChange(attachedClip ? output : null);
         }
       } else {
         finishTurn(id, output);
@@ -469,7 +577,10 @@ export default function AiAssistantBar({
             const cancelled = reply.kind === 'error' && reply.key === 'ai_error_cancelled';
             return (
               <div className="ai-turn" key={turn.id}>
-                <UserMessage text={turn.prompt} clip={turn.attachedClip} />
+                <UserMessage
+                  text={turn.prompt || t('ai_image_any_text')}
+                  clip={turn.attachedClip}
+                />
                 {turn.clarifications.map(({ question, answer }, index) => (
                   <Fragment key={index}>
                     <div className="ai-message ai-message--assistant" data-role="assistant">
@@ -485,7 +596,10 @@ export default function AiAssistantBar({
                     role={cancelled ? 'status' : 'alert'}
                     data-testid={isLatest ? 'ai-error' : undefined}
                   >
-                    <span>{t(reply.key)}</span>
+                    <span>
+                      {t(reply.key)}
+                      {reply.checked ? ' ' + t('ai_scan_saved', { 0: reply.checked }) : ''}
+                    </span>
                   </div>
                 ) : (
                   <div
@@ -526,7 +640,7 @@ export default function AiAssistantBar({
                     {reply.kind === 'pending' && (
                       <div className="ai-status-line" role="status">
                         <span className="ai-spinner" aria-hidden="true" />
-                        <span>{t('ai_generating')}</span>
+                        <span>{reply.progress ?? t('ai_generating')}</span>
                       </div>
                     )}
                     {reply.kind === 'history' && (
@@ -534,13 +648,31 @@ export default function AiAssistantBar({
                         <div className="ai-message-text">
                           {reply.feedback ||
                             t(
-                              currentHistory?.token ? 'ai_trash_preview' : 'ai_local_results_count',
+                              reply.scan
+                                ? 'ai_scan_hits'
+                                : currentHistory?.token
+                                  ? 'ai_trash_preview'
+                                  : 'ai_local_results_count',
                               { 0: reply.total },
                             )}
                         </div>
                         <div className="ai-summary-filters">
                           {formatAiHistoryFilters(reply.filters)}
                         </div>
+                        {isLatest && reply.scan && readiness !== 'ready' && (
+                          <span className="ai-field-hint">
+                            {t('ai_scan_local_only', { 0: reply.scan.remaining })}
+                          </span>
+                        )}
+                        {isLatest && reply.scan && readiness === 'ready' && (
+                          <ImageScanOffer
+                            key={reply.scan.token}
+                            offer={reply.scan}
+                            destination={target.summary}
+                            onConfirm={(count) => void scanImages(count)}
+                            onSkip={revokeApproval}
+                          />
+                        )}
                       </>
                     )}
                     {reply.kind === 'text' && (
@@ -603,7 +735,15 @@ export default function AiAssistantBar({
       <div className="ai-composer" hidden={awaitingAnswers}>
         {attachedClip && (
           <div className="ai-attached-clip" data-testid="ai-attached-clip">
-            <Icon name="paperclip" size={12} />
+            {attachedClip.thumbnail ? (
+              <img
+                className="ai-attachment-thumbnail"
+                src={attachedClip.thumbnail}
+                alt={t('image')}
+              />
+            ) : (
+              <Icon name="paperclip" size={12} />
+            )}
             <span className="ai-attached-tag">{t('ai_attached_label')}</span>
             <span className="ai-attached-excerpt" title={attachedClip.excerpt}>
               {attachedClip.excerpt}
@@ -625,9 +765,10 @@ export default function AiAssistantBar({
         <div className="ai-toolbar">
           {attachedClip ? (
             <div className="ai-quick-chips" role="group" aria-label={t('ai_assistant')}>
-              {QUICK_PROMPTS.map((item) => (
+              {(attachedClip.type === 'image' ? IMAGE_PROMPTS : QUICK_PROMPTS).map((item) => (
                 <button
                   key={item.id}
+                  data-testid={`ai-quick-${item.id}`}
                   type="button"
                   className="ai-chip"
                   disabled={generating}
@@ -638,7 +779,22 @@ export default function AiAssistantBar({
               ))}
             </div>
           ) : (
-            <span className="ai-field-hint">{t('ai_prompt_scope')}</span>
+            <select
+              id="ai-search-mode"
+              className="ai-chip"
+              aria-label={t('ai_search_mode')}
+              value={imageSearch}
+              disabled={generating}
+              onChange={(event) => {
+                revokeApproval();
+                setImageSearch(event.target.value as ImageSearch | '');
+                focusInputEnd();
+              }}
+            >
+              <option value="">{t('ai_ask')}</option>
+              <option value="object">{t('ai_search_object')}</option>
+              <option value="text">{t('ai_search_writing')}</option>
+            </select>
           )}
           {!attachedClip ? (
             <button
@@ -650,7 +806,9 @@ export default function AiAssistantBar({
               onClick={attachCurrentClip}
             >
               <Icon name="paperclip" size={12} />
-              <span>{t('ai_attach_selected')}</span>
+              <span>
+                {t(attachableClip?.type === 'image' ? 'ai_attach_image' : 'ai_attach_selected')}
+              </span>
             </button>
           ) : attachableDiffers ? (
             <button
@@ -667,6 +825,20 @@ export default function AiAssistantBar({
           ) : null}
         </div>
 
+        {readiness === 'ready' && (
+          <AiModelControls
+            key={settings.revision}
+            compact
+            provider={settings.provider}
+            savedModel={settings.model}
+            value={selection}
+            disabled={generating}
+            onChange={(next) => {
+              revokeApproval();
+              setSelection(next);
+            }}
+          />
+        )}
         <div className={`ai-input-box ${generating ? 'is-busy' : ''}`}>
           <label className="sr-only" htmlFor="ai-prompt-input">
             {t('ai_prompt_label')}
@@ -679,10 +851,16 @@ export default function AiAssistantBar({
             spellCheck={false}
             value={prompt}
             readOnly={generating}
-            placeholder={t('ai_prompt_placeholder')}
+            placeholder={t(
+              imageSearch === 'object'
+                ? 'ai_search_object_hint'
+                : imageSearch === 'text'
+                  ? 'ai_search_writing_hint'
+                  : 'ai_prompt_placeholder',
+            )}
             aria-label={t('ai_prompt_label')}
             onChange={(event) => {
-              if (history?.token) dismissHistory();
+              revokeApproval();
               setPrompt(event.target.value);
             }}
             onCompositionStart={() => {
@@ -725,9 +903,9 @@ export default function AiAssistantBar({
 
   return (
     <>
-      {history?.trash && latest && (
+      {history?.trash && (
         <AiHistoryResult
-          key={latest.id}
+          key={history.requestId}
           result={history}
           expanded={expandedId}
           onExpand={setExpandedId}

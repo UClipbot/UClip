@@ -15,6 +15,9 @@ export function formatAiHistoryFilters(f: HistoryResult['filters']) {
   return [
     !f.collection && t('all_history'),
     f.kind && t(f.kind === 'files' ? 'file' : f.kind),
+    f.visual && t('ai_image_visual', { 0: f.visual }),
+    f.has_text && !f.image_text && t('ai_image_any_text'),
+    f.image_text && t('ai_image_writing', { 0: f.image_text }),
     f.format === 'base64' && t('ai_format_base64'),
     f.format === 'json' && t('ai_format_json'),
     f.query && t(queryKey[f.field ?? 'any'], { 0: f.query }),

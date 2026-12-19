@@ -23,6 +23,7 @@ import {
   type AiSettingsSnapshot,
 } from '../platform/ai';
 import { Icon } from './Icon';
+import { AiModelControls } from './AiModelControls';
 
 const DEMO_SNAPSHOT: AiSettingsSnapshot = {
   enabled: false,
@@ -117,7 +118,7 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
   if (!active) return null;
 
   const busy = saving || testing;
-  const { enabled, provider, baseUrl, cliPath, model, apiKey } = draft;
+  const { enabled, provider, baseUrl, cliPath, apiKey } = draft;
   const connectionMode = getAiConnectionMode(provider);
   const cliProvider = isCliProvider(provider) ? provider : null;
   const reusesSavedKey = canReuseSavedKey(snapshot, provider, baseUrl);
@@ -369,26 +370,17 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
             </label>
           )}
 
-          <label className="policy-field" htmlFor="ai-model">
-            <span>{t(cliProvider ? 'ai_model_optional' : 'ai_model')}</span>
-            <input
-              id="ai-model"
-              type="text"
-              dir="ltr"
-              className="ai-mono-input"
-              value={model}
-              placeholder={t(
-                cliProvider ? 'ai_model_placeholder_cli' : `ai_model_placeholder_${provider}`,
-              )}
-              disabled={busy || loading}
-              autoComplete="off"
-              spellCheck={false}
-              onChange={(event) => {
-                clearFeedback();
-                setDraft((current) => ({ ...current, model: event.target.value }));
-              }}
-            />
-          </label>
+          <AiModelControls
+            key={provider}
+            provider={provider}
+            value={draft}
+            savedModel={provider === snapshot?.provider ? snapshot.model : undefined}
+            disabled={busy || loading}
+            onChange={(options) => {
+              clearFeedback();
+              setDraft((current) => ({ ...current, ...options }));
+            }}
+          />
 
           {provider === 'openai' && (
             <label className="policy-field" htmlFor="ai-api-key">

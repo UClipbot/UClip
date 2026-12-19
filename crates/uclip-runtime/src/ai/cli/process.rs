@@ -2,7 +2,7 @@ mod discovery;
 #[cfg(test)]
 mod tests;
 
-use super::{AiError, AiProvider};
+use super::{AiError, AiProvider, ModelOptions};
 use std::{path::Path, process::Stdio};
 use tokio::process::{Child, Command};
 
@@ -51,17 +51,25 @@ fn job(child: &Child) -> Result<std::os::windows::io::OwnedHandle, AiError> {
 pub(super) fn spawn(
     provider: AiProvider,
     path: &str,
-    model: &str,
+    options: &ModelOptions,
     cwd: &Path,
+    image_count: usize,
 ) -> Result<Process, AiError> {
-    spawn_launch(provider, discovery::resolve(provider, path)?, model, cwd)
+    spawn_launch(
+        provider,
+        discovery::resolve(provider, path)?,
+        options,
+        cwd,
+        image_count,
+    )
 }
 
 fn spawn_launch(
     provider: AiProvider,
     launch: discovery::Launch,
-    model: &str,
+    options: &ModelOptions,
     cwd: &Path,
+    image_count: usize,
 ) -> Result<Process, AiError> {
     let mut cmd = Command::new(&launch.executable);
     if let Some(path) = &launch.path {
@@ -101,10 +109,19 @@ fn spawn_launch(
             ]);
         }
         AiProvider::ClaudeCode => {
+            cmd.arg("-p");
+            if image_count > 0 {
+                cmd.args([
+                    "--input-format",
+                    "stream-json",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                ]);
+            } else {
+                cmd.args(["--output-format", "json"]);
+            }
             cmd.args([
-                "-p",
-                "--output-format",
-                "json",
                 "--tools",
                 "",
                 "--strict-mcp-config",
@@ -145,10 +162,28 @@ fn spawn_launch(
         }
         _ => return Err(AiError::Config),
     }
-    if matches!(provider, AiProvider::Codex | AiProvider::ClaudeCode) && !model.is_empty() {
-        cmd.args(["--model", model]);
+    if matches!(provider, AiProvider::Codex | AiProvider::ClaudeCode) && !options.model.is_empty() {
+        cmd.args(["--model", &options.model]);
+    }
+    if let Some(level) = &options.reasoning_effort {
+        match provider {
+            AiProvider::Codex => {
+                cmd.arg("-c")
+                    .arg(format!(r#"model_reasoning_effort="{level}""#));
+            }
+            AiProvider::ClaudeCode => {
+                cmd.args(["--effort", level]);
+            }
+            _ => {} // ACP applies options after session/new.
+        }
     }
     if provider == AiProvider::Codex {
+        for index in 0..image_count {
+            cmd.arg("--image").arg(format!("image-{index}.png"));
+        }
+        if image_count > 0 {
+            cmd.arg("--");
+        }
         cmd.arg("-");
     }
     let child = cmd.spawn().map_err(|err| match err.kind() {

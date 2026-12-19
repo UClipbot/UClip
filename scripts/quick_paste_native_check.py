@@ -5,6 +5,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import time
+import uuid
 from clipboard_native_check import Client
 
 
@@ -100,11 +101,17 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         switch_window('main')
         wait(lambda: execute('return document.hasFocus()'), 'full main window focused')
 
-    def open_item_menu(selector):
-        point = execute('''const r=document.querySelector(arguments[0]).getBoundingClientRect();
+    def click_panel(selector, button='1'):
+        # WebDriver can lose its response when the action hides the focused WebView.
+        point = execute('''const el = document.querySelector(arguments[0]);
+            el.scrollIntoView({block: 'nearest'});
+            const r = el.getBoundingClientRect();
             return [r.x + r.width / 2, r.y + r.height / 2].map(n => Math.round(n * devicePixelRatio));''',
                         [selector])
-        xdo('mousemove', '--window', xdo('getactivewindow'), *map(str, point), 'click', '3')
+        xdo('mousemove', '--window', xdo('getactivewindow'), *map(str, point), 'click', button)
+
+    def open_item_menu(selector):
+        click_panel(selector, '3')
         wait(lambda: execute('return !!document.querySelector(".action-menu [role=menuitem]")'),
              'quick paste row context menu')
         return execute('return [...document.querySelectorAll(".action-menu button")].map(b=>b.textContent.trim())')
@@ -527,16 +534,73 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         action('update_clip_note', request={
             'id': image_item['id'], 'expectedRevision': image_item['revision'], 'note': image_note,
         })
-        popup('ctrl+1')
+        xdo('windowactivate', '--sync', target)
+        xdo('key', 'ctrl+shift+v')
+        main_focused()
+        def auto_hide(enabled):
+            prefs = action('desktop_status')['preferences']
+            action('update_desktop_preferences', request={
+                **{key: prefs[key] for key in ['closeToTray', 'shortcut', 'nativeTitlebar']},
+                'autoHide': enabled, 'expectedRevision': prefs['revision'],
+            })
+        auto_hide(True)
+        image_row = '[data-clip-type=image] [data-row-main]'
+        wait(lambda: execute('return !!document.querySelector(arguments[0])', [image_row]), 'main image row')
+        open_item_menu(image_row)
+        click_panel('.action-menu [data-testid=pin-image]')
+        floating = wait(lambda: find_window('^UClip Pin$'), 'main menu pinned the image')[0]
+        time.sleep(0.5)  # Past the desktop blur timer.
+        assert xdo('getactivewindow') == main_xid and execute('return document.hasFocus()')
+        xdo('windowactivate', '--sync', target)
+        wait(lambda: not find_window('^UClip$'), 'external focus hides main after pinning')
+        auto_hide(False)
+        xdo('windowactivate', '--sync', floating, 'key', 'Escape')
+        wait(lambda: not find_window('^UClip Pin$'), 'main menu pin closed')
+
+        xdo('mousemove', '2', '2', 'windowactivate', '--sync', target, 'key', 'ctrl+shift+v')
+        main_focused()
+        preview_token = str(uuid.uuid4())
+        assert action('show_hover_preview', request={
+            'id': image_item['id'], 'token': preview_token, 'kind': 'image', 'source': 'UClip',
+            'savedAt': image_item['capturedAt'], 'size': None,
+            'anchor': {'x': 30, 'y': 88, 'width': 180, 'height': 24},
+        })
+        preview_title = '^(内容预览|Content preview)$'
+        preview = wait(lambda: find_window(preview_title), 'image preview shown')[0]
+        switch_window('hover-preview')
+        wait(lambda: execute('return !!document.querySelector(".native-preview-image[src]")'), 'preview image loaded')
+        xdo('windowactivate', '--sync', preview)
+        wait(lambda: execute('return document.hasFocus()'), 'image preview focused')
+        click_panel('.native-preview-image', '3')
+        wait(lambda: execute('return !!document.querySelector(".action-menu button")'), 'image preview menu')
+        click_panel('.action-menu button')
+        floating = wait(lambda: find_window('^UClip Pin$'), 'preview menu pinned the image')[0]
+        time.sleep(0.5)
+        assert xdo('getactivewindow') == preview and execute('return document.hasFocus()')
+        assert invoke_current('get_hover_preview')['value']['token'] == preview_token
+        xdo('key', 'Escape')
+        wait(lambda: not find_window(preview_title), 'Escape still closes the focused preview')
+        xdo('windowactivate', '--sync', floating, 'key', 'Escape')
+        wait(lambda: not find_window('^UClip Pin$'), 'preview menu pin closed')
+        switch_window('main')
+
+        panel = popup('ctrl+1')
+        token = invoke_current('quick_paste_snapshot')['value']['token']
         wait(lambda: execute('return !!document.querySelector(".quick-paste-items button img")'), 'image thumbnail')
         previous_paste = received()
         assert open_item_menu('.quick-paste-items button:has(img)') == ['粘贴', '贴图到桌面']
         xdo('key', 'End', 'Return')
         floating = wait(lambda: find_window('^UClip Pin$'), 'right click pinned the image')[0]
-        wait(lambda: invoke_current('quick_paste_snapshot')['value'] is None, 'image pin closed the panel')
+        wait(lambda: execute('return document.hasFocus() && document.activeElement.matches(".quick-paste-items button:enabled:has(img)")'),
+             'menu pin restores focus to the image row')
+        assert xdo('getactivewindow') == panel
+        assert invoke_current('quick_paste_snapshot')['value']['token'] == token
         assert received() == previous_paste
+        xdo('windowactivate', '--sync', target)
+        wait(lambda: invoke_current('quick_paste_snapshot')['value'] is None, 'external focus closed the panel after pinning')
         xdo('windowactivate', '--sync', floating, 'key', 'Escape')
         wait(lambda: not find_window('^UClip Pin$'), 'floating image closed')
+        print('PASS right-click image pin retains main, image preview and Quick Paste focus until dismissal', flush=True)
 
         popup('ctrl+1')
         execute('document.querySelector(".quick-paste-items button:has(img)").focus()')

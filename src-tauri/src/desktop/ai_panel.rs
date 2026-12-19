@@ -8,6 +8,8 @@ use uclip_core::{AppError, ErrorCode, WindowPlacement};
 #[derive(Default)]
 pub(super) struct State {
     expansion: Option<Expansion>,
+    #[cfg(target_os = "linux")]
+    move_after_resize: Option<(i32, WindowPlacement)>,
     // A maximized window must keep its native restore bounds until unmaximized.
     deferred: Option<bool>,
 }
@@ -90,6 +92,8 @@ pub(super) fn set_open(window: WebviewWindow, open: bool) -> Result<(), AppError
     let expansion = {
         let mut panel = state.ai_panel.lock().map_err(|_| unavailable())?;
         panel.deferred = None;
+        #[cfg(target_os = "linux")]
+        panel.move_after_resize.take();
         panel.expansion
     };
     if expansion.is_some() == open {
@@ -134,6 +138,17 @@ pub(super) fn set_open(window: WebviewWindow, open: bool) -> Result<(), AppError
         let restored = screen.collapse(current, expansion);
         resize(restored.width)?;
         state.ai_panel.lock().map_err(|_| unavailable())?.expansion = None;
+        // GTK queues the resize. Moving before it lands lets the X11 window
+        // manager clamp the restored position to the old, wider bounds.
+        #[cfg(target_os = "linux")]
+        if restored.x != current.x && restored.width != current.width {
+            state
+                .ai_panel
+                .lock()
+                .map_err(|_| unavailable())?
+                .move_after_resize = Some((current.x, restored));
+            return Ok(());
+        }
         move_to(restored.x)?;
     } else {
         let plan = screen.expand(current, !wayland());
@@ -150,6 +165,27 @@ pub(super) fn set_open(window: WebviewWindow, open: bool) -> Result<(), AppError
         state.ai_panel.lock().map_err(|_| unavailable())?.expansion = Some(plan);
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn finish_collapse(window: &tauri::Window, size: PhysicalSize<u32>) {
+    let Some((from_x, target)) = window
+        .state::<DesktopState>()
+        .ai_panel
+        .lock()
+        .ok()
+        .and_then(|mut panel| panel.move_after_resize.take())
+    else {
+        return;
+    };
+    if size.width == target.width
+        && size.height == target.height
+        && window
+            .outer_position()
+            .is_ok_and(|pos| pos.x == from_x && pos.y == target.y)
+    {
+        let _ = window.set_position(PhysicalPosition::new(target.x, target.y));
+    }
 }
 
 pub(super) fn normalize_placement(

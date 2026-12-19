@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
 use crate::{AppError, ErrorCode, Language, SettingsSnapshot, Theme, UpdateSettings};
 
-pub const SCHEMA_VERSION: u32 = 28;
+pub const SCHEMA_VERSION: u32 = 29;
 pub(crate) const APPLICATION_ID: i64 = 0x434c4e58; // Stable database format ID (CLNX), independent of the product name.
 
 /// Owned by one dedicated worker. No Tauri handles or frontend state enter storage.
@@ -274,6 +274,23 @@ impl Storage {
                 )?;
             }
             tx.pragma_update(None, "user_version", 28)?;
+        }
+        if version < 29 {
+            // Derived local data. Updating it must not touch clip revisions,
+            // user notes, the sync outbox or the searchable history revision.
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS image_insights (
+                    id TEXT PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
+                    fingerprint BLOB NOT NULL,
+                    description TEXT NOT NULL,
+                    visible_text TEXT NOT NULL,
+                    tags TEXT NOT NULL
+                 ) STRICT;
+                 CREATE TRIGGER IF NOT EXISTS image_insights_invalidate
+                 AFTER UPDATE OF fingerprint ON clips WHEN NEW.fingerprint != OLD.fingerprint
+                 BEGIN DELETE FROM image_insights WHERE id=OLD.id; END;",
+            )?;
+            tx.pragma_update(None, "user_version", 29)?;
         }
         tx.commit()?;
         connection.pragma_update(None, "journal_mode", "WAL")?;

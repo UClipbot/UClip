@@ -141,6 +141,19 @@ pub use uclip_runtime::clipboard::wayland_session as wayland;
 pub fn wayland() -> bool {
     false
 }
+
+// An X11 grab can temporarily take keyboard focus from GTK without
+// changing the active window. Don't treat that as a reason to auto-hide.
+pub(crate) fn is_active(window: &tauri::WebviewWindow) -> tauri::Result<bool> {
+    let focused = window.is_focused()?;
+    #[cfg(target_os = "linux")]
+    if !focused && !wayland() {
+        return Ok(crate::window_activation::window_id(window)
+            .is_ok_and(crate::window_activation::is_active_window));
+    }
+    Ok(focused)
+}
+
 pub fn parse_shortcut(value: &str) -> Result<Shortcut, AppError> {
     let shortcut: Shortcut = value
         .parse()
@@ -662,6 +675,10 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
             if !state.restoring.load(Ordering::SeqCst) =>
         {
             crate::hover_preview::main_geometry_changed(window);
+            #[cfg(target_os = "linux")]
+            if let WindowEvent::Resized(size) = event {
+                ai_panel::finish_collapse(window, *size);
+            }
             let epoch = state.geometry_epoch.fetch_add(1, Ordering::SeqCst) + 1;
             ai_panel::resume_after_restore(window, epoch);
             let app = app.clone();
@@ -696,7 +713,7 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
                     && state.geometry_epoch.load(Ordering::SeqCst) == epoch;
                 if hide {
                     if let Some(w) = app.get_webview_window("main") {
-                        if !w.is_focused().unwrap_or(true) {
+                        if !is_active(&w).unwrap_or(true) {
                             let _ = crate::hover_preview::hide(&app, None, false);
                             let _ = w.hide();
                         }

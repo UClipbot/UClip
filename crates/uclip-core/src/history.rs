@@ -14,8 +14,10 @@ use rusqlite::{
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
+    collections::HashSet,
     path::Path,
     str,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -37,6 +39,8 @@ pub enum HistoryMatchField {
 
 #[derive(Default, Debug, Clone)]
 pub struct HistoryFilter {
+    /// Optional result set from a read-only image scan. An empty set matches nothing.
+    pub ids: Option<Arc<HashSet<String>>>,
     pub query: String,
     pub regex: bool,
     pub field: HistoryMatchField,
@@ -50,6 +54,7 @@ pub struct HistoryFilter {
 }
 
 struct HistoryWindowSpec {
+    ids: Option<Arc<HashSet<String>>>,
     query: String,
     // Ordinary search also matches generated image labels. Structured filters
     // only operate on stored text, file paths and notes.
@@ -70,6 +75,7 @@ struct HistoryWindowSpec {
 impl HistoryWindowSpec {
     fn from_query(query: HistoryQuery) -> Self {
         Self {
+            ids: None,
             query: query.query,
             field: None,
             regex: query.regex,
@@ -88,6 +94,7 @@ impl HistoryWindowSpec {
 
     fn from_filter(filter: HistoryFilter, offset: u32, expected_revision: Option<String>) -> Self {
         Self {
+            ids: filter.ids,
             query: filter.query,
             field: Some(filter.field),
             regex: filter.regex,
@@ -740,7 +747,7 @@ impl Storage {
             filter.push_str(" AND source_app IS NOT NULL");
         }
         let needs_full_text = matcher.is_some() || spec.format.is_some();
-        let row_filtered = needs_full_text || source_matcher.is_some();
+        let row_filtered = needs_full_text || source_matcher.is_some() || spec.ids.is_some();
         // Without a text filter SQLite can locate the record using just the
         // ordered IDs. A filtered lookup uses the same matching loop as a page.
         if let Some(id) = locate_id.filter(|_| !row_filtered) {
@@ -802,6 +809,15 @@ impl Storage {
             let elapsed = started.elapsed();
             if elapsed > std::time::Duration::from_secs(2) {
                 return Err(AppError::new(ErrorCode::QueryTimeout));
+            }
+            if let Some(ids) = &spec.ids {
+                if !ids.contains(
+                    row.get_ref(0)?
+                        .as_str()
+                        .map_err(|_| AppError::new(ErrorCode::Storage))?,
+                ) {
+                    continue;
+                }
             }
             if let Some(regex) = source_matcher.as_ref() {
                 let matches_source = row

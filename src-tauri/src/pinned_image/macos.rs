@@ -292,6 +292,7 @@ pub fn open(
     image: PinnedImageData,
     cascade: usize,
     labels: PinLabels,
+    activate: bool,
 ) -> Result<(), AppError> {
     let mtm = MainThreadMarker::new().ok_or_else(|| AppError::new(ErrorCode::Unavailable))?;
     // AppKit points are continuous across displays with different backing scales.
@@ -471,9 +472,13 @@ pub fn open(
     WINDOWS.with(|map| {
         map.borrow_mut().insert(id, window.clone());
     });
-    let ns_app = NSApplication::sharedApplication(mtm);
-    #[allow(deprecated)]
-    ns_app.activateIgnoringOtherApps(true);
-    window.makeKeyAndOrderFront(None);
+    if activate {
+        let ns_app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        ns_app.activateIgnoringOtherApps(true);
+        window.makeKeyAndOrderFront(None);
+    } else {
+        window.orderFront(None);
+    }
     Ok(())
 }

@@ -1,5 +1,5 @@
 import type { ClipKind, HistoryPage } from '../generated/contracts';
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { Clip, ClipType } from '../demo/clips';
 
@@ -22,12 +22,45 @@ export function getAiConnectionMode(provider: AiProvider): AiConnectionMode {
   return isCliProvider(provider) ? 'cli' : 'api';
 }
 
-export interface AiSettingsSnapshot {
+export interface AiModelOptions {
+  model: string;
+  reasoningEffort?: string;
+}
+
+export interface AiModelChoice {
+  model: string;
+  efforts: string[];
+}
+
+const providerEfforts: Record<AiProvider, string[]> = {
+  codex: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  'claude-code': ['low', 'medium', 'high', 'xhigh', 'max'],
+  antigravity: ['low', 'medium', 'high', 'xhigh'],
+  workbuddy: ['disabled', 'enabled', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+  openai: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+  ollama: ['none', 'on', 'low', 'medium', 'high'],
+};
+
+export function aiModelEfforts(provider: AiProvider, model: string, catalog: AiModelChoice[]) {
+  const id = model.trim();
+  if (provider === 'openai' && /^gpt-4o(?:-|$)/.test(id)) return [];
+  if (provider === 'ollama') {
+    if (/^gpt-oss(?:-|:|$)/.test(id)) return ['low', 'medium', 'high'];
+    if (/^qwen3(?:-|:|$)/.test(id)) return ['none', 'on'];
+  }
+  if (provider === 'antigravity' && id === 'gemini-4-carbon') return ['low', 'medium', 'high'];
+  return catalog.find((choice) => choice.model === id)?.efforts ?? providerEfforts[provider];
+}
+
+export function aiModelOptions({ model, reasoningEffort }: AiModelOptions): AiModelOptions {
+  return { model: model.trim(), reasoningEffort };
+}
+
+export interface AiSettingsSnapshot extends AiModelOptions {
   enabled: boolean;
   provider: AiProvider;
   baseUrl: string;
   cliPath: string;
-  model: string;
   hasKey: boolean;
   revision: string;
 }
@@ -43,28 +76,31 @@ export function normalizeAiSettingsSnapshot(raw: RawAiSettingsSnapshot): AiSetti
   };
 }
 
-export interface SaveAiSettingsRequest {
+export interface SaveAiSettingsRequest extends AiModelOptions {
   enabled: boolean;
   provider: AiProvider;
   baseUrl: string;
   cliPath?: string;
-  model: string;
   apiKey: string | null;
 }
 
-export interface AiSettingsDraft {
+export interface AiSettingsDraft extends AiModelOptions {
   enabled: boolean;
   provider: AiProvider;
   baseUrl: string;
   cliPath: string;
-  model: string;
   apiKey: string;
 }
 
 export interface AiClipRef {
   id: string;
   revision: string;
+  kind?: 'image' | 'text';
 }
+
+export type ImageSearch = 'object' | 'text';
+export type ImageInsight = { description: string; tags: string[]; visibleText: string };
+export type ScanOffer = { token: string; remaining: number };
 
 export type HistoryContentFormat = 'base64' | 'json';
 
@@ -72,7 +108,11 @@ export type HistoryResult = HistoryPage & {
   kind: 'history';
   trash: boolean;
   token: string | null;
+  scan?: ScanOffer;
   filters: {
+    visual?: string;
+    image_text?: string;
+    has_text?: boolean;
     kind: ClipKind | null;
     query: string | null;
     regex: boolean | null;
@@ -125,7 +165,9 @@ export interface AiGenerateRequest {
   revision: string;
   prompt: string;
   clip: AiClipRef | null;
+  imageSearch?: ImageSearch;
   clarifications?: AiClarification[];
+  options?: AiModelOptions;
 }
 
 export interface AttachedClip {
@@ -134,6 +176,7 @@ export interface AttachedClip {
   excerpt: string;
   source: string;
   type: ClipType;
+  thumbnail?: string;
 }
 
 export const AI_DEFAULT_BASE_URLS: Readonly<Record<AiApiProvider, string>> = {
@@ -164,6 +207,8 @@ export const AI_ERROR_CODES = [
   'key',
   'changed',
   'clip',
+  'vision',
+  'scanChanged',
   'limit',
   'busy',
   'cancelled',
@@ -228,7 +273,7 @@ export function draftFromAiSettingsSnapshot(snapshot: AiSettingsSnapshot): AiSet
     provider: snapshot.provider,
     baseUrl: cli ? '' : snapshot.baseUrl || getDefaultBaseUrl(snapshot.provider),
     cliPath: cli ? snapshot.cliPath : '',
-    model: snapshot.model,
+    ...aiModelOptions(snapshot),
     apiKey: '',
   };
 }
@@ -293,7 +338,7 @@ export function buildAiSettingsRequest(
         provider: input.provider,
         baseUrl: '',
         cliPath,
-        model,
+        ...aiModelOptions(input),
         apiKey: null,
       },
     };
@@ -323,7 +368,7 @@ export function buildAiSettingsRequest(
       enabled: effectiveEnabled,
       provider: input.provider,
       baseUrl,
-      model,
+      ...aiModelOptions(input),
       apiKey,
     },
   };
@@ -400,7 +445,7 @@ export function isAttachableClip(
   native: boolean,
 ): clip is Clip {
   if (!clip || selectedCount !== 1 || view === 'trash' || clip.deleted) return false;
-  if (native) return clip.type === 'text' && !!clip.revision;
+  if (native) return (clip.type === 'text' || clip.type === 'image') && !!clip.revision;
   return clip.type === 'text' || clip.type === 'link';
 }
 
@@ -411,6 +456,7 @@ export function toAttachedClip(clip: Clip): AttachedClip {
     excerpt: clipExcerpt(clip.content || clip.title),
     source: clip.source,
     type: clip.type,
+    thumbnail: clip.type === 'image' ? clip.image : undefined,
   };
 }
 
@@ -438,6 +484,7 @@ async function invokeAi<T>(command: string, args?: Record<string, unknown>): Pro
 }
 
 export const aiClient = {
+  codexModels: () => invokeAi<AiModelChoice[]>('ai_codex_models'),
   getSettings: () =>
     invokeAi<RawAiSettingsSnapshot>('ai_settings').then(normalizeAiSettingsSnapshot),
   saveSettings: (request: SaveAiSettingsRequest) =>
@@ -449,6 +496,13 @@ export const aiClient = {
   openSettings: () => invokeAi<void>('open_ai_settings'),
   setPanelOpen: (open: boolean) => invokeAi<void>('set_ai_panel_open', { open }),
   generate: (request: AiGenerateRequest) => invokeAi<AiOutput>('ai_generate', { request }),
+  scanImages(requestId: string, token: string, count: number, update: (done: number) => void) {
+    const progress = new Channel<number>();
+    progress.onmessage = update;
+    return invokeAi<HistoryResult>('ai_scan_images', { requestId, token, count, progress });
+  },
+  imageInsight: (id: string) => invokeAi<ImageInsight | null>('image_insight', { id }),
+  clearImageInsight: (id: string) => invokeAi<void>('clear_image_insight', { id }),
   confirmTrash: (token: string) => invokeAi<number>('confirm_ai_trash', { token }),
   cancel: (requestId: string) => invokeAi<void>('cancel_ai', { requestId }),
   copyResult: (text: string) => invokeAi<void>('copy_ai_result', { text }),

@@ -1,5 +1,5 @@
 //! One reusable, read-only preview window. Events carry hints, never clipboard content.
-use crate::quick_paste::QuickPasteState;
+use crate::{desktop::is_active, quick_paste::QuickPasteState};
 use std::{collections::VecDeque, sync::Mutex, time::Duration};
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, Window, WindowEvent};
 use uclip_core::{AppError, ErrorCode, HoverPreviewRequest};
@@ -263,7 +263,7 @@ fn hide_on_main_thread(
     let focused = unless_hovered
         && app
             .get_webview_window(LABEL)
-            .is_some_and(|window| window.is_focused().unwrap_or(false));
+            .is_some_and(|window| is_active(&window).unwrap_or(false));
     let (should_hide, closed_token) = {
         let state = app.state::<PreviewState>();
         let mut state = state.inner.lock().map_err(|_| unavailable())?;
@@ -316,7 +316,7 @@ pub fn presence(app: tauri::AppHandle, token: String, hovered: bool) -> Result<(
 pub fn protects_main(app: &tauri::AppHandle) -> bool {
     app.get_webview_window(LABEL).is_some_and(|window| {
         window.is_visible().unwrap_or(false)
-            && (window.is_focused().unwrap_or(false)
+            && (is_active(&window).unwrap_or(false)
                 || app
                     .state::<PreviewState>()
                     .inner
@@ -356,10 +356,10 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 if !app
                     .get_webview_window("main")
-                    .is_some_and(|main| main.is_focused().unwrap_or(false))
+                    .is_some_and(|main| is_active(&main).unwrap_or(false))
                     && !app
                         .get_webview_window(LABEL)
-                        .is_some_and(|preview| preview.is_focused().unwrap_or(false))
+                        .is_some_and(|preview| is_active(&preview).unwrap_or(false))
                 {
                     let _ = hide(&app, None, false);
                 }

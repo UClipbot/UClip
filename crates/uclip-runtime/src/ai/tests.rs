@@ -290,6 +290,7 @@ fn serde_contracts_match_camel_case_schema() {
         base_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
         model: "qwen3:4b".to_owned(),
         cli_path: String::new(),
+        reasoning_effort: None,
         has_key: false,
         revision: "rev-1".to_owned(),
     };
@@ -401,6 +402,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             base_url: "https://api.openai.com/v1".to_owned(),
             model: "gpt-4o-mini".to_owned(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: None,
         })
         .unwrap_err();
@@ -415,6 +417,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             base_url: "https://api.openai.com/v1/".to_owned(),
             model: "gpt-4o-mini".to_owned(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: Some("sk-secret-value".to_owned()),
         })
         .unwrap();
@@ -442,6 +445,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             base_url: "https://api.openai.com/v1".to_owned(),
             model: "gpt-4.1-mini".to_owned(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: None,
         })
         .unwrap();
@@ -457,6 +461,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             base_url: "https://other.example.com/v1".to_owned(),
             model: "gpt-4.1-mini".to_owned(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: None,
         })
         .unwrap_err();
@@ -472,6 +477,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             base_url: "https://api.openai.com/v1".to_owned(),
             model: "gpt-4.1-mini".to_owned(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: Some("sk-should-not-keep".to_owned()),
         })
         .unwrap();
@@ -487,6 +493,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             base_url: "https://api.openai.com/v1".to_owned(),
             model: "gpt-4.1-mini".to_owned(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: None,
         })
         .unwrap_err();
@@ -513,6 +520,7 @@ async fn openai_test_and_generate_work_without_mutating_saved_config() {
         base_url: format!("{}/v1/", server.base_url),
         model: "gpt-4o-mini".to_owned(),
         cli_path: String::new(),
+        reasoning_effort: None,
         api_key: Some("sk-test-key".to_owned()),
     })
     .await
@@ -525,6 +533,7 @@ async fn openai_test_and_generate_work_without_mutating_saved_config() {
     let req_json: Value = serde_json::from_str(&recorded.body).unwrap();
     assert_eq!(req_json["stream"], Value::Bool(false));
     assert_eq!(req_json["model"], Value::String("gpt-4o-mini".to_owned()));
+    assert!(req_json.get("reasoning_effort").is_none() && req_json.get("think").is_none());
     assert_eq!(req_json["tools"], tools::definitions());
     assert_eq!(svc.settings(), initial);
 
@@ -542,6 +551,7 @@ async fn openai_test_and_generate_work_without_mutating_saved_config() {
             base_url: format!("{}/v1", gen_server.base_url),
             model: "gpt-4o-mini".to_owned(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: Some("sk-live-key".to_owned()),
         })
         .unwrap();
@@ -606,6 +616,7 @@ async fn ollama_generate_uses_api_chat_without_auth_header() {
             base_url: server.base_url.clone(),
             model: "qwen3:4b".to_owned(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: None,
         })
         .unwrap();
@@ -628,6 +639,31 @@ async fn ollama_generate_uses_api_chat_without_auth_header() {
     let req_json: Value = serde_json::from_str(&recorded.body).unwrap();
     assert_eq!(req_json["stream"], Value::Bool(false));
     assert_eq!(req_json["model"], Value::String("qwen3:4b".to_owned()));
+    assert!(req_json.get("think").is_none() && req_json.get("reasoning_effort").is_none());
+}
+
+#[tokio::test]
+async fn ollama_thinking_uses_booleans_or_named_levels_and_no_openai_options() {
+    let dir = TempDir::new().unwrap();
+    let svc = AiService::open(dir.path());
+    for (level, expected) in [
+        ("on", Value::Bool(true)),
+        ("none", Value::Bool(false)),
+        ("medium", Value::from("medium")),
+    ] {
+        let server = MockServer::spawn(MockBehavior::Respond {
+            status: 200,
+            extra_headers: vec![],
+            body: r#"{"message":{"role":"assistant","content":"OK"},"done":true,"done_reason":"stop"}"#.into(),
+        });
+        let config = serde_json::from_value(serde_json::json!({
+            "enabled":true, "provider":"ollama", "baseUrl":server.base_url, "model":"custom", "reasoningEffort":level
+        })).unwrap();
+        svc.test(config).await.unwrap();
+        let body: Value = serde_json::from_str(&server.recv_request().body).unwrap();
+        assert_eq!(body["think"], expected);
+        assert!(body.get("reasoning_effort").is_none());
+    }
 }
 
 #[tokio::test]
@@ -649,6 +685,7 @@ async fn error_classification_covers_auth_rate_redirect_empty_refusal_truncated_
             base_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
             model: "qwen3:4b".to_owned(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: None,
         })
         .unwrap();
@@ -740,6 +777,7 @@ async fn error_classification_covers_auth_rate_redirect_empty_refusal_truncated_
                 base_url: server.base_url.clone(),
                 model: "test".into(),
                 cli_path: String::new(),
+                reasoning_effort: None,
                 api_key: Some("test-key".into()),
             })
             .unwrap()
@@ -773,6 +811,7 @@ async fn generate_prevents_concurrency_and_supports_true_cancellation() {
             base_url: server.base_url.clone(),
             model: "qwen3:4b".to_owned(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: None,
         })
         .unwrap();
@@ -828,6 +867,7 @@ async fn generate_prevents_concurrency_and_supports_true_cancellation() {
             base_url: next_server.base_url.clone(),
             model: "qwen3:4b".to_owned(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: None,
         })
         .unwrap();
@@ -853,6 +893,7 @@ async fn cancellation_and_config_change_prevent_sending_an_attachment_being_load
         base_url: DEFAULT_OLLAMA_BASE_URL.into(),
         model: "fixture".into(),
         cli_path: String::new(),
+        reasoning_effort: None,
         api_key: None,
     };
     for reason in [AiError::Cancelled, AiError::Changed] {
@@ -926,6 +967,7 @@ async fn transform_with_openai_and_ollama_omit_tools_and_isolate_untrusted_input
             base_url: format!("{}/v1", openai_server.base_url),
             model: "gpt-4o-mini".to_owned(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: Some("sk-transform-key".to_owned()),
         })
         .unwrap();
@@ -988,6 +1030,7 @@ async fn transform_with_openai_and_ollama_omit_tools_and_isolate_untrusted_input
             base_url: ollama_server.base_url.clone(),
             model: "qwen3:4b".to_owned(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: None,
         })
         .unwrap();
@@ -1105,6 +1148,7 @@ async fn transform_with_rejects_tool_calls_and_non_text_responses() {
                 base_url: server.base_url.clone(),
                 model: "test".to_owned(),
                 cli_path: String::new(),
+                reasoning_effort: None,
                 api_key: Some("test-key".to_owned()),
             })
             .unwrap();
@@ -1154,6 +1198,7 @@ async fn transform_with_enforces_disabled_revision_limits_timeout_and_errors() {
             base_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
             model: "qwen3:4b".to_owned(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: None,
         })
         .unwrap();
@@ -1255,6 +1300,7 @@ async fn transform_with_enforces_disabled_revision_limits_timeout_and_errors() {
                 base_url: server.base_url.clone(),
                 model: "test".to_owned(),
                 cli_path: String::new(),
+                reasoning_effort: None,
                 api_key: Some("sk-key".to_owned()),
             })
             .unwrap()
@@ -1280,6 +1326,7 @@ async fn transform_with_prevents_concurrency_and_supports_cancellation_and_confi
         base_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
         model: "qwen3:4b".to_owned(),
         cli_path: String::new(),
+        reasoning_effort: None,
         api_key: None,
     };
 
@@ -1327,6 +1374,7 @@ async fn transform_with_prevents_concurrency_and_supports_cancellation_and_confi
             base_url: server.base_url.clone(),
             model: "qwen3:4b".to_owned(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: None,
         })
         .unwrap();
@@ -1391,6 +1439,7 @@ async fn transform_with_prevents_concurrency_and_supports_cancellation_and_confi
             base_url: next_server.base_url.clone(),
             model: "qwen3:4b".to_owned(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: None,
         })
         .unwrap();
@@ -1437,6 +1486,7 @@ fn cli_settings_round_trip_and_do_not_share_credentials_or_paths_with_api_provid
         model: "demo".into(),
         base_url: DEFAULT_OPENAI_BASE_URL.into(),
         cli_path: "ignored".into(),
+        reasoning_effort: None,
         api_key: Some("sk-api-secret".into()),
     };
     for (id, provider) in [
@@ -1583,6 +1633,7 @@ async fn ask_user_tool_calls_parse_for_http_providers_and_plain_text_never_trigg
             base_url: format!("{}/v1", server.base_url),
             model: "gpt-4o-mini".into(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: Some("sk-test-key".into()),
         })
         .await
@@ -1607,6 +1658,7 @@ async fn generate_with_clarifications_appends_pairs_in_order_and_preserves_promp
             base_url: format!("{}/v1", server.base_url),
             model: "gpt-4o-mini".into(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: Some("sk-live-key".into()),
         })
         .unwrap();
@@ -1672,6 +1724,7 @@ async fn clarifications_validation_rejects_bad_inputs_before_polling_attachment(
             base_url: DEFAULT_OLLAMA_BASE_URL.into(),
             model: "qwen3:4b".into(),
             cli_path: String::new(),
+            reasoning_effort: None,
             api_key: None,
         })
         .unwrap();
@@ -1763,4 +1816,166 @@ async fn clarifications_validation_rejects_bad_inputs_before_polling_attachment(
     }])
     .is_ok());
     assert!(svc.client.get().is_none());
+}
+
+#[tokio::test]
+async fn ollama_image_and_clarifications_are_tool_free_and_only_attach_once() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let dir = TempDir::new().unwrap();
+    let svc = AiService::open(dir.path());
+    let server = MockServer::spawn(MockBehavior::Respond {
+        status: 200,
+        extra_headers: vec![],
+        body:
+            r#"{"message":{"role":"assistant","content":"尺子"},"done":true,"done_reason":"stop"}"#
+                .into(),
+    });
+    let saved = svc
+        .save(
+            serde_json::from_value(serde_json::json!({
+                "enabled":true, "provider":"ollama", "baseUrl":server.base_url, "model":"vision"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let image = uclip_core::ClipPayload::Image {
+        width: 1,
+        height: 1,
+        rgba: vec![7, 4, 3, 255],
+    };
+    let result = svc
+        .generate_with_options(
+            "vision".into(),
+            saved.revision,
+            "read the image".into(),
+            vec![Clarification {
+                question: "Language?".into(),
+                answer: "Chinese".into(),
+            }],
+            None,
+            async { Ok(Some(AssistantInput::Image(image))) },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, Reply::Text("尺子".into()));
+    let body: Value = serde_json::from_str(&server.recv_request().body).unwrap();
+    assert!(body.get("tools").is_none());
+    let messages = &body["messages"];
+    assert_eq!(messages[1]["content"], "read the image");
+    let png = STANDARD
+        .decode(messages[1]["images"][0].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        image::load_from_memory(&png).unwrap().to_rgba8().as_raw(),
+        &vec![7, 4, 3, 255]
+    );
+    assert_eq!(messages[3]["content"], "Chinese");
+    assert!(messages[3].get("images").is_none());
+}
+
+#[tokio::test]
+async fn image_scan_cancellation_preserves_only_completed_batches_and_merges_prior_evidence() {
+    use uclip_core::{ClipPayload, ClipVersion, CoreService, ImageInsight};
+    let dir = TempDir::new().unwrap();
+    let core = CoreService::open(dir.path().join("batch.db"))
+        .await
+        .unwrap();
+    let svc = AiService::open(dir.path());
+    for red in 1..=5 {
+        let id = core
+            .capture(ClipPayload::Image {
+                width: 1,
+                height: 1,
+                rgba: vec![red, 2, 3, 255],
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        core.save_image_insights(vec![(
+            ClipVersion {
+                id,
+                expected_revision: "0".into(),
+            },
+            ImageInsight {
+                description: "a ruler".into(),
+                tags: vec!["RULER".into()],
+                visible_text: String::new(),
+            },
+        )])
+        .await
+        .unwrap();
+    }
+    // The next pass only recognized the writing. Use the known object tag too.
+    let items:Vec<_> = (1..=4).map(|index| serde_json::json!({
+        "index":index, "matches":false, "description":"刻度", "tags":[" ", "刻度"], "text":"15 cm"
+    })).collect();
+    let answer = serde_json::json!({"images":items}).to_string();
+    let server = MockServer::spawn(MockBehavior::Respond {
+        status:200, extra_headers:vec![],
+        body:serde_json::json!({"message":{"role":"assistant","content":answer},"done":true,"done_reason":"stop"}).to_string(),
+    });
+    let saved = svc
+        .save(
+            serde_json::from_value(serde_json::json!({
+                "enabled":true, "provider":"ollama", "baseUrl":server.base_url, "model":"vision"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let query = || {
+        serde_json::from_value(serde_json::json!({
+            "kind":"image", "visual":"ruler", "image_text":"15 CM"
+        }))
+        .unwrap()
+    };
+    let scan = ImageScan::prepare(&core, saved.revision.clone(), None, query())
+        .await
+        .unwrap();
+    assert_eq!(scan.candidates.len(), 5);
+    let last = scan.candidates.last().unwrap().id.clone();
+    let result = svc
+        .scan_images(&core, "scan".into(), scan, 5, |n| {
+            assert_eq!(n, 4);
+            svc.cancel("scan").unwrap();
+        })
+        .await;
+    assert!(matches!(result, Err(AiError::Cancelled)));
+    let body: Value = serde_json::from_str(&server.recv_request().body).unwrap();
+    assert_eq!(body["messages"][1]["images"].as_array().unwrap().len(), 4);
+    assert!(body.get("tools").is_none());
+    let next = ImageScan::prepare(&core, saved.revision, None, query())
+        .await
+        .unwrap();
+    assert_eq!(next.candidates.len(), 1);
+    assert_eq!(next.candidates[0].id, last);
+    let hits = core
+        .filter_history(next.filters.history_filter().unwrap(), 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.total, 4);
+    core.shutdown().await.unwrap();
+}
+
+#[test]
+fn local_image_search_is_available_before_reentering_the_session_key() {
+    let dir = TempDir::new().unwrap();
+    let svc = AiService::open(dir.path());
+    let lookup = |s: &AiService| {
+        s.local_image_query("cached", &s.settings().revision, ImageQuery::Text, "hello")
+    };
+    assert_eq!(lookup(&svc), Err(AiError::Disabled));
+    svc.save(
+        serde_json::from_value(serde_json::json!({
+            "enabled":true, "provider":"openai", "baseUrl":"http://127.0.0.1:1",
+            "model":"vision", "apiKey":"fixture"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let reopened = AiService::open(dir.path());
+    assert!(!reopened.settings().has_key);
+    assert_eq!(
+        lookup(&reopened).unwrap().image_terms(),
+        (None, Some("hello"))
+    );
 }

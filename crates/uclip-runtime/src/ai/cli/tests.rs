@@ -88,12 +88,12 @@ fn format_input_labels_clarifications_explicitly_and_protects_plain_text_mode() 
             content: "Instruction:\nSummarize\n\n<clip_data_abc>\nHello\n</clip_data_abc>".into(),
         },
     ];
-    let plain = format_input(&base, ChatMode::PlainText).unwrap();
+    let plain = format_input(&base, ChatMode::PlainText, false).unwrap();
     assert!(!plain.contains("ask_user"));
     assert!(!plain.contains("search_history"));
     assert!(!plain.contains("Clarifications:"));
 
-    let with_tools = format_input(&base, ChatMode::WithTools).unwrap();
+    let with_tools = format_input(&base, ChatMode::WithTools, false).unwrap();
     assert!(with_tools.contains("ask_user"));
     assert!(!with_tools.contains("Clarifications:"));
 
@@ -116,7 +116,7 @@ fn format_input_labels_clarifications_explicitly_and_protects_plain_text_mode() 
             content: "One sentence".into(),
         },
     ]);
-    let rendered = format_input(&clarified, ChatMode::WithTools).unwrap();
+    let rendered = format_input(&clarified, ChatMode::WithTools, false).unwrap();
     let req_pos = rendered
         .find("User request:\nInstruction:\nSummarize")
         .unwrap();
@@ -138,12 +138,12 @@ fn format_input_labels_clarifications_explicitly_and_protects_plain_text_mode() 
     );
 
     assert_eq!(
-        format_input(&clarified, ChatMode::PlainText),
+        format_input(&clarified, ChatMode::PlainText, false),
         Err(AiError::Config)
     );
     clarified.pop();
     assert_eq!(
-        format_input(&clarified, ChatMode::WithTools),
+        format_input(&clarified, ChatMode::WithTools, false),
         Err(AiError::Config)
     );
 }
@@ -161,7 +161,7 @@ fn codex_does_not_return_progress_or_partial_output() {
 #[cfg(unix)]
 mod subprocess {
     use super::*;
-    use crate::ai::{AiConfig, AiService, TransportLimits};
+    use crate::ai::{AiConfig, AiService, ModelOptions, TransportLimits};
     use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
     fn fixture(dir: &Path, provider: AiProvider, script: &str) -> AiConfig {
@@ -174,7 +174,75 @@ mod subprocess {
             model: String::new(),
             cli_path: file.to_str().unwrap().into(),
             base_url: String::new(),
+            reasoning_effort: None,
             api_key: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn vision_fixtures_use_private_codex_files_or_structured_stdin_and_no_tools() {
+        for provider in [
+            AiProvider::Codex,
+            AiProvider::ClaudeCode,
+            AiProvider::Antigravity,
+            AiProvider::Workbuddy,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let svc = AiService::open(dir.path());
+            let cfg = fixture(
+                dir.path(),
+                provider,
+                r#"
+case "$*" in *iVBOR*|*transcribe*) exit 1;; esac
+case "$1" in
+  exec)
+    case "$*" in *"--image image-0.png"*) ;; *) exit 1;; esac
+    test -s image-0.png
+    pwd > "$(dirname "$0")/cwd"
+    input=$(cat)
+    case "$input" in *search_history*|*iVBOR*) exit 1;; *transcribe*) ;; *) exit 1;; esac
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}'
+    echo '{"type":"turn.completed"}';;
+  -p)
+    case "$*" in *"--input-format stream-json --output-format stream-json --verbose"*) ;; *) exit 1;; esac
+    input=$(cat)
+    case "$input" in *'"data":"iVBOR'*'"media_type":"image/png"'*) ;; *) exit 1;; esac
+    echo '{"type":"system"}'
+    echo '{"type":"result","subtype":"success","result":"OK"}';;
+  acp|--acp)
+    IFS= read -r line
+    echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true}}}}'
+    IFS= read -r line
+    echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"vision"}}'
+    IFS= read -r line
+    case "$line" in *'"data":"iVBOR'*'"mimeType":"image/png"'*) ;; *) exit 1;; esac
+    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"vision","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK"}}}}'
+    echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}';;
+  *) exit 1;;
+esac
+"#,
+            );
+            let saved = svc.save(cfg).unwrap();
+            let image = uclip_core::ClipPayload::Image {
+                width: 1,
+                height: 1,
+                rgba: vec![90; 4],
+            };
+            let reply = svc
+                .generate_with_options(
+                    "v".into(),
+                    saved.revision,
+                    "transcribe".into(),
+                    vec![],
+                    None,
+                    async { Ok(Some(crate::ai::AssistantInput::Image(image))) },
+                )
+                .await;
+            assert_eq!(reply, Ok(Reply::Text("OK".into())), "{provider:?}");
+            if provider == AiProvider::Codex {
+                let dir = fs::read_to_string(dir.path().join("cwd")).unwrap();
+                assert!(!Path::new(dir.trim()).exists());
+            }
         }
     }
 
@@ -215,6 +283,77 @@ echo '{"type":"turn.completed"}'
             .await;
         assert!(matches!(reply, Ok(Reply::Search(_))));
         assert!(svc.client.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn generation_overrides_are_validated_before_attachments_and_do_not_change_defaults() {
+        for provider in [AiProvider::Codex, AiProvider::ClaudeCode] {
+            let dir = tempfile::tempdir().unwrap();
+            let svc = AiService::open(dir.path());
+            let mut cfg = fixture(
+                dir.path(),
+                provider,
+                r#"
+case "$*" in *"--model chosen"*) ;; *) exit 1;; esac
+cat >/dev/null
+case "$1" in
+  exec)
+    case "$*" in *'-c model_reasoning_effort="high"'*) ;; *) exit 1;; esac
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"kind\":\"text\",\"text\":\"OK\"}"}}'
+    echo '{"type":"turn.completed"}';;
+  -p)
+    case "$*" in *"--effort high"*) ;; *) exit 1;; esac
+    echo '{"type":"result","subtype":"success","is_error":false,"result":"{\"kind\":\"text\",\"text\":\"OK\"}"}';;
+  *) exit 1;;
+esac
+"#,
+            );
+            cfg.model = "saved".into();
+            cfg.reasoning_effort = Some("low".into());
+            let saved = svc.save(cfg).unwrap();
+            for (model, level) in [
+                ("--flag", "high"),
+                ("other", "high --flag"),
+                ("other", "on"),
+            ] {
+                let result = svc
+                    .generate_with_options(
+                        "bad".into(),
+                        saved.revision.clone(),
+                        "question".into(),
+                        vec![],
+                        Some(ModelOptions {
+                            model: model.into(),
+                            reasoning_effort: Some(level.into()),
+                        }),
+                        async { panic!("invalid selection read a clip") },
+                    )
+                    .await;
+                assert_eq!(result, Err(AiError::Config));
+            }
+            let result = svc
+                .generate_with_options(
+                    "good".into(),
+                    saved.revision.clone(),
+                    "question".into(),
+                    vec![],
+                    Some(ModelOptions {
+                        model: "chosen".into(),
+                        reasoning_effort: Some("high".into()),
+                    }),
+                    async { Ok(None) },
+                )
+                .await;
+            assert_eq!(result, Ok(Reply::Text("OK".into())));
+            assert_eq!(svc.settings(), saved);
+            assert_eq!(
+                AiService::open(dir.path())
+                    .settings()
+                    .reasoning_effort
+                    .as_deref(),
+                Some("low")
+            );
+        }
     }
 
     #[tokio::test]
@@ -314,17 +453,21 @@ read_request session/new
 echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"here","configOptions":[{"type":"select","id":"model","currentValue":"old"}]}}'
 read_request session/set_config_option
 case "$line" in *custom-model*) ;; *) exit 1;; esac
-echo '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"type":"select","id":"model","currentValue":"custom-model"}]}}'
+echo '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"type":"select","id":"model","currentValue":"custom-model"},{"type":"select","id":"effort","category":"thought_level","currentValue":"low"}]}}'
+read_request session/set_config_option
+case "$line" in *'"configId":"effort"'*'"value":"high"'*) ;; *) exit 1;; esac
+echo '{"jsonrpc":"2.0","id":4,"result":{"configOptions":[{"type":"select","id":"model","currentValue":"custom-model"},{"type":"select","id":"effort","category":"thought_level","currentValue":"high"}]}}'
 read_request session/prompt
 echo '{"jsonrpc":"2.0","id":10,"method":"session/request_permission","params":{}}'
 read_request cancelled
 for session in other here; do
   printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK"}}}}\n' "$session"
 done
-echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+echo '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}'
 "#,
             );
             config.model = "custom-model".into();
+            config.reasoning_effort = Some("high".into());
             let svc = AiService::open(dir.path());
             let saved = svc.save(config).unwrap();
             let response = svc

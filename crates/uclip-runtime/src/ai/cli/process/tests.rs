@@ -358,7 +358,14 @@ mod unix {
     async fn check_launch(provider: AiProvider, path: &str, env: &Env, cli: &Path) {
         let launch = resolve_with(provider, path, env).unwrap();
         assert_eq!(launch.executable, cli);
-        let mut proc = spawn_launch(provider, launch, "", env.home.as_ref().unwrap()).unwrap();
+        let mut proc = spawn_launch(
+            provider,
+            launch,
+            &Default::default(),
+            env.home.as_ref().unwrap(),
+            0,
+        )
+        .unwrap();
         let mut out = String::new();
         proc.child
             .stdout

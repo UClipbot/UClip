@@ -106,6 +106,7 @@ assert.deepEqual(
     'allow-resize-auxiliary-corner',
     ...windowResizePermissions,
     'allow-ai-settings',
+    'allow-ai-codex-models',
     'allow-translation-settings',
     'allow-update-translation-settings',
     'allow-save-ai-settings',

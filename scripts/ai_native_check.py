@@ -1,5 +1,6 @@
 """Exercise WebKit, Tauri ACLs, a loopback model and disposable clipboard history."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import base64
 import json
 import os
 import subprocess
@@ -11,6 +12,7 @@ from pathlib import Path
 def run(invoke, invoke_current, execute, click, wait, switch, close_settings, capture):
     requests = []
     answers = []
+    release_response = threading.Event()
 
     class Model(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -20,6 +22,9 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
             data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             requests.append((self.path, self.headers.get('Authorization'), data))
             message = answers.pop(0)
+            if message is None:
+                release_response.wait(timeout=12)
+                message = {'content': ''}
             choice = {'message': message, 'finish_reason': 'tool_calls' if 'tool_calls' in message else 'stop'}
             body = json.dumps({'choices': [choice]}).encode()
             self.send_response(200)
@@ -40,6 +45,13 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
 
     def shown(selector):
         wait(lambda: execute('return !!document.querySelector(arguments[0])?.getClientRects().length', [selector]), selector, 6)
+
+    def select(selector, value):
+        assert execute("""const e = document.querySelector(arguments[0]);
+            e.value = arguments[1];
+            if (e.disabled || e.value !== arguments[1]) return false;
+            e.dispatchEvent(new Event('change', {bubbles:true}));
+            return true;""", [selector, value]), (selector, value)
 
     def check_split(left):
         assert execute('''
@@ -76,6 +88,7 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
         answers.append(message)
         field('#ai-prompt-input', prompt)
         click('[data-testid=ai-send]')
+        wait(lambda: not execute('return !!document.querySelector("[data-testid=ai-cancel]")'), 'AI response')
         shown(selector)
 
     def tool(name, **filters):
@@ -112,8 +125,14 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
         cli.write_text("""#!/usr/bin/python3
 import json, sys
 prompt = sys.stdin.read()
+if 'Reply with OK.' not in prompt:
+    assert sys.argv[sys.argv.index('--model') + 1] == 'fixture-model'
+    assert 'model_reasoning_effort="high"' in sys.argv
 if 'Reply with OK.' in prompt:
+    assert '--model' not in sys.argv and not any('model_reasoning_effort' in a for a in sys.argv)
     text = 'OK'
+elif '失败测试' in prompt:
+    sys.exit(1)
 elif '取消测试' in prompt:
     import time
     time.sleep(15)
@@ -188,9 +207,16 @@ print(json.dumps(dict(type='turn.completed')))
         check_split('.history-panel')
         assert execute('return document.querySelector("#history-search-panel").hidden')
         assert 'Codex' in execute('return document.querySelector(".ai-target-text").innerText')
+        shown('#ai-chat-model-select')
+        wait(lambda: execute('return !!document.querySelector(\'#ai-chat-model-select option[value="fixture-model"]\')'), 'Codex choices')
+        select('#ai-chat-model-select', 'fixture-model')
+        assert execute('return [...document.querySelector("#ai-chat-effort").options].map(o=>o.value)') == ['', 'low', 'high']
+        select('#ai-chat-effort', 'high')
+        assert action('ai_settings')['model'] == ''
         field('#ai-prompt-input', '取消测试')
         click('[data-testid=ai-send]')
         shown('[data-testid=ai-cancel]')
+        assert execute('return document.querySelector("#ai-chat-model-select").disabled && document.querySelector("#ai-chat-effort").disabled')
         assert '取消测试' in transcript()
         click('[data-testid=ai-cancel]')
         wait(lambda: '已取消' in transcript(), 'cancellation feedback')
@@ -211,17 +237,36 @@ print(json.dumps(dict(type='turn.completed')))
         assert '正则' in execute('return document.querySelector(".ai-match-filters").innerText')
         click(row)
         shown(results + ' .clip-row.selected')
+        selected = execute('return document.querySelector(".clip-row.selected").dataset.clipId')
+
+        def same_selection():
+            assert execute('return document.querySelector(arguments[0])?.dataset.clipId', [results + ' .clip-row.selected']) == selected
+            assert execute('return document.querySelectorAll(arguments[0]).length', [row]) == 2
+
+        field('#ai-prompt-input', '取消测试')
+        click('[data-testid=ai-send]')
+        shown('[data-testid=ai-cancel]')
+        same_selection()
+        click('[data-testid=ai-cancel]')
+        shown('[data-testid=ai-error]')
+        same_selection()
+        field('#ai-prompt-input', '失败测试')
+        click('[data-testid=ai-send]')
+        shown('[data-testid=ai-error]')
+        same_selection()
         assert not execute('return !!document.querySelector("[data-testid=ai-attached-clip]")')
         click('[data-testid=ai-attach-selected]')
         assert execute('return document.querySelector("[data-testid=ai-attached-clip]").innerText.includes("项目周报草稿")')
         field('#ai-prompt-input', '帮我润色这份周报')
         click('[data-testid=ai-send]')
         shown('[data-testid=ai-questions]')
-        assert not execute('return !!document.querySelector(".ai-matches, [data-testid=ai-search-results], [data-testid=ai-processed-preview]")')
+        same_selection()
+        assert not execute('return !!document.querySelector(".ai-matches, [data-testid=ai-processed-preview]")')
         click('[data-testid=ai-other]')
         field('[data-testid=ai-answer-input]', '延迟回答测试')
         click('[data-testid=ai-submit-answers]')
         shown('[data-testid=ai-cancel]')
+        same_selection()
         click('[data-testid=ai-cancel]')
         shown('[data-testid=ai-answer-input]')
         assert execute('return document.querySelector("[data-testid=ai-answer-input]").value') == '延迟回答测试'
@@ -230,6 +275,13 @@ print(json.dumps(dict(type='turn.completed')))
         shown('[data-testid=ai-processed-preview]')
         assert '简明正式' in transcript() and '本周项目进展汇总' in transcript()
         assert '延迟回答测试' not in transcript()
+        field('#ai-prompt-input', '取消测试')
+        click('[data-testid=ai-send]')
+        shown('[data-testid=ai-cancel]')
+        assert '本周项目进展汇总' in execute('return document.querySelector(".ai-temp-preview-body").textContent')
+        click('[data-testid=ai-cancel]')
+        shown('[data-testid=ai-error]')
+        shown('[data-testid=ai-processed-preview]')
         action('open_ai_settings')
         wait(lambda: switch('settings'), 'disable AI')
         shown('#ai-cli-path')
@@ -256,6 +308,7 @@ print(json.dumps(dict(type='turn.completed')))
             click('[data-testid=ai-enable-toggle]')
             field('#ai-base-url', f'http://127.0.0.1:{server.server_port}/v1')
             field('#ai-model', 'demo-model')
+            select('#ai-effort', 'low')
             field('#ai-api-key', 'fixture-token')
             answers.append({'content': 'OK'})
             click('[data-testid=ai-test-connection]')
@@ -263,6 +316,8 @@ print(json.dumps(dict(type='turn.completed')))
             execute('document.querySelector("[data-testid=ai-save-settings]").scrollIntoView({block:"center"})')
             click('[data-testid=ai-save-settings]')
             wait(lambda: invoke_current('ai_settings')['value']['hasKey'], 'settings saved')
+            assert requests[-1][2]['reasoning_effort'] == 'low'
+            assert invoke_current('ai_settings')['value']['reasoningEffort'] == 'low'
             execute('document.querySelector(".settings-content").scrollTop = 0')
             capture('ai-settings')
             close_settings()
@@ -271,6 +326,7 @@ print(json.dumps(dict(type='turn.completed')))
             shown('.ai-target-text strong')
             assert 'CLI reply' not in transcript()
             click('[data-testid=footer-ai]')
+            wait(lambda: execute('return innerWidth') == base_width, 'assistant finished closing')
             assert execute('return document.querySelector("#history-search").value') == '临时'
             field('#history-search', '')
             wait(lambda: execute('return document.querySelectorAll("[data-row-main]").length') == 4, 'history rows')
@@ -280,7 +336,17 @@ print(json.dumps(dict(type='turn.completed')))
             execute('''const e = document.querySelector('#ai-prompt-input');
                 e.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter',code:'Enter',isComposing:true,bubbles:true}));''')
             assert len(requests) == 1
+            assert execute('return document.querySelector("#ai-chat-effort").value') == 'low'
+            select('#ai-chat-model-select', ' ')
+            field('#ai-chat-model', 'temporary-model')
+            select('#ai-chat-effort', 'high')
             submit('查找临时记录', tool('search_history', query='临时'), row)
+            assert requests[-1][2]['model'] == 'temporary-model'
+            assert requests[-1][2]['reasoning_effort'] == 'high'
+            assert 'think' not in requests[-1][2]
+            assert action('ai_settings')['model'] == 'demo-model'
+            select('#ai-chat-model-select', 'demo-model')
+            select('#ai-chat-effort', '')
             check_split(results)
             assert '查找临时记录' in transcript() and '本机找到 3 条记录' in transcript()
             assert '上周的会议链接' not in transcript()
@@ -307,6 +373,7 @@ print(json.dumps(dict(type='turn.completed')))
             prompt = '删除内容中带有“临时”的文本'
             # Only a structured tool call should trigger a preview, regardless of prompt or prose.
             submit(prompt, {'content': 'trash_history({"query":"临时"})'}, '[data-testid=ai-result]')
+            assert 'reasoning_effort' not in requests[-1][2]
             check_split('.history-panel')
             assert '查找临时记录' not in str(requests[-1])
             assert not execute('return !!document.querySelector(".ai-matches")')
@@ -506,20 +573,130 @@ print(json.dumps(dict(type='turn.completed')))
             wait(lambda: '已收到日期' in transcript(), 'answer text question')
             assert [m['content'] for m in requests[-1][2]['messages'][1:]] == ['需要确认时间', '你要查哪一天？', '上周一']
             # A filtered window past the first 100 results must not fall back to ordinary history.
-            for i in range(107):
-                action('create_text', text=f'分页记录 {i:03d}')
+            execute("""window.fixtureRows = 'pending';
+                (async () => {
+                  for(let i = 0; i < 107; i++) {
+                    await window.__TAURI_INTERNALS__.invoke('create_text', {text:'分页记录 ' + String(i).padStart(3,'0')});
+                  }
+                })().then(() => window.fixtureRows = 'ok', () => window.fixtureRows = 'failed');""")
+            wait(lambda: execute("return window.fixtureRows !== 'pending'"), 'pagination data ready')
+            assert execute('return window.fixtureRows') == 'ok'
             action('create_text', text='无关内容')
             submit('列出分页记录', tool('search_history', query='分页记录'), row)
             before = len(requests)
+            answers.append(None)
+            field('#ai-prompt-input', '等待下一项结果')
+            click('[data-testid=ai-send]')
+            wait(lambda: len(requests) == before + 1, 'next request in flight')
+            shown('[data-testid=ai-cancel]')
             execute('''const list = document.querySelector(".history-scroll");
                 list.scrollTop = list.scrollHeight;''')
             shown(results + ' [data-history-index="106"] [data-row-main]')
             assert execute('''return document.querySelector('[data-history-index="106"]').textContent.includes('分页记录 000')''')
-            assert len(requests) == before
+            assert len(requests) == before + 1
+            release_response.set()
+            shown('[data-testid=ai-error]')
+            shown(results + ' [data-history-index="106"] [data-row-main]')
+            submit('删除分页记录', tool('trash_history', query='分页记录 000'), '.ai-confirm-trash')
+            field('#ai-prompt-input', '改成别的操作')
+            shown('.ai-match')
+            assert not execute('return !!document.querySelector(".ai-confirm-trash")')
+            click('.ai-matches-title button')
+            assert not execute('return !!document.querySelector(".ai-matches")')
             execute('''document.querySelector('#ai-prompt-input').dispatchEvent(
                 new KeyboardEvent('keydown', {key:'Escape', code:'Escape', bubbles:true}));''')
             shown('#history-search')
             assert not execute('return !!document.querySelector(".ai-matches, #ai-assistant-panel")')
+            # Isolated clipboard pixels. No real desktop data or provider is involved.
+            from clipboard_native_check import Client
+            assert os.environ['UCLIP_FIXTURE_DISPLAY'] == '1'
+            source = Client(['target/debug/examples/clipboard_fixture'], os.environ, subprocess.DEVNULL)
+            try:
+                def put_image(w, h, rgba):
+                    source.send(dict(op='set', kind='image', width=w, height=h, rgba=rgba))
+                    return wait(lambda: next((item for item in history() if item['kind']=='image' and item['width']==w), None), 'image captured')
+                other = put_image(8, 8, [22,88,180,255]*64)
+                ruler = put_image(160, 36, [v for y in range(36) for x in range(160)
+                    for v in ([24,24,24,255] if x%8 == 0 and y < (18 if x%40 == 0 else 10) else [253,210,77,255])])
+                action('update_clip_note', request=dict(id=ruler['id'], expectedRevision=ruler['revision'], note='private annotation'))
+            finally:
+                source.close()
+            subprocess.run(['xdotool', 'windowsize', window, '750', '620'], check=True)
+            wait(lambda: execute('return innerWidth > 700 && innerWidth < 800 && innerHeight > 530'), 'image search window resized')
+            click('[data-testid=footer-ai]')
+            shown('#ai-search-mode')
+            confirm = '[data-testid=ai-scan-confirm]'
+            before = len(requests)
+            submit('找画有 ruler 的图片', tool('search_history', kind='image', visual='ruler'), confirm)
+            assert len(requests) == before + 1 and 'image_url' not in str(requests[-1][2])
+            assert '2 张' in execute('return document.querySelector(arguments[0]).textContent', [confirm])
+            capture('ai-scan')
+            yellow = dict(index=1, matches=True, description='一把黄色的尺子', tags=['尺子'], text='15 cm')
+            blue = dict(index=2, matches=False, description='蓝色方块', tags=['square'], text='Sample 123')
+            answers.append(dict(content=json.dumps(dict(images=[yellow,blue]))))
+            click(confirm)
+            shown(row)
+            def sent_images():
+                payload = requests[-1][2]
+                assert 'tools' not in payload and 'private annotation' not in str(payload) and ruler['id'] not in str(payload)
+                return [base64.b64decode(i['image_url']['url'].split(',')[1]) for i in payload['messages'][1]['content'] if i['type']=='image_url']
+            pixels = sent_images()
+            assert [int.from_bytes(png[16:20],'big') for png in pixels] == [160,8]
+            assert action('image_insight',id=ruler['id'])['description'] == yellow['description']
+            assert action('image_insight',id=other['id'])['visibleText'] == blue['text']
+            assert next(i for i in history() if i['id']==ruler['id'])['note'] == 'private annotation'
+            assert execute('return document.querySelector(arguments[0]).closest("[data-clip-id]").dataset.clipId',[row]) == ruler['id']
+            click(row)
+            press_row('Space')
+            shown('.ai-image-note summary')
+            click('.ai-image-note summary')
+            capture('ai-image-note')
+            click('.detail-toolbar button')
+            shown(row)
+            def local_search(mode, term, expected):
+                previous = len(requests)
+                select('#ai-search-mode', mode)
+                field('#ai-prompt-input', term)
+                click('[data-testid=ai-send]')
+                shown(confirm)
+                wait(lambda: execute('return document.querySelector(arguments[0])?.closest("[data-clip-id]").dataset.clipId',[row]) == expected, 'cached image match')
+                assert '1 张' in execute('return document.querySelector(arguments[0]).textContent', [confirm])
+                assert len(requests) == previous
+            previous = len(requests)
+            select('#ai-search-mode', 'text')
+            field('#ai-prompt-input', '')
+            click('[data-testid=ai-send]')
+            wait(lambda: execute('return document.querySelectorAll(arguments[0]).length === 2', [row]), 'cached images with any writing')
+            assert len(requests) == previous
+            local_search('text', 'sample 123', other['id'])
+            click('[data-testid=ai-scan-skip]')
+            local_search('object', 'Ruler', ruler['id'])
+            answers.append(dict(content=json.dumps(dict(images=[dict(blue,index=1)]))))
+            click(confirm)
+            wait(lambda: len(requests) == before+3 and not execute('return !!document.querySelector("[data-testid=ai-cancel]")'), 'unmatched image scanned')
+            assert sent_images() == [pixels[1]]
+            shown(row)
+            click(row)
+            press_row('Space')
+            shown('.ai-image-note summary')
+            click('.ai-image-note summary')
+            click('.ai-image-note button')
+            wait(lambda: action('image_insight', id=ruler['id']) is None, 'clear only the AI note')
+            assert next(i for i in history() if i['id']==ruler['id'])['note'] == 'private annotation'
+            assert action('image_insight',id=other['id'])['visibleText'] == blue['text']
+            click('.detail-toolbar button')
+            shown(row)
+            click(row)
+            click('[data-testid=ai-attach-selected]')
+            shown('[data-testid=ai-quick-read]')
+            click('[data-testid=ai-quick-read]')
+            capture('ai-attachment')
+            answers.append(dict(content='15 cm'))
+            click('[data-testid=ai-send]')
+            shown('[data-testid=ai-processed-preview]')
+            assert sent_images() == [pixels[0]]
+            assert '15 cm' in execute('return document.querySelector(".ai-temp-preview-body").textContent')
+            print('PASS image search approval, local object and OCR hits, unmatched-only rescan, separate AI notes and attached-image OCR', flush=True)
             print('PASS AI split view, interactive questions and retries, CLI and API settings, local search, main row actions, versioned Trash confirmation, explicit attachment, copy and save')
         finally:
             server.shutdown()

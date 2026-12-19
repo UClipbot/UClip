@@ -15,8 +15,12 @@ export const searchQuickPaste = (token: string, request: number, query: string) 
   invoke<QuickPasteItem[]>('search_quick_paste', { token, request, query });
 export const selectQuickPaste = (token: string, slot: number, search?: number, paste?: boolean) =>
   invoke<CopyResult>('select_quick_paste', { token, slot, search, paste });
-export const pinQuickPasteImage = (token: string, slot: number, search?: number) =>
-  invoke<void>('pin_quick_paste_image', { token, slot, search });
+export const pinQuickPasteImage = (
+  token: string,
+  slot: number,
+  search?: number,
+  keepOpen = false,
+) => invoke<void>('pin_quick_paste_image', { token, slot, search, keepOpen });
 export const editQuickPaste = (token: string, slot: number, search?: number) =>
   invoke<void>('edit_quick_paste', { token, slot, search });
 export const takePendingQuickPasteEdit = () =>

@@ -7,6 +7,8 @@ import {
   AI_DEFAULT_PROVIDER,
   AI_ERROR_CODES,
   aiErrorMessageKey,
+  aiModelEfforts,
+  aiModelOptions,
   aiProviderLabelKey,
   buildAiSettingsRequest,
   canReuseSavedKey,
@@ -98,6 +100,29 @@ describe('AI error mapping', () => {
 });
 
 describe('provider modes, defaults, and snapshot compatibility', () => {
+  test('model choices respect client levels and preserve only model settings in a turn', () => {
+    const catalog = [{ model: 'fixture', efforts: ['low', 'high'] }];
+    expect(aiModelEfforts('codex', ' fixture ', catalog)).toEqual(['low', 'high']);
+    expect(aiModelEfforts('codex', 'custom', catalog)).toContain('xhigh');
+    expect(aiModelEfforts('ollama', 'custom', [])).not.toContain('xhigh');
+    expect(aiModelEfforts('ollama', 'qwen3:4b', [])).toEqual(['none', 'on']);
+    expect(aiModelEfforts('ollama', 'gpt-oss:20b', [])).toEqual(['low', 'medium', 'high']);
+    expect(aiModelEfforts('openai', 'gpt-4o-mini', [])).toEqual([]);
+    expect(aiModelEfforts('workbuddy', 'default-model', [])).toContain('enabled');
+    const saved = { ...savedCodex, model: ' fixture ', reasoningEffort: 'high' };
+    expect(aiModelOptions(saved)).toEqual({ model: 'fixture', reasoningEffort: 'high' });
+    const draft = draftFromAiSettingsSnapshot(saved);
+    for (const mode of ['test', 'save'] as const) {
+      expect(buildAiSettingsRequest(draft, saved, mode)).toMatchObject({
+        ok: true,
+        request: { model: 'fixture', reasoningEffort: 'high' },
+      });
+    }
+    const other = switchAiProviderDraft(draft, 'ollama', saved);
+    expect(other.reasoningEffort).toBeUndefined();
+    expect(switchAiProviderDraft(other, 'codex', saved).reasoningEffort).toBe('high');
+  });
+
   test('defaults to local CLI codex and classifies CLI vs API providers', () => {
     expect(AI_DEFAULT_PROVIDER).toBe('codex');
     for (const cli of AI_CLI_PROVIDERS) {
@@ -442,13 +467,18 @@ describe('readiness, target display, attachment rules, and request IDs', () => {
     }
   });
 
-  test('allows attaching only a single non-deleted text clip', () => {
+  test('allows one versioned text or image attachment outside Trash', () => {
     expect(isAttachableClip(baseClip, 1, 'all', true)).toBe(true);
     expect(isAttachableClip(baseClip, 0, 'all', true)).toBe(false);
     expect(isAttachableClip(baseClip, 2, 'all', true)).toBe(false);
     expect(isAttachableClip({ ...baseClip, deleted: true }, 1, 'all', true)).toBe(false);
     expect(isAttachableClip(baseClip, 1, 'trash', true)).toBe(false);
-    expect(isAttachableClip({ ...baseClip, type: 'image' }, 1, 'all', true)).toBe(false);
+    const image = { ...baseClip, type: 'image' as const, image: 'thumbnail' };
+    expect(isAttachableClip(image, 1, 'all', true)).toBe(true);
+    expect(isAttachableClip(image, 1, 'trash', true)).toBe(false);
+    expect(isAttachableClip(image, 2, 'all', true)).toBe(false);
+    expect(isAttachableClip({ ...image, revision: undefined }, 1, 'all', true)).toBe(false);
+    expect(toAttachedClip(image).thumbnail).toBe('thumbnail');
     expect(isAttachableClip({ ...baseClip, type: 'file' }, 1, 'all', true)).toBe(false);
     expect(isAttachableClip({ ...baseClip, revision: undefined }, 1, 'all', true)).toBe(false);
     expect(

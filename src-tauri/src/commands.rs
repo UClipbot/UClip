@@ -360,9 +360,9 @@ pub async fn pin_preview_image(
         .await?;
     let image = pinned_image::PinnedImageData::try_from(payload)?;
     validate_preview()?;
-    pinned_image::open(&window, image).await?;
+    pinned_image::open(&window, image, false).await?;
     if let Some(token) = token.as_deref() {
-        let _ = hover_preview::hide(app, Some(token), false);
+        let _ = hover_preview::hide(app, Some(token), true);
     }
     Ok(())
 }

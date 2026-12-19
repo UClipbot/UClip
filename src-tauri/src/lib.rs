@@ -154,6 +154,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::bootstrap,
             ai::ai_settings,
+            ai::ai_codex_models,
             ai::save_ai_settings,
             ai::test_ai_connection,
             ai::open_ai_settings,
@@ -163,6 +164,9 @@ pub fn run() {
             translation::update_translation_settings,
             translation::bubble::translate_button,
             ai::ai_generate,
+            ai::ai_scan_images,
+            ai::image_insight,
+            ai::clear_image_insight,
             ai::cancel_ai,
             ai::confirm_ai_trash,
             ai::copy_ai_result,

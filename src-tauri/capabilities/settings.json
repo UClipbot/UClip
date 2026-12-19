@@ -11,6 +11,7 @@
     "allow-translation-settings",
     "allow-update-translation-settings",
     "allow-ai-settings",
+    "allow-ai-codex-models",
     "allow-plugins-list",
     "allow-refresh-plugin-market",
     "allow-install-market-plugin",

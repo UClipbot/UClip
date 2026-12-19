@@ -2,7 +2,8 @@
 mod acp;
 mod process;
 
-use super::{tools, AiError, AiProvider, ChatMessage, ChatMode, Reply};
+use super::{tools, AiError, AiProvider, ChatInput, ChatMessage, ChatMode, ModelOptions, Reply};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -11,14 +12,20 @@ use tokio::{
     process::Child,
 };
 
-fn format_input(messages: &[ChatMessage], mode: ChatMode) -> Result<String, AiError> {
+fn format_input(
+    messages: &[ChatMessage],
+    mode: ChatMode,
+    with_images: bool,
+) -> Result<String, AiError> {
     let [system, user, followup @ ..] = messages else {
         return Err(AiError::Config);
     };
     if system.role != "system" || user.role != "user" {
         return Err(AiError::Config);
     }
-    if !followup.is_empty() && (mode == ChatMode::PlainText || followup.len() % 2 != 0) {
+    if !followup.is_empty()
+        && ((!with_images && mode == ChatMode::PlainText) || !followup.len().is_multiple_of(2))
+    {
         return Err(AiError::Config);
     }
     let mut input = format!(
@@ -61,32 +68,79 @@ Available definitions: {}
 pub(super) async fn execute(
     provider: AiProvider,
     cli_path: &str,
-    model: &str,
-    messages: &[ChatMessage],
-    mode: ChatMode,
+    options: &ModelOptions,
+    input: ChatInput<'_>,
     timeout: Duration,
     max_response_bytes: usize,
 ) -> Result<Reply, AiError> {
-    let input = format_input(messages, mode)?;
+    let ChatInput {
+        messages,
+        mode,
+        images,
+    } = input;
+    let mut input = format_input(messages, mode, !images.is_empty())?;
 
-    let cwd = tempfile::Builder::new()
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let cwd = builder
         .prefix("uclip-ai-")
         .tempdir()
         .map_err(|_| AiError::Storage)?;
-    let mut process = process::spawn(provider, cli_path, model, cwd.path())?;
+    if provider == AiProvider::Codex {
+        // The CLI accepts paths only. Use private files inside this request's
+        // disposable directory, removed on success, error and cancellation.
+        use std::io::Write;
+        for (index, image) in images.iter().enumerate() {
+            let mut file = std::fs::File::options();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                file.mode(0o600);
+            }
+            file.create_new(true)
+                .write(true)
+                .open(cwd.path().join(format!("image-{index}.png")))
+                .and_then(|mut f| f.write_all(image))
+                .map_err(|_| AiError::Storage)?;
+        }
+    } else if provider == AiProvider::ClaudeCode && !images.is_empty() {
+        let mut content = vec![json!({"type":"text","text":input})];
+        content.extend(images.iter().map(|image| {
+            json!({"type":"image","source":{
+                "type":"base64","media_type":"image/png","data":STANDARD.encode(image)
+            }})
+        }));
+        input = json!({"type":"user","message":{"role":"user","content":content}}).to_string();
+        input.push('\n');
+    }
+    let mut process = process::spawn(provider, cli_path, options, cwd.path(), images.len())?;
     let result = tokio::time::timeout(timeout, async {
         match provider {
             AiProvider::Antigravity | AiProvider::Workbuddy => {
                 acp::prompt(
                     &mut process.child,
                     cwd.path(),
-                    model,
+                    options,
                     &input,
+                    images,
                     max_response_bytes,
                 )
                 .await
             }
-            _ => print(&mut process.child, provider, &input, max_response_bytes).await,
+            _ => {
+                print(
+                    &mut process.child,
+                    provider,
+                    &input,
+                    !images.is_empty(),
+                    max_response_bytes,
+                )
+                .await
+            }
         }
     })
     .await
@@ -128,6 +182,7 @@ async fn print(
     child: &mut Child,
     provider: AiProvider,
     input: &str,
+    with_images: bool,
     limit: usize,
 ) -> Result<String, AiError> {
     let mut stdin = child.stdin.take().ok_or(AiError::CliFailed)?;
@@ -163,7 +218,16 @@ async fn print(
     match provider {
         AiProvider::Codex => codex_result(&bytes),
         AiProvider::ClaudeCode => {
-            let result: Value = serde_json::from_slice(&bytes).map_err(|_| AiError::Response)?;
+            // With image input Claude emits JSONL. Only its final result is an answer.
+            let answer = if with_images {
+                bytes
+                    .rsplit(|b| *b == b'\n')
+                    .find(|line| !line.trim_ascii().is_empty())
+                    .ok_or(AiError::Response)?
+            } else {
+                &bytes
+            };
+            let result: Value = serde_json::from_slice(answer).map_err(|_| AiError::Response)?;
             if result["type"] != "result"
                 || result["subtype"] != "success"
                 || result["is_error"] == true
