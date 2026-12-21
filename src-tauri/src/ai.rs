@@ -939,7 +939,7 @@ mod tests {
     #[tokio::test]
     async fn questions_reply_creates_no_copy_authorization_or_trash_token() {
         use std::{
-            io::{Read, Write},
+            io::{BufRead, BufReader, Read, Write},
             net::TcpListener,
             thread,
         };
@@ -948,18 +948,39 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            // Closing with unread request bytes can reset the connection on Windows.
+            let mut reader = BufReader::new(stream);
+            let mut content_length = None;
+            for line in reader.by_ref().lines() {
+                let line = line.unwrap();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.trim().eq_ignore_ascii_case("content-length") {
+                        content_length = Some(value.trim().parse::<u64>().unwrap());
+                    }
+                }
+            }
+            let length = content_length.expect("expected a JSON request with Content-Length");
+            let mut body = reader.by_ref().take(length);
+            assert_eq!(
+                std::io::copy(&mut body, &mut std::io::sink()).unwrap(),
+                length
+            );
+            let mut stream = reader.into_inner();
             let body = r#"{"done":true,"done_reason":"stop","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"ask_user","arguments":{"questions":[{"title":"Target?","options":["JSON","YAML"]},{"title":"Notes?"}]}}}]}}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
         });
 
         let dir = tempfile::tempdir().unwrap();
