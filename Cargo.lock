@@ -5899,7 +5899,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "uclip-cli"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -5924,7 +5924,7 @@ dependencies = [
 
 [[package]]
 name = "uclip-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.23.1",
  "regex",
@@ -5944,7 +5944,7 @@ dependencies = [
 
 [[package]]
 name = "uclip-desktop"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -5987,7 +5987,7 @@ dependencies = [
 
 [[package]]
 name = "uclip-runtime"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
