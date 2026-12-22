@@ -8,8 +8,10 @@ export function useAiSettings(active: boolean) {
   const refresh = useCallback(async () => {
     const request = ++generation.current;
     const next = await aiClient.getSettings().catch(() => null);
-    if (request === generation.current) {
-      setSettings((previous) => (previous?.revision === next?.revision ? previous : next));
+    // A failed focus refresh is not an instruction to unmount a running chat.
+    // Requests still use the last confirmed revision, checked again by the desktop.
+    if (next && request === generation.current) {
+      setSettings((previous) => (previous?.revision === next.revision ? previous : next));
     }
   }, []);
 

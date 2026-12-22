@@ -24,6 +24,12 @@ try {
       );
     }, id);
   await rows.first().waitFor();
+  // Exercise search shortcuts with the search panel initially visible.
+  await page.getByTestId('footer-settings').click();
+  const showByDefault = page.locator('#show-search-by-default');
+  await showByDefault.check();
+  await page.keyboard.press('Escape');
+  await page.locator('#history-search').waitFor();
   for (const theme of ['light', 'dark']) {
     await page.evaluate((theme) => {
       document.documentElement.dataset.theme = theme;
@@ -50,7 +56,7 @@ try {
   const expected = await page.locator('.clip-row.selected .clip-excerpt').allTextContents();
   assert.equal(await page.locator('.selection-toolbar').count(), 0);
   await page.keyboard.press('Control+c');
-  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  const copied = (await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, '\n');
   assert.equal(copied.replace(/\n\s*\n/g, '\n'), expected.join('\n'));
   assert.ok(copied.includes('\n\n'), 'original blank lines are preserved');
   const before = await rows.count();
@@ -96,7 +102,7 @@ try {
   await page.waitForFunction(() => document.activeElement?.id === 'history-search');
   await search.fill('no-such-item-123');
   await rows.first().waitFor({ state: 'detached' });
-  assert.equal(await page.getByRole('button', { name: /^(Reset|Clear search)$/ }).count(), 0);
+  assert.equal(await toolbar.getByRole('button', { name: 'Clear search' }).count(), 1);
   await page.keyboard.press('Control+f');
   await toolbar.waitFor({ state: 'hidden' });
   assert.equal(await page.locator('.filter-bar').count(), 0);
@@ -116,7 +122,8 @@ try {
   await textRows.nth(1).click({ modifiers: ['Control'] });
   await textRows.nth(0).click({ button: 'right' });
   assert.equal(await page.locator('.clip-row.selected').count(), 2);
-  assert.equal(await page.getByRole('menuitem').count(), 1);
+  assert.equal(await page.getByTestId('copy-history-item').count(), 1);
+  assert.equal(await page.getByTestId('toggle-pin').count(), 0);
   await page.getByTestId('delete-history-item').click();
   await page.waitForFunction(
     (before) => document.querySelectorAll('[data-row-main]').length === before - 2,
@@ -139,11 +146,17 @@ try {
   }
   await page.keyboard.press('Shift+ArrowDown');
   assert.equal(await page.locator('[data-row-main][aria-pressed=true]').count(), 2);
-  await rows.last().click();
+  await rows.last().click({ position: { x: 40, y: 20 } });
   await page.keyboard.press('Delete');
   await waitForFocusedClip(clipIds.at(-2));
+  // Settle the jump from the last row before opening a menu, which dismisses on scroll.
+  await rows.first().scrollIntoViewIfNeeded();
   await rows.first().click({ button: 'right' });
-  await page.getByTestId('delete-history-item').click();
+  await page.getByTestId('view-history-item').waitFor();
+  assert.equal(await page.getByTestId('delete-history-item').count(), 0);
+  await page.getByTestId('view-history-item').press('Escape');
+  await page.getByRole('menu').waitFor({ state: 'detached' });
+  await page.locator('.clip-row .row-delete').first().click();
   await waitForFocusedClip(clipIds[3]);
   assert.equal(await rows.count(), before - 4);
   await search.fill('brand-assets.zip');
@@ -159,7 +172,6 @@ try {
   await page.locator('#history-search').fill('no-such-item-123');
   await page.waitForFunction(() => !document.querySelector('.clip-row.selected'));
   await page.getByTestId('footer-settings').click();
-  const showByDefault = page.getByRole('checkbox', { name: 'Show search and filters by default' });
   assert.equal(await showByDefault.isChecked(), true);
   await showByDefault.uncheck();
   await page.reload();

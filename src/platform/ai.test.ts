@@ -8,6 +8,8 @@ import {
   AI_DEFAULT_TEST_TIMEOUT_SECONDS,
   AI_ERROR_CODES,
   AI_MAX_ATTACHED_CLIPS,
+  AI_MAX_HISTORY_BYTES,
+  AI_MAX_HISTORY_TURNS,
   aiErrorMessageKey,
   aiModelEfforts,
   aiModelOptions,
@@ -23,6 +25,7 @@ import {
   describeAttachmentRejection,
   draftFromAiSettingsSnapshot,
   evaluateAttachableClips,
+  extractAiConversationHistory,
   formatAiEndpoint,
   formatAttachedClipsTitle,
   getAiConnectionMode,
@@ -846,5 +849,117 @@ describe('multi-clip attachment rules, snapshots, and IPC payloads', () => {
       reason: 'mixed',
       count: 13,
     });
+  });
+});
+
+describe('multi-turn conversation history extraction', () => {
+  test('extracts only completed plain-text Q&A turns without attachments, errors, searches, or commands', () => {
+    const turns = [
+      {
+        prompt: '  First question  ',
+        attachedClips: [toAttachedClip(baseClip)],
+        reply: { kind: 'text', text: '  First answer  ' },
+      },
+      {
+        prompt: '/search invoice',
+        localCommand: true,
+        reply: { kind: 'history', total: 3 },
+      },
+      {
+        prompt: '/list',
+        localCommand: true,
+        reply: { kind: 'text', text: 'should be skipped as command' },
+      },
+      {
+        prompt: 'Recent search label',
+        restored: true,
+        reply: { kind: 'text', text: 'should be skipped as restored' },
+      },
+      {
+        prompt: 'Delete old drafts',
+        reply: { kind: 'history', total: 2 },
+      },
+      {
+        prompt: 'Failed prompt',
+        reply: { kind: 'error', key: 'ai_error_cancelled' },
+      },
+      {
+        prompt: 'Clarify me',
+        reply: { kind: 'questions', questions: [{ title: 'Which?', options: ['A', 'B'] }] },
+      },
+      {
+        prompt: 'Skipped me',
+        reply: { kind: 'skipped', questions: [] },
+      },
+      {
+        prompt: 'Still running',
+        reply: { kind: 'pending' },
+      },
+      {
+        prompt: 'Bad\0nul',
+        reply: { kind: 'text', text: 'Answer' },
+      },
+      {
+        prompt: 'Second question',
+        attachedClips: [
+          toAttachedClip({
+            ...baseClip,
+            id: 'img-9',
+            type: 'image',
+            image: 'data:image/png;base64,SECRET',
+          }),
+        ],
+        reply: { kind: 'text', text: 'Second answer' },
+      },
+    ];
+
+    const history = extractAiConversationHistory(turns);
+    expect(history).toEqual([
+      { user: 'First question', assistant: 'First answer' },
+      { user: 'Second question', assistant: 'Second answer' },
+    ]);
+    const serialized = JSON.stringify(history);
+    expect(serialized).not.toContain('clip-1');
+    expect(serialized).not.toContain('rev-1');
+    expect(serialized).not.toContain('Hello');
+    expect(serialized).not.toContain('SECRET');
+    expect(serialized).not.toContain('img-9');
+  });
+
+  test('bounds history by max turn count and exact UTF-8 byte budget keeping the newest contiguous suffix', () => {
+    const many = Array.from({ length: AI_MAX_HISTORY_TURNS + 4 }, (_, index) => ({
+      prompt: `Q${index + 1}`,
+      reply: { kind: 'text' as const, text: `A${index + 1}` },
+    }));
+    const capped = extractAiConversationHistory(many);
+    expect(capped).toHaveLength(AI_MAX_HISTORY_TURNS);
+    expect(capped[0]).toEqual({ user: 'Q5', assistant: 'A5' });
+    expect(capped[capped.length - 1]).toEqual({
+      user: `Q${AI_MAX_HISTORY_TURNS + 4}`,
+      assistant: `A${AI_MAX_HISTORY_TURNS + 4}`,
+    });
+
+    // Multi-byte Chinese characters are 3 UTF-8 bytes each.
+    const cjkTurns = [
+      { prompt: '一', reply: { kind: 'text' as const, text: '二' } }, // 6 bytes
+      { prompt: '三四', reply: { kind: 'text' as const, text: '五六' } }, // 12 bytes
+      { prompt: '七八', reply: { kind: 'text' as const, text: '九十' } }, // 12 bytes
+    ];
+    // Budget 24 bytes fits the last two turns (12 + 12 = 24), dropping the oldest.
+    expect(extractAiConversationHistory(cjkTurns, AI_MAX_HISTORY_TURNS, 24)).toEqual([
+      { user: '三四', assistant: '五六' },
+      { user: '七八', assistant: '九十' },
+    ]);
+    // Budget 23 bytes fits only the newest turn (12 bytes) and stops without skipping over a gap.
+    expect(extractAiConversationHistory(cjkTurns, AI_MAX_HISTORY_TURNS, 23)).toEqual([
+      { user: '七八', assistant: '九十' },
+    ]);
+    // Oversized newest turn alone returns empty safely.
+    expect(
+      extractAiConversationHistory([
+        { prompt: 'ok', reply: { kind: 'text', text: 'ok' } },
+        { prompt: '中'.repeat(AI_MAX_HISTORY_BYTES), reply: { kind: 'text', text: '文' } },
+      ]),
+    ).toEqual([]);
   });
 });

@@ -22,6 +22,7 @@ import {
   describeAiTarget,
   describeAttachedClips,
   describeAttachmentRejection,
+  extractAiConversationHistory,
   mergeAiAttachments,
   getAiReadiness,
   listedAiQuestion,
@@ -68,6 +69,7 @@ interface AiTurn {
   id: string;
   prompt: string;
   restored?: boolean;
+  localCommand?: boolean;
   options: AiModelOptions;
   clarifications: AiClarification[];
   attachedClips: AttachedClip[];
@@ -127,6 +129,7 @@ const IMAGE_PROMPTS_MANY = [
 ] as const;
 
 export interface AiAssistantBarProps {
+  visible?: boolean;
   settings: AiSettingsSnapshot;
   refreshSettings: () => Promise<void>;
   panelRef?: RefObject<HTMLElement | null>;
@@ -142,6 +145,7 @@ export interface AiAssistantBarProps {
 }
 
 export default function AiAssistantBar({
+  visible = true,
   settings,
   refreshSettings,
   panelRef,
@@ -178,7 +182,6 @@ export default function AiAssistantBar({
   const generating = latest?.reply.kind === 'pending';
   const awaitingAnswers = latest?.reply.kind === 'questions';
   const history = preview?.kind === 'history' ? preview : null;
-  const searchId = history && !history.trash ? history.requestId : undefined;
   const attachedKind =
     attachedClips.length > 0 ? (attachedClips[0]!.type === 'image' ? 'image' : 'text') : null;
 
@@ -187,6 +190,10 @@ export default function AiAssistantBar({
   const questionRef = useRef<HTMLDivElement>(null);
   const composingRef = useRef(false);
   const mountedRef = useRef(true);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const sessionEpochRef = useRef(0);
+  const lastTrashIdRef = useRef<string | null>(null);
   // The desktop also holds the last completed reply for copy or Trash approval.
   const active = useRef<{
     id: string;
@@ -203,60 +210,101 @@ export default function AiAssistantBar({
     if (request) void aiClient.cancel(request.id).catch(() => {});
   }
 
-  // Paging follows the visible search, even across a pending or cancelled turn.
-  useEffect(() => {
-    if (!searchId) return;
-    return () => {
-      void aiClient.cancel(searchId).catch(() => {});
-    };
-  }, [searchId]);
+  function resetConversation() {
+    sessionEpochRef.current += 1;
+    releaseRequest();
+    inputHistory.clear();
+    setPrompt('');
+    setCommandIndex(0);
+    setRecentOpen(false);
+    setAttachedClips([]);
+    setExpandedId(undefined);
+    setTurns([]);
+    onPreviewChange(null);
+  }
 
+  function startNewConversation() {
+    resetConversation();
+    focusInput();
+  }
+
+  const activeTrashId = history?.trash && history.token ? history.requestId : null;
+  useEffect(() => {
+    const previous = lastTrashIdRef.current;
+    lastTrashIdRef.current = activeTrashId;
+    if (previous && !activeTrashId && active.current?.id === previous && !active.current.pending) {
+      releaseRequest();
+      setTurns((current) => {
+        const last = current[current.length - 1];
+        if (!last || last.id !== previous || last.reply.kind !== 'history' || last.reply.feedback)
+          return current;
+        return [
+          ...current.slice(0, -1),
+          { ...last, reply: { ...last.reply, feedback: t('ai_trash_cancelled') } },
+        ];
+      });
+    }
+  }, [activeTrashId]);
+
+  const resetForSettings = useEffectEvent(() => {
+    resetConversation();
+    setSelection(aiModelOptions(settings));
+  });
   useEffect(() => {
     if (settingsRevision.current === settings.revision) return;
     settingsRevision.current = settings.revision;
-    releaseRequest();
-    inputHistory.clear();
-    setRecalling(false);
-    setSelection(aiModelOptions(settings));
-    setTurns([]);
-    setRecentOpen(false);
-    setAttachedClips([]);
-    onPreviewChange(null);
-  }, [settings.revision, onPreviewChange, inputHistory]);
+    resetForSettings();
+  }, [settings.revision]);
 
   useEffect(() => {
     mountedRef.current = true;
-    const frame = requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
     return () => {
-      cancelAnimationFrame(frame);
       mountedRef.current = false;
       releaseRequest();
     };
   }, []);
 
   useEffect(() => {
+    if (!visible) {
+      setInputFocused(false);
+      return;
+    }
+    const frame = requestAnimationFrame(() => {
+      if (
+        !visibleRef.current ||
+        questionRef.current ||
+        document.activeElement?.matches('[role="tab"]')
+      )
+        return;
+      inputRef.current?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [visible]);
+
+  useEffect(() => {
     const element = inputRef.current;
-    if (!element || awaitingAnswers) return;
+    if (!visible || !element || awaitingAnswers) return;
     fitPromptHeight(element);
-  }, [prompt, awaitingAnswers]);
+  }, [prompt, awaitingAnswers, visible]);
 
   useEffect(() => {
     const panel = panelRef?.current;
     const element = inputRef.current;
-    if (!panel || !element || awaitingAnswers) return;
+    if (!visible || !panel || !element || awaitingAnswers) return;
     // Observe the fixed panel bounds so wrapping the draft can't trigger a resize loop.
     const observer = new ResizeObserver(() => fitPromptHeight(element));
     observer.observe(panel);
     return () => observer.disconnect();
-  }, [panelRef, awaitingAnswers]);
+  }, [panelRef, awaitingAnswers, visible]);
 
   useEffect(() => {
+    if (!visible) return;
     const element = threadRef.current;
     if (!element) return;
     if (questionRef.current) {
       // A long form should open at the first question, even in the smallest window.
       questionRef.current.scrollIntoView({ block: 'start' });
-      if (document.activeElement === document.body)
+      if (document.activeElement === document.body && document.hasFocus())
         questionRef.current.focus({ preventScroll: true });
       return;
     }
@@ -277,7 +325,7 @@ export default function AiAssistantBar({
       observer.disconnect();
       element.removeEventListener('scroll', trackScroll);
     };
-  }, [turns]);
+  }, [turns, visible]);
 
   const targetSettings = { ...settings, ...aiModelOptions(selection) };
   const readiness = getAiReadiness(settings, true);
@@ -294,13 +342,19 @@ export default function AiAssistantBar({
     (!!command ||
       localOnly ||
       (readiness === 'ready' && getAiReadiness(targetSettings, true) === 'ready')) &&
-    !generating &&
+    (!generating || command?.name === 'new' || command?.name === 'clear') &&
     !awaitingAnswers &&
     prompt.trim().length > 0;
   const target = describeAiTarget(targetSettings, t);
 
-  function focusInput(caret: 'end' | 'preserve' = 'end') {
+  function focusInput(caret: 'end' | 'preserve' = 'end', requireWindowFocus = false) {
+    if (!visibleRef.current) return;
+    if (requireWindowFocus && (document.visibilityState === 'hidden' || !document.hasFocus()))
+      return;
     requestAnimationFrame(() => {
+      if (!visibleRef.current) return;
+      if (requireWindowFocus && (document.visibilityState === 'hidden' || !document.hasFocus()))
+        return;
       const element = inputRef.current;
       if (!element) return;
       element.focus({ preventScroll: true });
@@ -347,7 +401,7 @@ export default function AiAssistantBar({
     if (keepPreview || (message && active.current?.id !== history.requestId)) return;
     if (active.current?.id === history.requestId) releaseRequest();
     onPreviewChange(null);
-    if (document.activeElement !== inputRef.current) focusInput();
+    if (document.activeElement !== inputRef.current) focusInput('end', true);
   }
 
   function revokeApproval() {
@@ -385,7 +439,7 @@ export default function AiAssistantBar({
       const sent = request.sentClips;
       if (sent?.length) setAttachedClips((current) => (current.length ? current : sent));
       finishTurn(id, { kind: 'error', key, checked: request.checked });
-      focusInput();
+      focusInput('end', true);
     }
   }
 
@@ -423,6 +477,7 @@ export default function AiAssistantBar({
     const { token } = latest.reply.scan;
     const { filters } = latest.reply;
     const id = createRequestId();
+    const epoch = sessionEpochRef.current;
     const pending = (done: number, batch = 0) => ({
       kind: 'pending' as const,
       progress: t(batch ? 'ai_scan_batch' : 'ai_scan_progress', { 0: done, 1: count, 2: batch }),
@@ -431,7 +486,11 @@ export default function AiAssistantBar({
     setTurns((current) => [...current.slice(0, -1), { ...latest, id, reply: pending(0) }]);
     try {
       const result = await aiClient.scanImages(id, token, count, ({ checked, batch, preview }) => {
-        if (active.current?.id === id && active.current.pending) {
+        if (
+          active.current?.id === id &&
+          active.current.pending &&
+          sessionEpochRef.current === epoch
+        ) {
           active.current.checked = checked;
           finishTurn(id, pending(checked, batch));
           if (preview && settingsRevision.current === settings.revision) {
@@ -446,12 +505,16 @@ export default function AiAssistantBar({
           }
         }
       });
-      if (active.current?.id === id && settingsRevision.current === settings.revision)
+      if (
+        active.current?.id === id &&
+        sessionEpochRef.current === epoch &&
+        settingsRevision.current === settings.revision
+      )
         showHistory(id, result);
     } catch (failure) {
-      if (active.current?.id !== id) return;
+      if (active.current?.id !== id || sessionEpochRef.current !== epoch) return;
       failRequest(aiErrorMessageKey(failure));
-      if (!latest.restored) setPrompt(latest.prompt);
+      if (!latest.restored) updatePrompt((current) => current || latest.prompt);
     }
   }
 
@@ -461,6 +524,7 @@ export default function AiAssistantBar({
     revokeApproval();
     releaseRequest();
     const id = createRequestId();
+    const epoch = sessionEpochRef.current;
     active.current = { id, pending: true };
     const options = aiModelOptions(selection);
     setTurns((current) => [
@@ -469,6 +533,7 @@ export default function AiAssistantBar({
         id,
         prompt: label,
         restored: search.kind === 'recent',
+        localCommand: true,
         options,
         clarifications: [],
         attachedClips: [],
@@ -477,15 +542,29 @@ export default function AiAssistantBar({
     ]);
     try {
       const result = await aiClient.localSearch(id, settings.revision, options, search);
-      if (active.current?.id !== id || settingsRevision.current !== settings.revision) return;
+      if (
+        active.current?.id !== id ||
+        sessionEpochRef.current !== epoch ||
+        settingsRevision.current !== settings.revision
+      )
+        return;
       if (search.kind === 'recent' && result.scan && !result.total) onPreviewChange(null);
       showHistory(id, result);
     } catch (failure) {
-      if (active.current?.id === id) failRequest(aiErrorMessageKey(failure));
+      if (active.current?.id === id && sessionEpochRef.current === epoch)
+        failRequest(aiErrorMessageKey(failure));
     }
   }
 
   function runCommand(name: AiCommandName | 'unknown', argument = '') {
+    if (name === 'new' || name === 'clear') {
+      if (argument) {
+        onNotify(t('ai_command_invalid'));
+        return;
+      }
+      startNewConversation();
+      return;
+    }
     if (active.current?.pending || awaitingAnswers) return;
     if (name === 'unknown' || (argument && !['search', 'model', 'effort'].includes(name))) {
       onNotify(t('ai_command_invalid'));
@@ -507,13 +586,6 @@ export default function AiAssistantBar({
         name === 'list' ? { kind: 'list' } : { kind: 'search', query: argument },
         label,
       );
-    } else if (name === 'clear') {
-      inputHistory.clear();
-      releaseRequest();
-      setTurns([]);
-      setAttachedClips([]);
-      onPreviewChange(null);
-      focusInput();
     } else if (name === 'status') {
       inputHistory.submit('/status');
       onNotify(
@@ -584,6 +656,11 @@ export default function AiAssistantBar({
     const options = retry?.options ?? aiModelOptions(selection);
     // Only an ordinary new chat message consumes the queue. Follow-ups reuse their own snapshot.
     const turnAttachments = retry?.attachedClips ?? (imageSearch ? [] : attachedClips);
+    const historyTurns =
+      !answers && imageSearch
+        ? []
+        : extractAiConversationHistory(answers ? turns.slice(0, -1) : turns);
+    const epoch = sessionEpochRef.current;
     revokeApproval();
     releaseRequest();
     active.current = { id, pending: true, retry, sentClips: retry ? undefined : turnAttachments };
@@ -597,6 +674,7 @@ export default function AiAssistantBar({
       {
         id,
         prompt: imageSearch && !answers ? prompt.trim() : question,
+        localCommand: !answers && !!imageSearch,
         options,
         clarifications,
         attachedClips: turnAttachments,
@@ -611,10 +689,16 @@ export default function AiAssistantBar({
         options,
         prompt: question,
         clarifications,
+        history: historyTurns.length ? historyTurns : undefined,
         ...buildAiAttachmentPayload(turnAttachments),
         imageSearch: answers ? undefined : imageSearch,
       });
-      if (active.current?.id !== id || settingsRevision.current !== settings.revision) return;
+      if (
+        active.current?.id !== id ||
+        sessionEpochRef.current !== epoch ||
+        settingsRevision.current !== settings.revision
+      )
+        return;
       active.current = { id, pending: false };
       if (output.kind === 'history') {
         showHistory(id, output);
@@ -630,14 +714,14 @@ export default function AiAssistantBar({
         finishTurn(id, output);
       }
     } catch (failure) {
-      if (active.current?.id !== id) return;
+      if (active.current?.id !== id || sessionEpochRef.current !== epoch) return;
       const code = parseAiErrorCode(failure);
       failRequest(
         code === 'limit' && turnAttachments.length > 1
           ? 'ai_batch_limit'
           : aiErrorMessageKey(failure),
       );
-      if (!answers) setPrompt(prompt);
+      if (!answers) updatePrompt((current) => current || prompt);
       if (code === 'changed' || code === 'disabled' || code === 'key' || code === 'config') {
         void refreshSettings();
       }
@@ -678,7 +762,7 @@ export default function AiAssistantBar({
         const choice = commandChoices[activeCommand]!;
         if (
           event.key === 'Tab' ||
-          (choice === 'clear' && prompt.trim().toLowerCase() !== '/clear')
+          ((choice === 'clear' || choice === 'new') && prompt.trim().toLowerCase() !== '/' + choice)
         ) {
           setPrompt('/' + choice + ' ');
           setCommandIndex(0);
@@ -726,12 +810,14 @@ export default function AiAssistantBar({
 
   async function handleSave(turn: AiTurn) {
     if (turn.reply.kind !== 'text' || saving || savingDisabled) return;
+    const epoch = sessionEpochRef.current;
     setSaving(true);
     try {
       const saved = await onSaveResult(turn.reply.text);
       if (mountedRef.current && saved) {
         onNotify(t('ai_result_saved'));
-        if (active.current?.id === turn.id) onPreviewChange(null);
+        if (active.current?.id === turn.id && sessionEpochRef.current === epoch)
+          onPreviewChange(null);
       }
     } finally {
       if (mountedRef.current) setSaving(false);
@@ -750,6 +836,8 @@ export default function AiAssistantBar({
       ref={panelRef}
       id="ai-assistant-panel"
       className="ai-panel"
+      hidden={!visible}
+      aria-hidden={!visible || undefined}
       aria-label={t('ai_assistant')}
       data-testid="ai-assistant-panel"
     >
@@ -785,6 +873,17 @@ export default function AiAssistantBar({
           )}
         </div>
         <div className="ai-header-actions">
+          <button
+            type="button"
+            className="icon-button ai-header-button"
+            aria-label={t('ai_new_conversation')}
+            title={t('ai_new_conversation')}
+            disabled={!turns.length && !prompt && !attachedClips.length && !preview}
+            data-testid="ai-new"
+            onClick={startNewConversation}
+          >
+            <Icon name="plus" size={14} />
+          </button>
           <button
             type="button"
             className="icon-button ai-header-button"
@@ -1048,13 +1147,12 @@ export default function AiAssistantBar({
             autoComplete="off"
             spellCheck={false}
             value={prompt}
-            readOnly={generating}
             onFocus={() => setInputFocused(true)}
             onBlur={() => setInputFocused(false)}
             placeholder={t('ai_prompt_placeholder')}
             aria-label={t('ai_prompt_label')}
             onChange={(event) => {
-              revokeApproval();
+              if (!generating) revokeApproval();
               setCommandIndex(0);
               setPrompt(event.target.value);
             }}
@@ -1102,6 +1200,7 @@ export default function AiAssistantBar({
         <AiHistoryResult
           key={history.requestId}
           result={history}
+          hidden={!visible}
           expanded={expandedId}
           onExpand={setExpandedId}
           dismiss={dismissHistory}

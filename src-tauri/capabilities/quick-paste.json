@@ -9,6 +9,7 @@
     "core:event:allow-unlisten",
     "allow-bootstrap",
     "allow-window-theme-ready",
+    "allow-start-window-drag",
     "allow-window-resize-available",
     "allow-start-window-resize",
     "allow-quick-paste-snapshot",

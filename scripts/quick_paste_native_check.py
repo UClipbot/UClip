@@ -258,7 +258,9 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
           const footer = document.querySelector('.quick-panel-footer')?.getBoundingClientRect();
           if (!row || !footer) return null;
           const box = list.getBoundingClientRect();
+          const edge = document.querySelector('[data-resize="East"]')?.getBoundingClientRect();
           return {left: box.left, right: innerWidth - box.right, top: box.top,
+                  resizeGap: edge ? edge.left - box.right : null,
                   firstTop: row.top, firstBottom: row.bottom, bottom: box.bottom,
                   gap: footer.top - box.bottom, overflow: list.scrollHeight - list.clientHeight};"""
         heights = []
@@ -279,9 +281,27 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         compact = wait(lambda: (box := execute(layout)) and box['overflow'] == 0
                        and box['gap'] <= 9 and viewport(execute)[1] < 480 and box,
                        'compact five-row automatic layout')
-        assert 0 <= compact['right'] <= 9 and 0 <= compact['left'] < 12, compact
+        assert 0 <= compact['right'] <= 16 and 0 <= compact['left'] < 12, compact
+        assert 0 <= compact['resizeGap'] <= 2, compact
         assert compact['firstTop'] >= compact['top'], compact
         full_height = viewport(execute)[1]
+        # Drag from the title, then use the same session for the menu and search checks.
+        def position():
+            props = dict(line.split('=', 1) for line in xdo('getwindowgeometry', '--shell', panel).splitlines())
+            return int(props['X']), int(props['Y'])
+        start_x, start_y = position()
+        title = execute('''const r = document.querySelector(".quick-panel-title").getBoundingClientRect();
+            return [r.left + r.width/2, r.top + r.height/2].map(v => Math.round(v * devicePixelRatio));''')
+        xdo('mousemove', '--window', panel, *map(str, title))
+        xdo('mousedown', '1')
+        try:
+            time.sleep(0.15)
+            xdo('mousemove_relative', '--', '52', '34')
+        finally:
+            xdo('mouseup', '1')
+        wait(lambda: (p := position())[0] > start_x + 20 and p[1] > start_y + 10,
+             'dragging the Quick Paste title moves the window')
+        assert xdo('getactivewindow') == panel and viewport(execute)[1] == full_height
         assert execute('''
             const text = document.querySelector(".quick-panel-list .quick-panel-text");
             const menu = new MouseEvent("contextmenu", {bubbles: true, cancelable: true});
@@ -338,7 +358,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         assert not invoke_current('select_quick_paste', {'token': 'stale', 'slot': 0})['ok']
         assert not invoke_current('select_quick_paste', {'token': token, 'slot': 99})['ok']
         names = open_item_menu('.quick-panel-list li:nth-child(2) [data-quick-slot]')
-        assert names[:2] == ['复制', '置顶'] and '粘贴' in names and names[-1] == '移入回收站', names
+        assert '粘贴' in names and not {'复制', '置顶', '移入回收站'}.intersection(names), names
         click('.action-menu [data-testid=paste-quick-item]')
         def received():
             try:
@@ -599,7 +619,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         wait(lambda: execute('return !!document.querySelector(".quick-panel-list img")'), 'image thumbnail')
         previous_paste = received()
         names = open_item_menu('.quick-panel-card:has(img) [data-quick-slot]')
-        assert '粘贴' in names and '贴图到桌面' in names and names[0] == '复制', names
+        assert '粘贴' in names and '贴图到桌面' in names and '复制' not in names, names
         click_panel('.action-menu [data-testid=pin-image]')
         floating = wait(lambda: find_window('^UClip Pin$'), 'right click pinned the image')[0]
         wait(lambda: execute('return document.hasFocus() && document.activeElement.matches(".quick-panel-card:has(img) [data-quick-slot]:enabled")'),

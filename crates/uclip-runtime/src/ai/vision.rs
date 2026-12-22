@@ -334,6 +334,7 @@ impl AiService {
             .execute_target(
                 target,
                 &messages,
+                1,
                 ChatMode::PlainText,
                 images,
                 self.limits.request_timeout,

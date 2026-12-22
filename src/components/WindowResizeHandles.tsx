@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { latestQuery } from '../platform/latest';
 import { safeError } from '../platform/client';
+import { windowFrame } from '../platform/windowFrame';
 
 const directions = [
   'North',
@@ -45,8 +46,12 @@ export function WindowResizeHandles({
 
   if (!available) return null;
   const edges = horizontalOnly ? (['East', 'West'] as const) : directions;
+  const useOuterFrame = os === 'windows' && !horizontalOnly && windowFrame?.mode === 'inset';
   const handles = (
-    <div className={`window-resize-handles window-resize-handles--${os}`} aria-hidden="true">
+    <div
+      className={`window-resize-handles window-resize-handles--${os}${useOuterFrame ? ' window-resize-handles--outer' : ''}`}
+      aria-hidden="true"
+    >
       {edges.map((direction) => (
         <div
           key={direction}
@@ -63,5 +68,8 @@ export function WindowResizeHandles({
       ))}
     </div>
   );
-  return os === 'windows' ? createPortal(handles, document.body) : handles;
+  if (os === 'windows') {
+    return createPortal(handles, useOuterFrame ? document.documentElement : document.body);
+  }
+  return handles;
 }

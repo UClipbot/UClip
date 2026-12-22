@@ -6,6 +6,7 @@ import {
   CTRL_MODIFIER_MASK,
   QUICK_PANEL_ROW_SELECTOR,
   SHIFT_MODIFIER_MASK,
+  canStartQuickPanelDrag,
   cancelQuickPaste,
   changeQuickPastePin,
   editQuickPaste,
@@ -25,8 +26,10 @@ import {
   resolveQuickPasteSlot,
   searchQuickPaste,
   selectQuickPaste,
+  startQuickPasteDrag,
   trashQuickPasteItem,
 } from '../platform/quickPaste';
+import { clipMenuActionsVisibility, useHistoryDisplay } from '../platform/historyDisplay';
 import { decodeViHistoryKey, type ViPrefixState } from '../platform/keyboard';
 import { useAppearance } from '../platform/useAppearance';
 import { globalShortcutKeyCode } from '../platform/globalShortcut';
@@ -73,6 +76,7 @@ function kindLabel(kind: QuickPasteItem['kind']): string {
 
 export function QuickPasteWindow() {
   const appearance = useAppearance();
+  const { display: rowDisplay } = useHistoryDisplay();
   const [view, setView] = useState<QuickPasteSnapshot | null>(null);
   const [error, setError] = useState('');
   const [refreshError, setRefreshError] = useState('');
@@ -732,6 +736,10 @@ export function QuickPasteWindow() {
   const finalKey = view?.finalKey?.replace(/^Key/, '') ?? view?.mainShortcut ?? '';
   const feedbackOnly = view?.feedbackOnly ?? false;
   const resizable = !feedbackOnly && (os === 'windows' || os === 'linux');
+  const menuActions = clipMenuActionsVisibility(rowDisplay, {
+    fromRow: true,
+    hasOtherItems: true,
+  });
 
   return (
     <main
@@ -741,9 +749,23 @@ export function QuickPasteWindow() {
       data-vi-mode={viMode ? 'true' : undefined}
       data-resize-os={resizable ? os : undefined}
       aria-label={t('quick_paste')}
+      onMouseDown={(event) => {
+        if (
+          event.detail > 1 ||
+          !canStartQuickPanelDrag(event.target, {
+            button: event.button,
+            menuOpen: !!menu,
+            busy: busy || !!result || feedbackOnly,
+          })
+        ) {
+          return;
+        }
+        event.preventDefault();
+        void startQuickPasteDrag().catch(() => {});
+      }}
     >
       {resizable && <WindowResizeHandles os={os} horizontalOnly onError={setError} />}
-      <header className="quick-panel-header">
+      <header className="quick-panel-header" title={feedbackOnly ? undefined : t('drag_window')}>
         <div className="quick-panel-brand">
           <span className="quick-panel-logo" aria-hidden="true">
             <BrandMark />
@@ -994,6 +1016,10 @@ export function QuickPasteWindow() {
                     expanded={isMenuOpen}
                     label={t('more_actions_0', { 0: shortLabel })}
                     disabled={busy || !!result}
+                    showCopy={rowDisplay.inlineCopy}
+                    showPin={rowDisplay.inlinePin}
+                    showDelete={rowDisplay.inlineDelete}
+                    showMore={rowDisplay.inlineMore}
                     onCopy={() => {
                       if (canActivateSlot(view, index)) {
                         void act(view, () =>
@@ -1048,6 +1074,9 @@ export function QuickPasteWindow() {
           <ClipMenuActions
             pinned={menuItem.pinned}
             disabled={busy || !!result || !!loading}
+            showCopy={menuActions.copy}
+            showPin={menuActions.pin}
+            showDelete={menuActions.delete}
             onCopy={() => {
               if (canActivateSlot(view, menu.slot)) {
                 void act(view, () => selectQuickPaste(menu.token, menu.slot, menu.request, false));

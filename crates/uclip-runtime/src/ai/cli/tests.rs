@@ -88,12 +88,12 @@ fn format_input_labels_clarifications_explicitly_and_protects_plain_text_mode() 
             content: "Instruction:\nSummarize\n\n<clip_data_abc>\nHello\n</clip_data_abc>".into(),
         },
     ];
-    let plain = format_input(&base, ChatMode::PlainText, false).unwrap();
+    let plain = format_input(&base, 1, ChatMode::PlainText, false).unwrap();
     assert!(!plain.contains("ask_user"));
     assert!(!plain.contains("search_history"));
     assert!(!plain.contains("Clarifications:"));
 
-    let with_tools = format_input(&base, ChatMode::WithTools, false).unwrap();
+    let with_tools = format_input(&base, 1, ChatMode::WithTools, false).unwrap();
     assert!(with_tools.contains("ask_user"));
     assert!(!with_tools.contains("Clarifications:"));
 
@@ -116,7 +116,7 @@ fn format_input_labels_clarifications_explicitly_and_protects_plain_text_mode() 
             content: "One sentence".into(),
         },
     ]);
-    let rendered = format_input(&clarified, ChatMode::WithTools, false).unwrap();
+    let rendered = format_input(&clarified, 1, ChatMode::WithTools, false).unwrap();
     let req_pos = rendered
         .find("User request:\nInstruction:\nSummarize")
         .unwrap();
@@ -138,12 +138,103 @@ fn format_input_labels_clarifications_explicitly_and_protects_plain_text_mode() 
     );
 
     assert_eq!(
-        format_input(&clarified, ChatMode::PlainText, false),
+        format_input(&clarified, 1, ChatMode::PlainText, false),
         Err(AiError::Config)
     );
     clarified.pop();
     assert_eq!(
-        format_input(&clarified, ChatMode::WithTools, false),
+        format_input(&clarified, 1, ChatMode::WithTools, false),
+        Err(AiError::Config)
+    );
+}
+
+#[test]
+fn format_input_places_history_between_system_and_current_request_and_keeps_plain_text_isolated() {
+    let messages = vec![
+        ChatMessage {
+            role: "system",
+            content: "System prompt".into(),
+        },
+        ChatMessage {
+            role: "user",
+            content: "Earlier question 1".into(),
+        },
+        ChatMessage {
+            role: "assistant",
+            content: "Earlier answer 1".into(),
+        },
+        ChatMessage {
+            role: "user",
+            content: "Earlier question 2".into(),
+        },
+        ChatMessage {
+            role: "assistant",
+            content: "Earlier answer 2".into(),
+        },
+        ChatMessage {
+            role: "user",
+            content: "Current question".into(),
+        },
+        ChatMessage {
+            role: "assistant",
+            content: "Clarify?".into(),
+        },
+        ChatMessage {
+            role: "user",
+            content: "Yes".into(),
+        },
+    ];
+    let rendered = format_input(&messages, 5, ChatMode::WithTools, false).unwrap();
+    let sys_pos = rendered.find("System prompt").unwrap();
+    let hist_pos = rendered.find("Conversation history").unwrap();
+    let u1_pos = rendered.find("Prior user 1:\nEarlier question 1").unwrap();
+    let a1_pos = rendered
+        .find("Prior assistant 1:\nEarlier answer 1")
+        .unwrap();
+    let u2_pos = rendered.find("Prior user 2:\nEarlier question 2").unwrap();
+    let a2_pos = rendered
+        .find("Prior assistant 2:\nEarlier answer 2")
+        .unwrap();
+    let req_pos = rendered.find("User request:\nCurrent question").unwrap();
+    let q_pos = rendered.find("Assistant question 1:\nClarify?").unwrap();
+    let ans_pos = rendered.find("User answer 1:\nYes").unwrap();
+    assert!(
+        sys_pos < hist_pos
+            && hist_pos < u1_pos
+            && u1_pos < a1_pos
+            && a1_pos < u2_pos
+            && u2_pos < a2_pos
+            && a2_pos < req_pos
+            && req_pos < q_pos
+            && q_pos < ans_pos
+    );
+
+    // Vision requests (PlainText + with_images) allow bounded history while keeping toolless mode.
+    let vision = format_input(&messages, 5, ChatMode::PlainText, true).unwrap();
+    assert!(!vision.contains("search_history"));
+    assert!(
+        vision.find("Earlier answer 2").unwrap()
+            < vision.find("User request:\nCurrent question").unwrap()
+    );
+
+    // Stateless PlainText transforms/tests reject history.
+    assert_eq!(
+        format_input(&messages, 5, ChatMode::PlainText, false),
+        Err(AiError::Config)
+    );
+    // Reject bad index or system role smuggled inside history.
+    assert_eq!(
+        format_input(&messages, 0, ChatMode::WithTools, false),
+        Err(AiError::Config)
+    );
+    assert_eq!(
+        format_input(&messages, 4, ChatMode::WithTools, false),
+        Err(AiError::Config)
+    );
+    let mut bad_role = messages;
+    bad_role[1].role = "system";
+    assert_eq!(
+        format_input(&bad_role, 5, ChatMode::WithTools, false),
         Err(AiError::Config)
     );
 }

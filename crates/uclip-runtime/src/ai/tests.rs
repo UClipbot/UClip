@@ -2369,3 +2369,288 @@ fn local_image_search_is_available_before_reentering_the_session_key() {
         (None, Some("hello"))
     );
 }
+
+#[tokio::test]
+async fn generate_with_history_places_prior_turns_between_system_and_current_user() {
+    let dir = TempDir::new().expect("temp dir");
+    let svc = AiService::open(dir.path());
+    let server = MockServer::spawn(MockBehavior::Respond {
+        status: 200,
+        extra_headers: vec![],
+        body: r#"{"choices":[{"message":{"role":"assistant","content":"Follow-up answer"},"finish_reason":"stop"}]}"#
+            .to_owned(),
+    });
+    let saved = svc
+        .save(AiConfig {
+            enabled: true,
+            provider: AiProvider::Openai,
+            base_url: format!("{}/v1", server.base_url),
+            model: "gpt-4o-mini".into(),
+            cli_path: String::new(),
+            reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
+            api_key: Some("sk-live-key".into()),
+        })
+        .unwrap();
+
+    let reply = svc
+        .generate_with_history(
+            "req-history".into(),
+            saved.revision,
+            "Make it shorter".into(),
+            vec![
+                HistoryTurn {
+                    user: "  What is UClip? ".into(),
+                    assistant: "  A local clipboard manager. ".into(),
+                },
+                HistoryTurn {
+                    user: "Does it support images?".into(),
+                    assistant: "Yes, images and text.".into(),
+                },
+            ],
+            vec![Clarification {
+                question: "How short?".into(),
+                answer: "One sentence".into(),
+            }],
+            None,
+            async { Ok(Some(AssistantInput::Text("Current clip body".into()))) },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply, Reply::Text("Follow-up answer".into()));
+
+    let recorded = server.recv_request();
+    let req_json: Value = serde_json::from_str(&recorded.body).unwrap();
+    let messages = req_json["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 8);
+    assert_eq!(messages[0]["role"], "system");
+    let system_text = messages[0]["content"].as_str().unwrap();
+    assert!(!system_text.contains("What is UClip?"));
+    assert!(!system_text.contains("A local clipboard manager."));
+
+    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(messages[1]["content"], "What is UClip?");
+    assert_eq!(messages[2]["role"], "assistant");
+    assert_eq!(messages[2]["content"], "A local clipboard manager.");
+    assert_eq!(messages[3]["role"], "user");
+    assert_eq!(messages[3]["content"], "Does it support images?");
+    assert_eq!(messages[4]["role"], "assistant");
+    assert_eq!(messages[4]["content"], "Yes, images and text.");
+
+    assert_eq!(messages[5]["role"], "user");
+    let current = messages[5]["content"].as_str().unwrap();
+    let boundary = extract_clip_boundary(current);
+    assert!(current.contains("Instruction:\nMake it shorter"));
+    assert!(current.contains(&format!(
+        "<clip_data_{boundary}>\nCurrent clip body\n</clip_data_{boundary}>"
+    )));
+    assert_eq!(messages[6]["role"], "assistant");
+    assert_eq!(messages[6]["content"], "How short?");
+    assert_eq!(messages[7]["role"], "user");
+    assert_eq!(messages[7]["content"], "One sentence");
+}
+
+#[tokio::test]
+async fn history_validation_enforces_turn_byte_and_content_bounds_before_polling_attachment() {
+    let dir = TempDir::new().expect("temp dir");
+    let svc = AiService::open(dir.path());
+    let saved = svc
+        .save(AiConfig {
+            enabled: true,
+            provider: AiProvider::Ollama,
+            base_url: DEFAULT_OLLAMA_BASE_URL.into(),
+            model: "qwen3:4b".into(),
+            cli_path: String::new(),
+            reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
+            api_key: None,
+        })
+        .unwrap();
+
+    for (history, expected) in [
+        (
+            vec![HistoryTurn {
+                user: "   ".into(),
+                assistant: "ok".into(),
+            }],
+            AiError::Config,
+        ),
+        (
+            vec![HistoryTurn {
+                user: "hi".into(),
+                assistant: "\t\n".into(),
+            }],
+            AiError::Config,
+        ),
+        (
+            vec![HistoryTurn {
+                user: "hi\0there".into(),
+                assistant: "ok".into(),
+            }],
+            AiError::Config,
+        ),
+        (
+            vec![HistoryTurn {
+                user: "hi".into(),
+                assistant: "ok\0!".into(),
+            }],
+            AiError::Config,
+        ),
+        (
+            (0..=MAX_HISTORY_TURNS)
+                .map(|i| HistoryTurn {
+                    user: format!("u{i}"),
+                    assistant: format!("a{i}"),
+                })
+                .collect(),
+            AiError::Limit,
+        ),
+        (
+            vec![HistoryTurn {
+                user: "u".repeat(MAX_HISTORY_BYTES),
+                assistant: "a".into(),
+            }],
+            AiError::Limit,
+        ),
+        (
+            vec![HistoryTurn {
+                user: "中".repeat(MAX_HISTORY_BYTES / 3),
+                assistant: "文".into(),
+            }],
+            AiError::Limit,
+        ),
+    ] {
+        let err = svc
+            .generate_with_history(
+                "req-invalid-history".into(),
+                saved.revision.clone(),
+                "current".into(),
+                history,
+                vec![],
+                None,
+                async { panic!("attachment must not be polled when history validation fails") },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, expected);
+    }
+
+    // Exact turn and UTF-8 byte limits pass validation.
+    assert!(validate_history(&[HistoryTurn {
+        user: "u".repeat(MAX_HISTORY_BYTES - 3),
+        assistant: "中".into(),
+    }])
+    .is_ok());
+    assert!(validate_history(
+        &(0..MAX_HISTORY_TURNS)
+            .map(|i| HistoryTurn {
+                user: format!("u{i}"),
+                assistant: format!("a{i}"),
+            })
+            .collect::<Vec<_>>()
+    )
+    .is_ok());
+    assert!(svc.client.get().is_none());
+}
+
+#[tokio::test]
+async fn vision_attachments_bind_only_to_current_user_turn_after_history() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    for provider in [AiProvider::Openai, AiProvider::Ollama] {
+        let dir = TempDir::new().unwrap();
+        let svc = AiService::open(dir.path());
+        let response_body = if provider == AiProvider::Openai {
+            r#"{"choices":[{"message":{"role":"assistant","content":"Current image"},"finish_reason":"stop"}]}"#
+        } else {
+            r#"{"message":{"role":"assistant","content":"Current image"},"done":true,"done_reason":"stop"}"#
+        };
+        let server = MockServer::spawn(MockBehavior::Respond {
+            status: 200,
+            extra_headers: vec![],
+            body: response_body.to_owned(),
+        });
+        let saved = svc
+            .save(AiConfig {
+                enabled: true,
+                provider,
+                base_url: if provider == AiProvider::Openai {
+                    format!("{}/v1", server.base_url)
+                } else {
+                    server.base_url.clone()
+                },
+                model: "vision".into(),
+                cli_path: String::new(),
+                reasoning_effort: None,
+                test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
+                api_key: (provider == AiProvider::Openai).then(|| "sk-live-key".into()),
+            })
+            .unwrap();
+        let image = uclip_core::ClipPayload::Image {
+            width: 1,
+            height: 1,
+            rgba: vec![12, 34, 56, 255],
+        };
+        let result = svc
+            .generate_with_history(
+                "vision-history".into(),
+                saved.revision,
+                "describe this new image".into(),
+                vec![HistoryTurn {
+                    user: "prior text question".into(),
+                    assistant: "prior text answer".into(),
+                }],
+                vec![Clarification {
+                    question: "Language?".into(),
+                    answer: "English".into(),
+                }],
+                None,
+                async { Ok(Some(AssistantInput::Image(image))) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, Reply::Text("Current image".into()));
+
+        let body: Value = serde_json::from_str(&server.recv_request().body).unwrap();
+        assert!(body.get("tools").is_none());
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 6);
+        // Prior history remains plain text with no images attached.
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[1]["content"], "prior text question");
+        assert!(messages[1].get("images").is_none());
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(messages[2]["content"], "prior text answer");
+        assert!(messages[2].get("images").is_none());
+
+        // Current user message (index 3) receives the image payload.
+        assert_eq!(messages[3]["role"], "user");
+        if provider == AiProvider::Openai {
+            let parts = messages[3]["content"].as_array().unwrap();
+            assert_eq!(parts[0]["text"], "describe this new image");
+            let url = parts[1]["image_url"]["url"].as_str().unwrap();
+            let png = STANDARD
+                .decode(url.strip_prefix("data:image/png;base64,").unwrap())
+                .unwrap();
+            assert_eq!(
+                image::load_from_memory(&png).unwrap().to_rgba8().as_raw(),
+                &vec![12, 34, 56, 255]
+            );
+        } else {
+            assert_eq!(messages[3]["content"], "describe this new image");
+            let png = STANDARD
+                .decode(messages[3]["images"][0].as_str().unwrap())
+                .unwrap();
+            assert_eq!(
+                image::load_from_memory(&png).unwrap().to_rgba8().as_raw(),
+                &vec![12, 34, 56, 255]
+            );
+        }
+
+        // Clarifications follow the current user message with no images.
+        assert_eq!(messages[4]["role"], "assistant");
+        assert_eq!(messages[4]["content"], "Language?");
+        assert_eq!(messages[5]["role"], "user");
+        assert_eq!(messages[5]["content"], "English");
+        assert!(messages[5].get("images").is_none());
+    }
+}

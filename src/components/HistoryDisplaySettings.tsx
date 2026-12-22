@@ -29,6 +29,10 @@ export function HistoryDisplaySettings({
             ['sourceIcons', 'show_source_icons'],
             ['rowNumbers', 'show_row_numbers'],
             ['lineCounts', 'show_line_counts'],
+            ['inlineCopy', 'show_inline_copy'],
+            ['inlinePin', 'show_inline_pin'],
+            ['inlineDelete', 'show_inline_delete'],
+            ['inlineMore', 'show_inline_more'],
           ] as const
         ).map(
           ([field, label]) =>

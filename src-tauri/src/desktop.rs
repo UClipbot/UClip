@@ -585,8 +585,12 @@ pub async fn restore(app: &tauri::AppHandle) -> Result<(), AppError> {
     result
 }
 #[tauri::command]
-pub(crate) fn set_ai_panel_open(window: tauri::WebviewWindow, open: bool) -> Result<(), AppError> {
-    ai_panel::set_open(window, open)
+pub(crate) fn set_ai_panel_open(
+    window: tauri::WebviewWindow,
+    open: bool,
+    width: Option<u32>,
+) -> Result<(), AppError> {
+    ai_panel::set_open(window, open, width.unwrap_or(360).clamp(196, 8192))
 }
 
 pub async fn save_placement(app: &tauri::AppHandle) -> Result<(), AppError> {

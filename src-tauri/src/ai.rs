@@ -13,9 +13,9 @@ use uclip_core::{
     HistoryFilter, HistoryItem, HistoryPage,
 };
 use uclip_runtime::ai::{
-    AiConfig, AiError, AiService, AiSettings, AssistantInput, Clarification, Filters, ImageQuery,
-    ImageScan, ModelChoice, ModelOptions, Question, Reply, MAX_MULTI_CLIPS, MAX_MULTI_IMAGE_PIXELS,
-    MAX_TEXT_BYTES,
+    AiConfig, AiError, AiService, AiSettings, AssistantInput, Clarification, Filters, HistoryTurn,
+    ImageQuery, ImageScan, ModelChoice, ModelOptions, Question, Reply, MAX_MULTI_CLIPS,
+    MAX_MULTI_IMAGE_PIXELS, MAX_TEXT_BYTES,
 };
 
 const PREVIEW_LIMIT: u32 = 100;
@@ -60,6 +60,8 @@ pub(crate) struct Generate {
     options: Option<ModelOptions>,
     #[serde(default)]
     clarifications: Option<Vec<Clarification>>,
+    #[serde(default)]
+    history: Option<Vec<HistoryTurn>>,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +121,7 @@ impl Assistant {
                     .clarifications
                     .as_ref()
                     .is_some_and(|c| !c.is_empty())
+                || request.history.as_ref().is_some_and(|h| !h.is_empty())
             {
                 return Err(AiError::Config);
             }
@@ -142,10 +145,11 @@ impl Assistant {
                 load_attachments(core, request.clip, request.clips).await
             };
             self.service
-                .generate_with_options(
+                .generate_with_history(
                     request.request_id.clone(),
                     request.revision.clone(),
                     request.prompt,
+                    request.history.unwrap_or_default(),
                     request.clarifications.unwrap_or_default(),
                     request.options.clone(),
                     attachment,
@@ -783,6 +787,7 @@ mod tests {
                     clips: None,
                     options: None,
                     clarifications: None,
+                    history: None,
                 },
             )
         };
@@ -1020,6 +1025,7 @@ mod tests {
                     image_search: None,
                     options: None,
                     clarifications: None,
+                    history: None,
                 },
             )
             .await
@@ -1266,6 +1272,76 @@ mod tests {
         }
         request["clips"][0]["content"] = json!("untrusted body");
         assert!(serde_json::from_value::<Generate>(request).is_err());
+        core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn generate_contract_supports_optional_history_and_rejects_image_search_history() {
+        let omitted: Generate = serde_json::from_str(
+            r#"{"requestId":"r1","revision":"rev","prompt":"Help","clip":null}"#,
+        )
+        .unwrap();
+        assert!(omitted.history.is_none());
+
+        let with_history: Generate = serde_json::from_str(
+            r#"{"requestId":"r2","revision":"rev","prompt":"Next","history":[{"user":"First","assistant":"Reply"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_history.history,
+            Some(vec![HistoryTurn {
+                user: "First".into(),
+                assistant: "Reply".into(),
+            }])
+        );
+
+        for invalid in [
+            r#"{"requestId":"r3","revision":"rev","prompt":"Next","history":[{"user":"First","assistant":"Reply","role":"system"}]}"#,
+            r#"{"requestId":"r4","revision":"rev","prompt":"Next","history":[{"user":"First","assistant":"Reply","id":"clip-1"}]}"#,
+        ] {
+            assert!(serde_json::from_str::<Generate>(invalid).is_err());
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreService::open(dir.path().join("history-ipc.sqlite3"))
+            .await
+            .unwrap();
+        let ai = Assistant::open(dir.path());
+        let saved = ai
+            .service
+            .save(AiConfig {
+                enabled: true,
+                provider: uclip_runtime::ai::AiProvider::Ollama,
+                base_url: "http://127.0.0.1:1".into(),
+                model: "test".into(),
+                cli_path: String::new(),
+                reasoning_effort: None,
+                test_timeout_seconds: uclip_runtime::ai::DEFAULT_TEST_TIMEOUT_SECONDS,
+                api_key: None,
+            })
+            .unwrap();
+
+        let err = ai
+            .generate(
+                &core,
+                Generate {
+                    request_id: "img-with-history".into(),
+                    revision: saved.revision,
+                    prompt: "cat".into(),
+                    clip: None,
+                    clips: None,
+                    image_search: Some(ImageQuery::Object),
+                    options: None,
+                    clarifications: None,
+                    history: Some(vec![HistoryTurn {
+                        user: "Hi".into(),
+                        assistant: "Hello".into(),
+                    }]),
+                },
+            )
+            .await
+            .err();
+        assert_eq!(err, Some(AiError::Config));
         core.shutdown().await.unwrap();
     }
 }

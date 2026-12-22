@@ -154,6 +154,7 @@ elif '取消测试' in prompt:
     text = json.dumps(dict(kind='text', text='late response'))
 elif '查找包含设计稿或周报的记录' in prompt:
     assert 'regex' in prompt and 'base64' in prompt and '项目周报草稿' not in prompt
+    assert '你有哪些功能？' in prompt and 'CLI reply' in prompt
     text = json.dumps(dict(kind='tool', name='search_history', arguments=dict(query='设计稿|周报', regex=True)))
 elif '帮我润色这份周报' in prompt:
     assert 'ask_user' in prompt and '项目周报草稿' in prompt and '会议链接' not in prompt
@@ -479,16 +480,17 @@ print(json.dumps(dict(type='turn.completed')))
             assert len(requests) == 9
             submit('按顺序概括两条记录', {'content': '两条摘要'}, '[data-testid=ai-processed-preview]')
             assert len(requests) == 10
-            content = requests[-1][2]['messages'][1]['content']
+            content = requests[-1][2]['messages'][-1]['content']
             assert content.index('置顶保留') < content.index('更新后的项目周报草稿')
             assert '临时备注' not in content and report['id'] not in content and '会议链接' not in content
             assert not execute('return !!document.querySelector("[data-testid=ai-attached-clip]")')
             click('[data-testid=footer-ai]')
-            wait(lambda: not execute('return !!document.querySelector("#ai-assistant-panel")'), 'close before adding a record')
+            wait(lambda: not execute('return !!document.querySelector("#ai-assistant-panel")?.getClientRects().length'), 'close before adding a record')
             wait(lambda: execute('return innerWidth') == base_width, 'collapse after batch')
             click('.clip-row:last-of-type [data-row-main]')
             add_to_ai()
             wait(lambda: execute('return innerWidth') == base_width + 360, 'item menu reopens the assistant')
+            assert '两条摘要' in transcript()
             assert len(requests) == 10
             submit('翻译成英文', {'content': 'Weekly report draft'}, '[data-testid=ai-copy-result]')
             assert '翻译成英文' in transcript() and 'Weekly report draft' in transcript()
@@ -500,7 +502,7 @@ print(json.dumps(dict(type='turn.completed')))
             assert 'questions' in schemas['ask_user']
             assert {'format', 'regex'} <= schemas['search_history'].keys()
             assert not {'format', 'regex'}.intersection(schemas['trash_history'])
-            assert '项目周报草稿' in body['messages'][1]['content']
+            assert '项目周报草稿' in body['messages'][-1]['content']
             assert '置顶保留' not in str(body)
             capture('ai-text')
             click('[data-testid=ai-copy-result]')
@@ -529,13 +531,13 @@ print(json.dumps(dict(type='turn.completed')))
             execute('document.querySelector(arguments[0]).dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true}))', [row])
             shown('[data-testid=edit-clip]')
             shown('[data-testid=edit-note]')
-            shown('[data-testid=toggle-pin]')
+            assert not execute('return !!document.querySelector("[data-testid=toggle-pin]")')
             capture('ai-result-menu')
-            click('[data-testid=toggle-pin]')
+            press_row('Escape', selector='.action-menu button')
+            click(results + ' .row-pin')
             wait(lambda: execute('return document.querySelector(arguments[0]).textContent.includes("置顶")', [row]), 'pin refreshed')
             click(row)
-            click(results + ' .row-more')
-            click('[data-testid=toggle-pin]')
+            click(results + ' .row-pin')
             wait(lambda: execute('return !document.querySelector(arguments[0]).textContent.includes("置顶")', [row]), 'unpin refreshed')
             click(row)
             press_row('Delete')
@@ -555,9 +557,10 @@ print(json.dumps(dict(type='turn.completed')))
             shown('.history-panel [data-row-main]')
             assert not execute('return !!document.querySelector(arguments[0])', [results])
             # Start with an empty conversation so a question and both ways to answer are visible.
-            click('[data-testid=footer-ai]')
-            click('[data-testid=footer-ai]')
             shown('#ai-prompt-input')
+            field('#ai-prompt-input', '/new')
+            click('[data-testid=ai-send]')
+            shown('.ai-thread-empty')
             ask = '帮我查一下之前复制的资料'
             first = dict(title='要查找哪类资料？', options=['项目周报', '会议记录', '设计稿'])
             submit(ask, tool('ask_user', questions=[first]), '[data-testid=ai-questions]')
@@ -635,7 +638,9 @@ print(json.dumps(dict(type='turn.completed')))
             execute('''document.querySelector('[data-testid=ai-answer-input]').dispatchEvent(
                 new KeyboardEvent('keydown', {key:'Enter', code:'Enter', bubbles:true}));''')
             wait(lambda: '已收到日期' in transcript(), 'answer text question')
-            assert [m['content'] for m in requests[-1][2]['messages'][1:]] == ['需要确认时间', '你要查哪一天？', '上周一']
+            messages = requests[-1][2]['messages']
+            assert [m['content'] for m in messages[-3:]] == ['需要确认时间', '你要查哪一天？', '上周一']
+            assert [m['content'] for m in messages[1:3]] == ['长回复', long_reply]
             # A filtered window past the first 100 results must not fall back to ordinary history.
             execute("""window.fixtureRows = 'pending';
                 (async () => {
@@ -670,7 +675,7 @@ print(json.dumps(dict(type='turn.completed')))
             execute('''document.querySelector('#ai-prompt-input').dispatchEvent(
                 new KeyboardEvent('keydown', {key:'Escape', code:'Escape', bubbles:true}));''')
             shown('#history-search')
-            assert not execute('return !!document.querySelector(".ai-matches, #ai-assistant-panel")')
+            assert not execute('return !!document.querySelector(".ai-matches") || !!document.querySelector("#ai-assistant-panel")?.getClientRects().length')
             # Isolated clipboard pixels. No real desktop data or provider is involved.
             from clipboard_native_check import Client
             assert os.environ['UCLIP_FIXTURE_DISPLAY'] == '1'
@@ -704,7 +709,9 @@ print(json.dumps(dict(type='turn.completed')))
             def sent_images():
                 payload = requests[-1][2]
                 assert 'tools' not in payload and 'private annotation' not in str(payload) and ruler['id'] not in str(payload)
-                return [base64.b64decode(i['image_url']['url'].split(',')[1]) for i in payload['messages'][1]['content'] if i['type']=='image_url']
+                current = payload['messages'][-1]['content']
+                assert all(isinstance(m['content'], str) for m in payload['messages'][:-1])
+                return [base64.b64decode(i['image_url']['url'].split(',')[1]) for i in current if i['type']=='image_url']
             pixels = sent_images()
             assert [int.from_bytes(png[16:20],'big') for png in pixels] == [160,8]
             assert action('image_insight',id=ruler['id'])['description'] == yellow['description']
@@ -712,7 +719,7 @@ print(json.dumps(dict(type='turn.completed')))
             assert next(i for i in history() if i['id']==ruler['id'])['note'] == 'private annotation'
             # Reopen the saved search without a planner call or a new offer for the known miss.
             click('[data-testid=footer-ai]')
-            wait(lambda: not execute('return !!document.querySelector("#ai-assistant-panel")'), 'close after scan')
+            wait(lambda: not execute('return !!document.querySelector("#ai-assistant-panel")?.getClientRects().length'), 'close after scan')
             click('[data-testid=footer-ai]')
             shown('#ai-prompt-input')
             field('#ai-prompt-input', '/history')

@@ -43,6 +43,7 @@ export const onQuickPasteEditRequested = (handler: () => void) =>
   getCurrentWebviewWindow().listen('quick-paste-edit-requested', handler);
 export const fitQuickPaste = (token: string, height: number) =>
   invoke<void>('fit_quick_paste', { token, height });
+export const startQuickPasteDrag = () => invoke<void>('start_window_drag');
 export const expandQuickPaste = (token: string) => invoke('expand_quick_paste', { token });
 export const cancelQuickPaste = (token: string) => invoke('cancel_quick_paste', { token });
 export const onQuickPasteChanged = (refresh: () => void) =>
@@ -115,6 +116,34 @@ export function quickPasteFinalKeyCollidesWithVi(
 }
 
 export const QUICK_PANEL_ROW_SELECTOR = 'button[data-quick-slot]';
+
+const QUICK_PANEL_NO_DRAG_SELECTOR = [
+  'button',
+  'a',
+  'input',
+  'select',
+  'textarea',
+  '[role="button"]',
+  '[role="menuitem"]',
+  '[role="searchbox"]',
+  '[inert]',
+  '.window-resize-handles',
+  '.quick-panel-search',
+  '.quick-panel-list',
+  '.action-menu',
+].join(', ');
+
+export function canStartQuickPanelDrag(
+  target: EventTarget | null,
+  { button, menuOpen, busy }: { button: number; menuOpen: boolean; busy: boolean },
+): boolean {
+  if (button !== 0 || menuOpen || busy) return false;
+  if (!target || typeof target !== 'object') return false;
+  const candidate = target as Partial<Element>;
+  if (typeof candidate.closest !== 'function') return false;
+  if (!candidate.closest('.quick-paste-panel')) return false;
+  return !candidate.closest(QUICK_PANEL_NO_DRAG_SELECTOR);
+}
 
 export function quickPasteRowButtons(list: ParentNode | null): HTMLButtonElement[] {
   return list ? Array.from(list.querySelectorAll<HTMLButtonElement>(QUICK_PANEL_ROW_SELECTOR)) : [];

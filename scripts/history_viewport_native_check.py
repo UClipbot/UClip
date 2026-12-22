@@ -22,8 +22,7 @@ def run(invoke, execute, click, wait, capture):
     def aligned():
         return execute('''const f=window.__scrollFixture,v=document.querySelector('.history-scroll'),r=[...v.querySelectorAll('[data-clip-id]')].find(e=>e.dataset.clipId===f.id);return !!r && Math.abs(r.getBoundingClientRect().top-v.getBoundingClientRect().top-f.offset)<=1''')
 
-    wait(lambda: execute('return document.querySelector(".detail-panel")?.clientHeight > 100'), 'click opens visible details')
-    click('.uc-panel-close-btn')
+    assert not execute('return !!document.querySelector(".detail-panel")'), 'single click opened details'
     added = invoke('create_text', {'text': '顶部插入的合成记录', 'collectionId': None})
     assert added['ok']
     wait(lambda: execute('return document.querySelector(".uc-stream-meta").textContent==="28 条记录" && document.querySelector(".history-scroll").getAttribute("aria-busy")==="false"'), 'background insertion reached main UI')
@@ -39,13 +38,19 @@ def run(invoke, execute, click, wait, capture):
     wait(aligned, 'late row collapse preserves viewport')
 
     selector = '[data-clip-id="' + execute('return window.__scrollFixture.id') + '"]'
+    base_width = execute('return innerWidth')
+    list_width = execute('return document.querySelector(".history-panel").clientWidth')
     click(selector + ' .row-more')
     execute("""
       const items = document.querySelectorAll('.action-menu [role=menuitem]');
       [...items].find(item => item.textContent.trim() === '查看完整内容').click();
     """)
     wait(lambda: execute('return !!document.querySelector(".detail-panel")?.clientHeight'), 'preview opened')
+    if execute('return screen.availWidth') >= base_width + 380 and not invoke('is_window_maximized', {})['value']:
+        wait(lambda: execute('return innerWidth') == base_width + 360, 'details expand the window to the right')
+        wait(lambda: execute('return document.querySelector(".history-panel").clientWidth') >= list_width - 1, 'list keeps its width')
     click('.uc-panel-close-btn')
+    wait(lambda: execute('return innerWidth') == base_width, 'details restore the original window width')
     wait(aligned, 'preview return preserves viewport')
 
     # Opening preview in the same task as a programmatic scroll must save the

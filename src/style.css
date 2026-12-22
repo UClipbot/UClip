@@ -125,18 +125,20 @@ textarea,
   user-select: text;
 }
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 10px;
+  height: 10px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
   background: var(--scrollbar);
+  border: 2px solid transparent;
+  background-clip: content-box;
   border-radius: 99px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--scrollbar-hover);
+  background-color: var(--scrollbar-hover);
 }
 .sr-only {
   position: absolute;
@@ -1023,6 +1025,10 @@ option {
   scrollbar-gutter: stable;
   overflow-anchor: none;
 }
+/* The divider straddles the panel boundary. Keep the full scrollbar track draggable. */
+.content-workspace[data-right='open']:not([data-overlay]) .history-scroll {
+  margin-inline-end: 6px;
+}
 .history-space {
   position: relative;
 }
@@ -1313,11 +1319,11 @@ option {
 }
 .row-plugin-buttons {
   position: absolute;
-  inset-inline-end: 132px;
+  inset-inline-end: calc(var(--inline-action-count, 4) * 30px + 12px);
   top: 50%;
   transform: translateY(-50%);
   display: flex;
-  max-width: calc(100% - 190px);
+  max-width: calc(100% - var(--inline-action-count, 4) * 30px - 24px);
   align-items: center;
   gap: 2px;
   padding: 3px;
@@ -1333,9 +1339,9 @@ option {
 .clip-grid .row-plugin-buttons {
   top: auto;
   bottom: 4px;
-  inset-inline-end: 124px;
+  inset-inline-end: calc(var(--inline-action-count, 4) * 30px + 10px);
   transform: none;
-  max-width: calc(100% - 134px);
+  max-width: calc(100% - var(--inline-action-count, 4) * 30px - 20px);
 }
 .clip-row:hover .row-plugin-buttons,
 .clip-row:focus-within .row-plugin-buttons {
@@ -1545,8 +1551,11 @@ option {
   padding: 8px 10px;
 }
 .history-scroll[data-layout='stacked'] .row-type-col {
-  padding-inline-end: 118px;
+  padding-inline-end: calc(var(--inline-action-count, 4) * 29px + 4px);
   overflow: hidden;
+}
+.history-scroll[data-layout='stacked'] .clip-row[data-inline-actions='0'] .row-type-col {
+  padding-inline-end: 0;
 }
 .history-scroll[data-layout='stacked'] .row-type-badge {
   min-width: 0;
@@ -1567,9 +1576,9 @@ option {
 .history-scroll[data-layout='stacked'] .row-plugin-buttons {
   top: 6px;
   bottom: auto;
-  inset-inline-end: 120px;
+  inset-inline-end: calc(var(--inline-action-count, 4) * 29px + 8px);
   transform: none;
-  max-width: calc(100% - 132px);
+  max-width: calc(100% - var(--inline-action-count, 4) * 29px - 16px);
 }
 .history-scroll[data-layout='stacked'] .clip-row-meta {
   flex-direction: row;
@@ -3205,6 +3214,12 @@ kbd {
   --resize-corner: 16px;
   --resize-bottom-right: var(--resize-corner);
 }
+.window-resize-handles--outer {
+  --resize-corner: 12px;
+  --resize-bottom-right: var(--resize-corner);
+  --resize-edge: 5px;
+  position: fixed;
+}
 .window-resize-handles > div {
   position: absolute;
   pointer-events: auto;
@@ -3215,6 +3230,12 @@ kbd {
   right: var(--resize-corner);
   height: 6px;
   cursor: ns-resize;
+}
+.window-resize-handles--outer [data-resize='North'] {
+  height: var(--floating-window-top);
+}
+.window-resize-handles--outer [data-resize='South'] {
+  height: 7px;
 }
 .window-resize-handles [data-resize='North'] {
   top: 0;
@@ -3227,7 +3248,7 @@ kbd {
 .window-resize-handles [data-resize='West'] {
   top: var(--resize-corner);
   bottom: var(--resize-corner);
-  width: 6px;
+  width: var(--resize-edge, 6px);
   cursor: ew-resize;
 }
 .window-resize-handles [data-resize='East'] {
@@ -3240,6 +3261,20 @@ kbd {
 /* Keep the X11 width handles inside the WebView's native resize border. */
 .quick-paste-panel .window-resize-handles--linux > div {
   width: 14px;
+}
+/* Flush windows have no outer frame for the resize handles. */
+body:has(.window-resize-handles--windows:not(.window-resize-handles--outer))
+  :is(.history-scroll, .detail-scroll, .ai-thread) {
+  margin-inline-end: 6px;
+}
+body.settings-window:has(.window-resize-handles:not(.window-resize-handles--outer))
+  .settings-content {
+  margin-inline-end: 7px;
+  margin-bottom: 7px;
+  padding-inline-end: 17px;
+}
+body.settings-window:has(.window-resize-handles:not(.window-resize-handles--outer)) .settings-nav {
+  margin-bottom: 7px;
 }
 .window-resize-handles
   :is([data-resize='NorthEast'], [data-resize='NorthWest'], [data-resize='SouthWest']) {
@@ -4704,6 +4739,13 @@ kbd {
   }
   .settings-content {
     padding: 14px 12px 24px;
+  }
+  body.settings-window:has(.window-resize-handles--linux) .settings-nav {
+    margin-bottom: 0;
+    margin-inline-end: 7px;
+  }
+  body.settings-window:has(.window-resize-handles--linux) .settings-content {
+    padding-inline-end: 10px;
   }
   .settings-content .setting-row {
     flex-wrap: wrap;

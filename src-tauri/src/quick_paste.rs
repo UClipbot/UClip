@@ -270,6 +270,19 @@ pub fn prepare_window(app: &tauri::AppHandle) -> Result<WebviewWindow, AppError>
     Ok(window)
 }
 
+pub(crate) fn can_drag(window: &WebviewWindow) -> bool {
+    if !window.is_visible().unwrap_or(false) {
+        return false;
+    }
+    let state = window.state::<QuickPasteState>();
+    let Ok(sessions) = state.session.lock() else {
+        return false;
+    };
+    sessions.as_ref().is_some_and(|session| {
+        session.active.load(Ordering::Acquire) && !session.executing && !session.view.feedback_only
+    })
+}
+
 pub(crate) fn notify(app: &tauri::AppHandle) {
     let _ = app.emit_to(LABEL, CHANGED, ());
 }

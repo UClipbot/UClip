@@ -1,4 +1,4 @@
-//! AI adds temporary width to the main window. Placement on disk always
+//! The shared detail and AI panel adds temporary width to the main window. Placement on disk
 //! describes the regular list, including any size changes made by the user.
 use super::{unavailable, wayland, DesktopState};
 use std::sync::atomic::Ordering;
@@ -11,7 +11,7 @@ pub(super) struct State {
     #[cfg(target_os = "linux")]
     move_after_resize: Option<(i32, WindowPlacement)>,
     // A maximized window must keep its native restore bounds until unmaximized.
-    deferred: Option<bool>,
+    deferred: Option<(bool, u32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -48,12 +48,12 @@ impl Screen {
         x.clamp(self.left, self.left.saturating_add_unsigned(space))
     }
 
-    fn expand(self, p: WindowPlacement, can_move: bool) -> Expansion {
+    fn expand(self, p: WindowPlacement, can_move: bool, panel_width: u32) -> Expansion {
         let room = self
             .width
             .saturating_sub(self.frame)
             .saturating_sub(p.width);
-        let extra = room.min((360. * self.scale).round() as u32);
+        let extra = room.min((f64::from(panel_width) * self.scale).round() as u32);
         Expansion {
             extra,
             scale: self.scale,
@@ -84,7 +84,11 @@ impl Screen {
     }
 }
 
-pub(super) fn set_open(window: WebviewWindow, open: bool) -> Result<(), AppError> {
+pub(super) fn set_open(
+    window: WebviewWindow,
+    open: bool,
+    panel_width: u32,
+) -> Result<(), AppError> {
     if window.label() != "main" {
         return Err(AppError::new(ErrorCode::Restricted));
     }
@@ -103,7 +107,7 @@ pub(super) fn set_open(window: WebviewWindow, open: bool) -> Result<(), AppError
         || window.is_fullscreen().map_err(|_| unavailable())?
         || window.is_minimized().unwrap_or(false)
     {
-        state.ai_panel.lock().map_err(|_| unavailable())?.deferred = Some(open);
+        state.ai_panel.lock().map_err(|_| unavailable())?.deferred = Some((open, panel_width));
         return Ok(());
     }
     let size = window.inner_size().map_err(|_| unavailable())?;
@@ -151,7 +155,7 @@ pub(super) fn set_open(window: WebviewWindow, open: bool) -> Result<(), AppError
         }
         move_to(restored.x)?;
     } else {
-        let plan = screen.expand(current, !wayland());
+        let plan = screen.expand(current, !wayland(), panel_width);
         if plan.extra == 0 {
             return Ok(());
         }
@@ -232,8 +236,8 @@ pub(super) fn resume_after_restore(window: &tauri::Window, epoch: u64) {
                 .lock()
                 .ok()
                 .and_then(|mut panel| panel.deferred.take());
-            if let Some(open) = pending {
-                let _ = set_open(main, open);
+            if let Some((open, width)) = pending {
+                let _ = set_open(main, open, width);
             }
         });
     });
@@ -258,7 +262,7 @@ mod tests {
 
     #[test]
     fn expand_right_and_keep_manual_resize_and_movement() {
-        let plan = SCREEN.expand(MAIN, true);
+        let plan = SCREEN.expand(MAIN, true, 360);
         assert_eq!((plan.extra, plan.expanded_x), (360, 40));
         let current = WindowPlacement {
             x: 120,
@@ -284,7 +288,7 @@ mod tests {
             width: 960,
             ..MAIN
         };
-        let plan = screen.expand(start, true);
+        let plan = screen.expand(start, true, 360);
         assert_eq!((plan.extra, plan.expanded_x), (540, -1516));
         let restored = screen.collapse(
             WindowPlacement {
@@ -295,7 +299,22 @@ mod tests {
             plan,
         );
         assert_eq!((restored.x, restored.width), (-1000, 960));
-        assert_eq!(screen.expand(start, false).expanded_x, -1000);
+        assert_eq!(screen.expand(start, false, 360).expanded_x, -1000);
+    }
+
+    #[test]
+    fn remembered_inspector_width_preserves_the_list_at_high_dpi() {
+        let screen = Screen {
+            scale: 1.25,
+            ..SCREEN
+        };
+        let plan = screen.expand(MAIN, true, 440);
+        assert_eq!((plan.extra, plan.expanded_x), (550, MAIN.x));
+        let expanded = WindowPlacement {
+            width: MAIN.width + plan.extra,
+            ..MAIN
+        };
+        assert_eq!(screen.collapse(expanded, plan).width, MAIN.width);
     }
 
     #[test]
@@ -305,7 +324,7 @@ mod tests {
                 width: 800,
                 ..SCREEN
             }
-            .expand(MAIN, true)
+            .expand(MAIN, true, 360)
             .extra,
             160
         );
@@ -314,7 +333,7 @@ mod tests {
                 width: 600,
                 ..SCREEN
             }
-            .expand(MAIN, true)
+            .expand(MAIN, true, 360)
             .extra,
             0
         );

@@ -416,7 +416,8 @@ with open(sys.argv[1], 'wb', buffering=0) as output:
         self.enter('#history-search','删除交互验证 fixture')
         wait(lambda:self.execute('return document.querySelectorAll(".clip-row").length===1 && document.querySelector(".history-scroll").getAttribute("aria-busy")==="false"'),'delete row visible')
         def delete_visible():
-            self.click('[data-row-main]');self.click('.row-more');self.click('.action-menu .destructive')
+            self.click('[data-row-main]')
+            self.click('.row-delete')
             wait(lambda:self.query('删除交互验证 fixture')['total']==0,'committed deletion')
             wait(lambda:self.execute('return document.querySelectorAll(".clip-row").length===0'),'deleted row disappears')
         delete_visible()

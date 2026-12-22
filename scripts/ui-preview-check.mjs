@@ -92,8 +92,8 @@ try {
   assert.equal(await page.locator('.sidebar, .detail-panel').count(), 0);
   // Select a record before invoking the default action from search.
   await rows.first().locator('[data-row-main]').click();
-  await page.locator('.detail-panel').waitFor();
-  await page.keyboard.press('Escape');
+  await page.waitForTimeout(300);
+  assert.equal(await page.locator('.detail-panel').count(), 0);
   await search.press('Enter');
   assert.match(await clipboard(), /好的工具/);
   await copyRow('link-1');
@@ -219,13 +219,13 @@ try {
       .evaluate((e) => e === document.activeElement),
     true,
   );
-  await rowMenu('note-1', '取消置顶');
+  await page.locator('[data-clip-id="note-1"] .row-pin').click();
   await page.locator('[aria-label="历史范围"]').click();
   await page.locator('.action-menu button[value="pinned"]').click();
   assert.equal(await rows.count(), 2);
   await page.locator('[aria-label="历史范围"]').click();
   await page.locator('.action-menu button[value="all"]').click();
-  await rowMenu('note-1', '置顶');
+  await page.locator('[data-clip-id="note-1"] .row-pin').click();
   await appMenu('切换网格视图');
   assert.equal(await page.locator('.clip-grid').count(), 1);
   await appMenu('切换列表视图');
@@ -241,10 +241,10 @@ try {
   const createdId = await rows.first().getAttribute('data-clip-id');
   await copyRow(createdId);
   assert.equal(await clipboard(), content);
-  await rowMenu(createdId, '移入回收站');
+  await page.locator(`[data-clip-id="${createdId}"] .row-delete`).click();
   await page.getByRole('button', { name: '撤销', exact: true }).click();
   assert.equal(await page.locator(`[data-clip-id="${createdId}"]`).count(), 1);
-  await rowMenu(createdId, '移入回收站');
+  await page.locator(`[data-clip-id="${createdId}"] .row-delete`).click();
   await page.locator('[aria-label="历史范围"]').click();
   await page.locator('.action-menu button[value="trash"]').click();
   await page.locator(`[data-clip-id="${createdId}"] [data-row-main]`).click();
@@ -291,6 +291,7 @@ try {
   assert.equal(await search.isVisible(), false);
   await page.locator('.search-toggle').click();
   await rows.first().locator('[data-row-main]').click();
+  await page.keyboard.press('Space');
   await page.locator('.detail-panel').waitFor();
   await page.keyboard.press('Escape');
   for (const theme of ['dark', 'light']) {

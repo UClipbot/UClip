@@ -1223,6 +1223,10 @@ test('history display preserves the default list and bounds stored hover selecti
     sourceIcons: true,
     rowNumbers: true,
     lineCounts: false,
+    inlineCopy: true,
+    inlinePin: true,
+    inlineDelete: true,
+    inlineMore: true,
     hoverPlugins: [],
   });
   expect(
@@ -1231,6 +1235,10 @@ test('history display preserves the default list and bounds stored hover selecti
         sourceIcons: false,
         rowNumbers: false,
         lineCounts: true,
+        inlineCopy: false,
+        inlinePin: false,
+        inlineDelete: false,
+        inlineMore: false,
         hoverPlugins: [null, 'a', 2, 'a', 'b', 'c', 'd'],
       }),
     ),
@@ -1238,6 +1246,10 @@ test('history display preserves the default list and bounds stored hover selecti
     sourceIcons: false,
     rowNumbers: false,
     lineCounts: true,
+    inlineCopy: false,
+    inlinePin: false,
+    inlineDelete: false,
+    inlineMore: false,
     hoverPlugins: ['a', 'b', 'c'],
   });
 });

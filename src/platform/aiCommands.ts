@@ -7,6 +7,7 @@ export const AI_COMMANDS = [
   'model',
   'effort',
   'status',
+  'new',
   'clear',
   'help',
 ] as const;

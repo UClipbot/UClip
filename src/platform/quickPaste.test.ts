@@ -8,6 +8,7 @@ import {
   CTRL_MODIFIER_MASK,
   QUICK_PANEL_ROW_SELECTOR,
   SHIFT_MODIFIER_MASK,
+  canStartQuickPanelDrag,
   formatQuickPasteTimestamp,
   isQuickPasteListContext,
   isQuickPasteRowSelectButton,
@@ -213,4 +214,41 @@ test('formats quick paste timestamps and item summaries safely', () => {
     quickPasteItemSummary({ kind: 'image', text: 'Image 640 × 480', fileCount: null }, tr),
   ).toBe('Image 640 × 480');
   expect(quickPasteItemSummary({ kind: 'text', text: 'hello', fileCount: null }, tr)).toBe('hello');
+});
+
+test('quick panel drag accepts titlebar/blank areas and rejects interactive or list targets', () => {
+  const makeTarget = (matches: readonly string[]) =>
+    ({
+      closest: (selector: string) => {
+        const parts = selector.split(',').map((part) => part.trim());
+        return parts.some((part) => matches.includes(part)) ? {} : null;
+      },
+    }) as unknown as EventTarget;
+
+  const header = makeTarget(['.quick-paste-panel']);
+  const headerButton = makeTarget(['.quick-paste-panel', 'button']);
+  const searchInput = makeTarget(['.quick-paste-panel', '.quick-panel-search', 'input']);
+  const listScrollbar = makeTarget(['.quick-paste-panel', '.quick-panel-list']);
+  const resizeHandle = makeTarget(['.quick-paste-panel', '.window-resize-handles']);
+  const menuItem = makeTarget(['.action-menu', 'button']);
+  const outside = makeTarget([]);
+
+  expect(canStartQuickPanelDrag(header, { button: 0, menuOpen: false, busy: false })).toBe(true);
+  expect(canStartQuickPanelDrag(header, { button: 2, menuOpen: false, busy: false })).toBe(false);
+  expect(canStartQuickPanelDrag(header, { button: 0, menuOpen: true, busy: false })).toBe(false);
+  expect(canStartQuickPanelDrag(header, { button: 0, menuOpen: false, busy: true })).toBe(false);
+
+  for (const blocked of [
+    headerButton,
+    searchInput,
+    listScrollbar,
+    resizeHandle,
+    menuItem,
+    outside,
+  ]) {
+    expect(canStartQuickPanelDrag(blocked, { button: 0, menuOpen: false, busy: false })).toBe(
+      false,
+    );
+  }
+  expect(canStartQuickPanelDrag(null, { button: 0, menuOpen: false, busy: false })).toBe(false);
 });

@@ -42,6 +42,8 @@ const MAX_REQUEST_ID_BYTES: usize = 128;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_CLARIFICATIONS: usize = 24;
 const MAX_CLARIFICATION_BYTES: usize = 16 * 1024;
+pub const MAX_HISTORY_TURNS: usize = 12;
+pub const MAX_HISTORY_BYTES: usize = 32 * 1024;
 pub const MAX_MULTI_CLIPS: usize = 12;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_MULTI_IMAGE_PIXELS: usize = 4_194_304;
@@ -106,6 +108,13 @@ impl AiProvider {
 pub struct Clarification {
     pub question: String,
     pub answer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryTurn {
+    pub user: String,
+    pub assistant: String,
 }
 
 #[derive(Deserialize)]
@@ -460,6 +469,7 @@ impl AiService {
             .execute_target(
                 &target,
                 &build_test_messages(),
+                1,
                 mode,
                 &[],
                 Duration::from_secs(u64::from(config.test_timeout_seconds)),
@@ -597,6 +607,32 @@ impl AiService {
         selection: Option<ModelOptions>,
         attachment: impl std::future::Future<Output = Result<Option<AssistantInput>, AiError>>,
     ) -> Result<Reply, AiError> {
+        self.generate_with_history(
+            request_id,
+            revision,
+            prompt,
+            Vec::new(),
+            clarifications,
+            selection,
+            attachment,
+        )
+        .await
+    }
+
+    /// Generate a reply with optional bounded prior plain-text Q&A history placed between
+    /// the system message and the current user message.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn generate_with_history(
+        &self,
+        request_id: String,
+        revision: String,
+        prompt: String,
+        history: Vec<HistoryTurn>,
+        clarifications: Vec<Clarification>,
+        selection: Option<ModelOptions>,
+        attachment: impl std::future::Future<Output = Result<Option<AssistantInput>, AiError>>,
+    ) -> Result<Reply, AiError> {
+        validate_history(&history)?;
         self.run_reserved(
             request_id,
             revision,
@@ -634,8 +670,9 @@ impl AiService {
                     1 => (vision::ATTACHMENT_PROMPT.into(), ChatMode::PlainText),
                     n => (format!("{} There are {n} images in display order. Keep them distinct and refer to them by number, starting at 1.", vision::ATTACHMENT_PROMPT), ChatMode::PlainText),
                 };
-                let messages = build_generate_messages(system, user, &clarifications);
-                self.execute_target(&target, &messages, mode, &images, self.limits.request_timeout).await
+                let current_user_index = 1 + history.len() * 2;
+                let messages = build_generate_messages(system, &history, user, &clarifications);
+                self.execute_target(&target, &messages, current_user_index, mode, &images, self.limits.request_timeout).await
             },
         )
         .await
@@ -665,6 +702,7 @@ impl AiService {
                     .execute_target(
                         &target,
                         &messages,
+                        1,
                         ChatMode::PlainText,
                         &[],
                         self.limits.request_timeout,
@@ -683,12 +721,14 @@ impl AiService {
         &self,
         target: &PreparedTarget,
         messages: &[ChatMessage],
+        current_user_index: usize,
         mode: ChatMode,
         images: &[Vec<u8>],
         timeout: Duration,
     ) -> Result<Reply, AiError> {
         let input = ChatInput {
             messages,
+            current_user_index,
             mode,
             images,
         };
@@ -999,6 +1039,29 @@ fn validate_clarifications(clarifications: &[Clarification]) -> Result<(), AiErr
     Ok(())
 }
 
+fn validate_history(history: &[HistoryTurn]) -> Result<(), AiError> {
+    if history.len() > MAX_HISTORY_TURNS {
+        return Err(AiError::Limit);
+    }
+    let mut total_bytes = 0usize;
+    for turn in history {
+        if turn.user.trim().is_empty()
+            || turn.assistant.trim().is_empty()
+            || turn.user.contains('\0')
+            || turn.assistant.contains('\0')
+        {
+            return Err(AiError::Config);
+        }
+        total_bytes = total_bytes
+            .saturating_add(turn.user.len())
+            .saturating_add(turn.assistant.len());
+        if total_bytes > MAX_HISTORY_BYTES {
+            return Err(AiError::Limit);
+        }
+    }
+    Ok(())
+}
+
 const TRANSFORM_SYSTEM_PROMPT: &str = "You are a plain-text transformation engine for UClip. \
 Apply the given instruction to the provided clipboard text and return only the transformed plain text. \
 Do not include explanations, preambles, apologies, or extra Markdown fences unless the instruction explicitly asks for them. \
@@ -1020,6 +1083,7 @@ struct ChatMessage {
 
 struct ChatInput<'a> {
     messages: &'a [ChatMessage],
+    current_user_index: usize,
     mode: ChatMode,
     images: &'a [Vec<u8>],
 }
@@ -1089,14 +1153,25 @@ fn format_multi_text_instruction(prompt: &str, texts: &[String]) -> String {
 
 fn build_generate_messages(
     system: String,
+    history: &[HistoryTurn],
     user: String,
     clarifications: &[Clarification],
 ) -> Vec<ChatMessage> {
-    let mut messages = Vec::with_capacity(2 + clarifications.len() * 2);
+    let mut messages = Vec::with_capacity(2 + history.len() * 2 + clarifications.len() * 2);
     messages.push(ChatMessage {
         role: "system",
         content: system,
     });
+    for turn in history {
+        messages.push(ChatMessage {
+            role: "user",
+            content: turn.user.trim().to_owned(),
+        });
+        messages.push(ChatMessage {
+            role: "assistant",
+            content: turn.assistant.trim().to_owned(),
+        });
+    }
     messages.push(ChatMessage {
         role: "user",
         content: user,
@@ -1137,13 +1212,18 @@ async fn execute_http_request(
     use base64::{engine::general_purpose::STANDARD, Engine};
     let ChatInput {
         messages,
+        current_user_index,
         mode,
         images,
     } = input;
     let mut body = serde_json::to_value(messages).map_err(|_| AiError::Config)?;
     if !images.is_empty() {
-        // Clarifications follow the original user message. Attach pixels only once.
-        let user = &mut body[1];
+        if messages.get(current_user_index).map(|m| m.role) != Some("user") {
+            return Err(AiError::Config);
+        }
+        // History precedes the current user message and clarifications follow it.
+        // Attach pixels only once to the current user message.
+        let user = body.get_mut(current_user_index).ok_or(AiError::Config)?;
         match target.provider {
             HttpProvider::Openai => {
                 let mut parts = vec![serde_json::json!({"type":"text","text":user["content"]})];

@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type FormEvent,
 } from 'react';
 import { PanelResizer } from './components/PanelResizer';
@@ -77,7 +78,6 @@ import {
   PLUGIN_COPY_TOKEN_TTL_MS,
   actionInputFor,
   clipMatchesInput,
-  enabledPluginActionsForClip,
   enabledScreenPlugins,
   isDirectCopyPlugin,
   isPluginCopyReceipt,
@@ -101,7 +101,12 @@ import {
 import { usePlugins } from './platform/usePlugins';
 import { WindowTitlebar } from './components/WindowTitlebar';
 import { useWindowFrame, windowFrame } from './platform/windowFrame';
-import { useHistoryDisplay } from './platform/historyDisplay';
+import {
+  clipMenuActionsVisibility,
+  inlineRowActions,
+  menuPluginActionsForClip,
+  useHistoryDisplay,
+} from './platform/historyDisplay';
 import { useRowMetadata } from './platform/useRowMetadata';
 import { HistoryDisplaySettings } from './components/HistoryDisplaySettings';
 import { HoverPluginButtons } from './components/HoverPluginButtons';
@@ -148,6 +153,7 @@ type Menu = {
   point?: { x: number; y: number };
   clipId?: string;
   collectionId?: string;
+  source?: 'row' | 'detail';
 };
 type RightPanelTab = 'detail' | 'ai';
 type AppView = View | `collection:${string}`;
@@ -194,7 +200,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const [oldest, setOldest] = useState(false);
   const [grid, setGrid] = useState(false);
   const [isNarrow, setIsNarrow] = useState(() => matchMedia('(max-width: 880px)').matches);
-  const [compactAi, setCompactAi] = useState(() => matchMedia('(max-width: 479px)').matches);
+  const [compactInspector, setCompactInspector] = useState(
+    () => matchMedia('(max-width: 479px)').matches,
+  );
   const [collectionsOpen, setCollectionsOpen] = useState(false);
   const [collectionWidth, setCollectionWidth] = useState<number | null>(null);
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
@@ -229,12 +237,13 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const searchQueryRef = useRef(searchQuery);
   searchQueryRef.current = searchQuery;
   const [aiOpen, setAiOpen] = useState(false);
+  const [aiMounted, setAiMounted] = useState(false);
   const aiOpenRef = useRef(aiOpen);
   aiOpenRef.current = aiOpen;
   const aiPanelRef = useRef<HTMLElement>(null);
   const detailPanelRef = useRef<HTMLElement>(null);
-  const detailOpenTimerRef = useRef<number | null>(null);
   const [aiPreview, setAiPreview] = useState<AiPreview | null>(null);
+  const [detailSearch, setDetailSearch] = useState<Extract<AiPreview, { kind: 'history' }>>();
   const [attachmentRequest, setAttachmentRequest] = useState<AttachedClip[] | null>(null);
   const [settingsPage, setSettingsPage] = useState(() => {
     const page = new URLSearchParams(window.location.search).get('page');
@@ -291,12 +300,14 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   );
   const aiVisible = rightPanelOpen && aiOpen && !!aiSettings?.enabled;
   const aiTabActive = aiVisible && rightTab === 'ai';
+  const aiTabActiveRef = useRef(aiTabActive);
+  aiTabActiveRef.current = aiTabActive;
   const detailTabActive = rightPanelOpen && rightTab === 'detail';
   useEffect(() => {
     const media = matchMedia('(max-width: 880px)');
     const compact = matchMedia('(max-width: 479px)');
     const update = () => {
-      setCompactAi(compact.matches);
+      setCompactInspector(compact.matches);
       setIsNarrow(media.matches);
       if (media.matches && rightPanelOpenRef.current) setCollectionsOpen(false);
     };
@@ -309,21 +320,25 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     };
   }, []);
   useEffect(() => {
-    return () => {
-      if (detailOpenTimerRef.current !== null) {
-        window.clearTimeout(detailOpenTimerRef.current);
-        detailOpenTimerRef.current = null;
-      }
-    };
-  }, []);
-  useEffect(() => {
     if (!appearance.native || settingsWindow) return;
-    void aiClient.setPanelOpen(aiVisible).catch(() => {});
-  }, [aiVisible, appearance.native, settingsWindow]);
-  const aiHistory = aiVisible && aiPreview?.kind === 'history' ? aiPreview : undefined;
+    void aiClient.setPanelOpen(rightPanelOpen).catch(() => {});
+  }, [rightPanelOpen, appearance.native, settingsWindow]);
+  // Keep the viewed search stable when a reply arrives while inspecting one of its rows.
+  const sessionHistory = aiPreview?.kind === 'history' ? aiPreview : undefined;
+  const aiHistory = aiTabActive ? sessionHistory : aiVisible ? detailSearch : undefined;
   const aiTrashActive = !!aiHistory?.trash;
   const hideSearchForAi = aiTabActive || !!aiHistory;
   const aiSearch = !aiTrashActive ? aiHistory : undefined;
+  const aiSearchRef = useRef(aiSearch);
+  aiSearchRef.current = aiSearch;
+  const searchId =
+    aiSearch?.requestId ?? (sessionHistory?.trash ? undefined : sessionHistory?.requestId);
+  useEffect(() => {
+    if (!searchId) return;
+    return () => {
+      void aiClient.cancel(searchId).catch(() => {});
+    };
+  }, [searchId]);
   // An AI search is a separate local view, even if it was opened from Trash or a collection.
   const view = aiSearch ? 'all' : historyView;
   const type = aiSearch ? 'all' : historyType;
@@ -331,6 +346,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const regex = !aiSearch && historyRegex;
   const onAiDisabled = useEffectEvent(() => {
     setAttachmentRequest(null);
+    setAiMounted(false);
+    setAiPreview(null);
     if (aiOpenRef.current) closeAi();
   });
   useEffect(() => {
@@ -801,9 +818,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         }
       : previewCandidate;
   const sidebarVisible = !settingsWindow && collectionsOpen;
-  // A docked conversation keeps search results and deletion confirmations reachable.
-  const narrowOverlayOpen =
-    isNarrow && (sidebarVisible || (rightPanelOpen && (!aiTabActive || compactAi)));
+  // The minimum desktop window expands from 480 to 840 px. Keep the list usable
+  // beside either tab, even when the expanded window is below the sidebar breakpoint.
+  const narrowOverlayOpen = (isNarrow && sidebarVisible) || (rightPanelOpen && compactInspector);
   const collectionCounts = useCollectionCounts(
     appearance.native && sidebarVisible && live.collections.length > 0,
     live.status?.historyRevision,
@@ -826,6 +843,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         { value: 'trash', label: t('trash') },
       ]
     : Object.entries(viewTitles).map(([value, label]) => ({ value, label: t(label) }));
+  const ready = !result.error && (appearance.native ? live.rowsReady : !result.pending);
+  const historyReady = ready && !result.pending;
   const menuClip = menu?.clipId ? result.items.find((clip) => clip.id === menu.clipId) : undefined;
   const menuAiAttachment =
     menuClip && aiSettings?.enabled && view !== 'trash' && !aiTrashActive && !menuClip.deleted
@@ -835,10 +854,21 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     menuAiAttachment &&
     (menuAiAttachment.ok ||
       (menuAiAttachment.count > 1 && selectedClips.some((clip) => clip.type !== 'file')));
+  const menuFromRow = menu?.source !== 'detail';
   const menuClipPluginActions =
     appearance.native && selectedClips.length <= 1
-      ? enabledPluginActionsForClip(pluginsState.plugins, menuClip)
+      ? menuPluginActionsForClip(pluginsState.plugins, hoverPlugins, menuClip, {
+          deduplicateHover: menuFromRow && ready && !batchBusy,
+        })
       : [];
+  const menuActionsVisibility = menuClip
+    ? clipMenuActionsVisibility(rowPreferences.display, {
+        deleted: menuClip.deleted,
+        multi: selectedClips.length > 1,
+        fromRow: menuFromRow,
+        hasOtherItems: menuClip.deleted ? appearance.native : true,
+      })
+    : { copy: true, pin: true, delete: true };
   const screenPlugins = appearance.native ? enabledScreenPlugins(pluginsState.plugins) : [];
   const menuCollection = menu?.collectionId
     ? live.collections.find((collection) => collection.id === menu.collectionId)
@@ -861,9 +891,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       ? '⌘'
       : 'Ctrl';
   const activeKeys = desktop.status?.keyboard.bindings ?? DEFAULT_KEYS;
-  const ready = !result.error && (appearance.native ? live.rowsReady : !result.pending);
-  const historyReady = ready && !result.pending;
-
   function changeClip(id: string, update: Partial<Clip>) {
     setClips((current) => current.map((clip) => (clip.id === id ? { ...clip, ...update } : clip)));
   }
@@ -1055,35 +1082,27 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       setToast({ message: safeError(error).message });
     }
   }
-  function cancelPendingDetailOpen() {
-    if (detailOpenTimerRef.current !== null) {
-      window.clearTimeout(detailOpenTimerRef.current);
-      detailOpenTimerRef.current = null;
-    }
-  }
   function toggleLeftSidebar() {
     clearViPrefix();
     clearPendingTarget();
-    cancelPendingDetailOpen();
     const next = !collectionsOpen;
     if (next && isNarrow && rightPanelOpenRef.current) closeRightPanel();
     setCollectionsOpen(next);
   }
-  function openPreview(clip: Clip, { focusPanel = true }: { focusPanel?: boolean } = {}) {
+  function openPreview(clip: Clip) {
     if (!ready || batchLock.current) return;
-    cancelPendingDetailOpen();
     setSelectedId(clip.id);
     if (isNarrow) setCollectionsOpen(false);
+    setDetailSearch(aiSearch);
     setRightTab('detail');
     setRightPanelOpen(true);
     setPreview({
       id: clip.id,
       focus: menu?.anchor ?? (document.activeElement as HTMLElement),
-      focusPanel,
+      focusPanel: true,
     });
   }
   function closePreview() {
-    cancelPendingDetailOpen();
     const previous = preview?.focus;
     const hadDetailFocus =
       document.activeElement instanceof Node &&
@@ -1103,7 +1122,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     }
   }
   function closeRightPanel() {
-    cancelPendingDetailOpen();
     if (aiOpenRef.current) {
       closeAi();
       return;
@@ -1113,7 +1131,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   function toggleRightPanel() {
     clearViPrefix();
     clearPendingTarget();
-    cancelPendingDetailOpen();
     if (rightPanelOpenRef.current) {
       closeRightPanel();
       return;
@@ -1131,27 +1148,35 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     if (tab === 'ai') {
       if (!aiSettings?.enabled) return;
       if (isNarrow) setCollectionsOpen(false);
+      setMenu(null);
+      setDetailSearch(undefined);
       setRightTab('ai');
       setRightPanelOpen(true);
+      setAiMounted(true);
       aiOpenRef.current = true;
       setAiOpen(true);
       return;
     }
+    setDetailSearch(aiSearch);
     setRightTab('detail');
     setRightPanelOpen(true);
     if (selected && (!preview || preview.id !== selected.id)) {
       setPreview({ id: selected.id, focus: null, focusPanel: false });
     }
   }
-  function openMenu(anchor: HTMLElement, clip?: Clip, point?: { x: number; y: number }) {
-    cancelPendingDetailOpen();
+  function openMenu(
+    anchor: HTMLElement,
+    clip?: Clip,
+    point?: { x: number; y: number },
+    source: 'row' | 'detail' = 'row',
+  ) {
     if (clip && !ready) return;
     if (!point && menu?.anchor === anchor) {
       setMenu(null);
       return;
     }
     if (clip && !selectedClips.some((item) => item.id === clip.id)) selectClip(clip.id);
-    setMenu({ anchor, point, clipId: clip?.id });
+    setMenu({ anchor, point, clipId: clip?.id, source: clip ? source : undefined });
   }
   function menuAction(action: () => void) {
     setMenu(null);
@@ -1840,14 +1865,13 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   function closeAi() {
     clearViPrefix();
     clearPendingTarget();
-    cancelPendingDetailOpen();
     aiOpenRef.current = false;
     setAiOpen(false);
+    setDetailSearch(undefined);
     setRightPanelOpen(false);
     setRightTab('detail');
     setAttachmentRequest(null);
     setPreview(null);
-    setAiPreview(null);
     requestAnimationFrame(() => {
       if (searchVisible && !viMode) search.current?.focus({ preventScroll: true });
       else list.current?.focus({ preventScroll: true });
@@ -1855,19 +1879,11 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   }
   function toggleAi() {
     if (!aiSettings?.enabled) return;
-    clearViPrefix();
-    clearPendingTarget();
-    cancelPendingDetailOpen();
     if (rightPanelOpenRef.current && rightTabRef.current === 'ai' && aiOpenRef.current) {
       closeAi();
       return;
     }
-    if (isNarrow) setCollectionsOpen(false);
-    setMenu(null);
-    setRightTab('ai');
-    setRightPanelOpen(true);
-    aiOpenRef.current = true;
-    setAiOpen(true);
+    switchRightTab('ai');
   }
   function switchFromAiToSearch() {
     clearViPrefix();
@@ -1978,7 +1994,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       setToast({ message: t('quick_paste_unavailable') });
       return;
     }
-    cancelPendingDetailOpen();
     clearPendingTarget();
     setMenu(null);
     setPreview(null);
@@ -1990,6 +2005,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       return;
     }
     clearFilters();
+    setDetailSearch(undefined);
     setAiPreview(null);
     setCollectionsOpen(false);
     clearSelection();
@@ -2046,10 +2062,10 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       switchRightTab('ai');
     } else if (intent === 'actions') {
       requestAnimationFrame(() => {
-        const trigger = findRowMain(index, target.id)
-          ?.closest('.clip-row')
-          ?.querySelector<HTMLElement>('.row-more');
-        if (trigger && !modalRef.current) openMenu(trigger, target);
+        const rowMain = findRowMain(index, target.id);
+        const row = rowMain?.closest<HTMLElement>('.clip-row');
+        const trigger = row?.querySelector<HTMLElement>('.row-more') ?? rowMain ?? row;
+        if (trigger && !modalRef.current) openMenu(trigger, target, undefined, 'row');
         else fail();
       });
     }
@@ -2371,7 +2387,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         if (inDetailPanel) {
           event.preventDefault();
           closeRightPanel();
-        } else if (aiVisible && (inAiPanel || aiTrashActive)) {
+        } else if (aiTabActive && (inAiPanel || aiTrashActive)) {
           event.preventDefault();
           closeAi();
         } else if (isNarrow && sidebarVisible) {
@@ -2556,7 +2572,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       if (
         appearance.native &&
         inList &&
-        (!aiOpenRef.current || aiSearch) &&
+        (!aiTabActiveRef.current || aiSearch) &&
         window.getSelection()?.isCollapsed !== false
       ) {
         const matchedPlugin = matchPluginItemShortcut(
@@ -2858,8 +2874,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   // With custom decorations the toolbar lives outside the main content.
   const contentGuard = {
     inert: modal || settingsWindow ? true : undefined,
-    onPointerDownCapture: cancelPendingDetailOpen,
-    onKeyDownCapture: cancelPendingDetailOpen,
   };
   const toolbar = (
     <header
@@ -3372,12 +3386,13 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                 total={live.hasSnapshot ? total : aiSearch.total}
                 dismiss={() => {
                   clearPendingTarget();
-                  setAiPreview(null);
+                  setDetailSearch(undefined);
+                  if (aiSearch === aiPreview) setAiPreview(null);
                   list.current?.focus({ preventScroll: true });
                 }}
               />
             )}
-            {aiVisible && aiPreview?.kind === 'text' && (
+            {aiTabActive && aiPreview?.kind === 'text' && (
               <div className="ai-temp-preview" data-testid="ai-processed-preview">
                 <div className="ai-temp-preview-header">
                   <Icon name="robot" size={14} className="ai-target-icon" />
@@ -3424,6 +3439,10 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   : !appearance.native && clip.collection
                     ? t(collectionNames[clip.collection])
                     : undefined;
+                const rowActionVisibility = inlineRowActions(rowPreferences.display, {
+                  deleted: clip.deleted,
+                  multi: selectedClips.length > 1,
+                });
                 return (
                   <article
                     key={clip.id}
@@ -3432,17 +3451,21 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                     data-clip-type={clip.type}
                     data-clip-revision={clip.revision}
                     data-deleted={clip.deleted ? 'true' : undefined}
+                    data-inline-actions={rowActionVisibility.count}
+                    style={{ '--inline-action-count': rowActionVisibility.count } as CSSProperties}
                     className={`clip-row ${selectedIds.has(clip.id) ? 'selected' : ''} ${menu?.clipId === clip.id ? 'is-menu-open' : ''}`}
                     onContextMenu={(event) => {
                       event.preventDefault();
                       const anchor =
                         event.currentTarget.querySelector<HTMLElement>('.row-more') ??
+                        event.currentTarget.querySelector<HTMLElement>('[data-row-main]') ??
                         event.currentTarget;
                       const hasPointer = event.clientX !== 0 || event.clientY !== 0;
                       openMenu(
                         anchor,
                         clip,
                         hasPointer ? { x: event.clientX, y: event.clientY } : undefined,
+                        'row',
                       );
                     }}
                     onKeyDown={(event) => {
@@ -3456,8 +3479,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                         event.stopPropagation();
                         const anchor =
                           event.currentTarget.querySelector<HTMLElement>('.row-more') ??
+                          event.currentTarget.querySelector<HTMLElement>('[data-row-main]') ??
                           event.currentTarget;
-                        openMenu(anchor, clip);
+                        openMenu(anchor, clip, undefined, 'row');
                       }
                     }}
                   >
@@ -3491,25 +3515,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                         setSelectedId(clip.id);
                       }}
                       onClick={(event) => {
-                        const isMultiAction = event.shiftKey || event.ctrlKey || event.metaKey;
                         selectClip(clip.id, event.shiftKey, event.ctrlKey || event.metaKey);
-                        // Selecting history while composing must not hide the AI conversation.
-                        if (aiTabActive || isMultiAction || event.detail >= 2) {
-                          cancelPendingDetailOpen();
-                          return;
-                        }
-                        if (isNarrow && !rightPanelOpen) {
-                          cancelPendingDetailOpen();
-                          detailOpenTimerRef.current = window.setTimeout(() => {
-                            detailOpenTimerRef.current = null;
-                            openPreview(clip, { focusPanel: false });
-                          }, 220);
-                        } else {
-                          openPreview(clip, { focusPanel: false });
-                        }
                       }}
                       onDoubleClick={(event) => {
-                        cancelPendingDetailOpen();
                         if (
                           (!appearance.native || !clip.deleted) &&
                           !event.ctrlKey &&
@@ -3663,10 +3671,14 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                       })}
                       disabled={!ready || batchBusy || live.mutating}
                       singleDisabled={selectedClips.length > 1}
+                      showCopy={rowPreferences.display.inlineCopy}
+                      showPin={rowPreferences.display.inlinePin}
+                      showDelete={rowPreferences.display.inlineDelete}
+                      showMore={rowPreferences.display.inlineMore}
                       onCopy={() => void copyClip(clip)}
                       onPin={() => void togglePin(clip)}
                       onDelete={() => removeClip(clip)}
-                      onMore={(anchor) => openMenu(anchor, clip)}
+                      onMore={(anchor) => openMenu(anchor, clip, undefined, 'row')}
                     />
                   </article>
                 );
@@ -3829,7 +3841,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   appearance.native && !previewDeletedUnavailable ? t(live.detailError) : undefined
                 }
                 remoteFile={!menuClip || menuClip.id === previewClip.id ? remoteFile : undefined}
-                onMore={(anchor) => openMenu(anchor, previewClip)}
+                onMore={(anchor) => openMenu(anchor, previewClip, undefined, 'detail')}
               />
             ) : (
               <section
@@ -3843,9 +3855,10 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                 </div>
               </section>
             ))}
-          {aiVisible && aiSettings && (
+          {aiMounted && aiSettings?.enabled && (
             <Suspense fallback={null}>
               <AiAssistantBar
+                visible={aiTabActive}
                 settings={aiSettings}
                 refreshSettings={refreshAiSettings}
                 panelRef={aiPanelRef}
@@ -3859,7 +3872,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                 savingDisabled={live.mutating}
                 preview={aiPreview}
                 onPreviewChange={(next) => {
-                  if (next || aiSearch) {
+                  if (aiTabActiveRef.current && (next || aiSearchRef.current)) {
                     clearPendingTarget();
                     setPreview(null);
                     setMenu(null);
@@ -3940,6 +3953,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                 deleted={menuClip.deleted}
                 count={selectedClips.length}
                 disabled={!ready || batchBusy || live.mutating}
+                showCopy={menuActionsVisibility.copy}
+                showPin={menuActionsVisibility.pin}
+                showDelete={menuActionsVisibility.delete}
                 onCopy={() =>
                   menuAction(() => {
                     if (selectedClips.length > 1 && selectedIds.has(menuClip.id))
@@ -4030,7 +4046,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                         <div className="menu-separator" />
                         {menuClipPluginActions.map(({ plugin, action, isPrimary }) => {
                           if (hasTransformChoice(plugin, menuClip.type)) {
-                            if (!isPrimary) return null;
                             return (
                               <button
                                 key={plugin.manifest.id}

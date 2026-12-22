@@ -2,6 +2,7 @@ import type { ClipKind, HistoryPage } from '../generated/contracts';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { Clip, ClipType } from '../demo/clips';
+import { AI_PANEL_MIN_WIDTH, readStoredAiPanelWidth } from './aiPanelWidth';
 
 export const AI_CLI_PROVIDERS = ['codex', 'claude-code', 'antigravity', 'workbuddy'] as const;
 export type AiCliProvider = (typeof AI_CLI_PROVIDERS)[number];
@@ -176,11 +177,52 @@ export interface AiClarification {
   answer: string;
 }
 
+export interface AiConversationTurn {
+  user: string;
+  assistant: string;
+}
+
+export interface AiHistoryCandidateTurn {
+  prompt: string;
+  restored?: boolean;
+  localCommand?: boolean;
+  reply: { kind: string; text?: string };
+}
+
 type AiText = { kind: 'text'; text: string };
 export type AiPreview = AiText | (HistoryResult & { requestId: string });
 export type AiOutput = AiText | HistoryResult | { kind: 'questions'; questions: AiQuestion[] };
 
 export const AI_MAX_ATTACHED_CLIPS = 12;
+export const AI_MAX_HISTORY_TURNS = 12;
+export const AI_MAX_HISTORY_BYTES = 32 * 1024;
+
+const utf8Encoder = new TextEncoder();
+
+export function extractAiConversationHistory(
+  turns: readonly AiHistoryCandidateTurn[],
+  maxTurns = AI_MAX_HISTORY_TURNS,
+  maxBytes = AI_MAX_HISTORY_BYTES,
+): AiConversationTurn[] {
+  if (maxTurns <= 0 || maxBytes <= 0 || turns.length === 0) return [];
+  const selected: AiConversationTurn[] = [];
+  let usedBytes = 0;
+  for (let index = turns.length - 1; index >= 0; index--) {
+    const turn = turns[index]!;
+    if (turn.restored || turn.localCommand) continue;
+    if (turn.reply.kind !== 'text' || typeof turn.reply.text !== 'string') continue;
+    const user = turn.prompt.trim();
+    const assistant = turn.reply.text.trim();
+    if (!user || !assistant || user.includes('\0') || assistant.includes('\0')) continue;
+    const bytes = utf8Encoder.encode(user).length + utf8Encoder.encode(assistant).length;
+    if (usedBytes + bytes > maxBytes) break;
+    selected.push({ user, assistant });
+    usedBytes += bytes;
+    if (selected.length >= maxTurns) break;
+  }
+  selected.reverse();
+  return selected;
+}
 
 export interface RecentSearch {
   id: string;
@@ -203,6 +245,7 @@ export interface AiGenerateRequest {
   clips?: AiClipRef[];
   imageSearch?: ImageSearch;
   clarifications?: AiClarification[];
+  history?: AiConversationTurn[];
   options?: AiModelOptions;
 }
 
@@ -695,7 +738,11 @@ export const aiClient = {
   testConnection: (request: SaveAiSettingsRequest) =>
     invokeAi<void>('test_ai_connection', { request }),
   openSettings: () => invokeAi<void>('open_ai_settings'),
-  setPanelOpen: (open: boolean) => invokeAi<void>('set_ai_panel_open', { open }),
+  setPanelOpen: (open: boolean) => {
+    const preferred = open ? readStoredAiPanelWidth() : null;
+    const width = preferred === null ? null : Math.max(preferred, AI_PANEL_MIN_WIDTH);
+    return invokeAi<void>('set_ai_panel_open', { open, width });
+  },
   generate: (request: AiGenerateRequest) => invokeAi<AiOutput>('ai_generate', { request }),
   recentSearches: () => invokeAi<RecentSearch[]>('ai_recent_searches'),
   clearSearches: () => invokeAi<void>('clear_ai_searches'),

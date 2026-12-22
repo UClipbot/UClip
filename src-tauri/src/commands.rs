@@ -892,6 +892,10 @@ pub async fn toggle_window_maximized(window: tauri::WebviewWindow) -> Result<(),
 
 #[tauri::command]
 pub async fn start_window_drag(window: tauri::WebviewWindow) -> Result<(), AppError> {
+    // The window capability limits this command to the caller's own window.
+    if window.label() == "quick-paste" && !crate::quick_paste::can_drag(&window) {
+        return Err(AppError::new(uclip_core::ErrorCode::Restricted));
+    }
     window
         .start_dragging()
         .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))

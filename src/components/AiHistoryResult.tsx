@@ -96,6 +96,7 @@ function ItemDetail({ item }: { item: HistoryItem }) {
 
 export function AiHistoryResult({
   result,
+  hidden = false,
   dismiss,
   expanded,
   onExpand,
@@ -103,6 +104,7 @@ export function AiHistoryResult({
   onTrashFailed,
 }: {
   result: HistoryResult;
+  hidden?: boolean;
   dismiss: () => void;
   expanded?: string;
   onExpand: (id?: string) => void;
@@ -139,6 +141,8 @@ export function AiHistoryResult({
   return (
     <section
       className="ai-matches"
+      hidden={hidden}
+      aria-hidden={hidden || undefined}
       aria-label={t('ai_local_results')}
       data-testid="ai-history-panel"
     >
