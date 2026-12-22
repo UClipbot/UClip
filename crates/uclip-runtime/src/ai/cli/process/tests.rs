@@ -1,4 +1,27 @@
-use super::discovery::{codex_vendor_target, needs_node_shebang, parse_node_version};
+use super::discovery::{
+    codex_vendor_target, matches_adapter_name, needs_node_shebang, parse_node_version,
+};
+
+#[test]
+fn manual_adapter_paths_support_windows_launchers_and_match_exact_names() {
+    for name in [
+        "codex-acp",
+        "codex-acp.exe",
+        "codex-acp.cmd",
+        "CODEX-ACP.BAT",
+    ] {
+        assert!(matches_adapter_name(name, "codex-acp"));
+    }
+    for name in [
+        "codex",
+        "codex.exe",
+        "claude-agent-acp",
+        "my-codex-acp",
+        "codex-acp.sh",
+    ] {
+        assert!(!matches_adapter_name(name, "codex-acp"));
+    }
+}
 
 #[test]
 fn parses_nvm_versions_and_node_shebangs() {
@@ -54,8 +77,8 @@ fn maps_codex_vendor_targets_by_platform_and_arch() {
 #[cfg(unix)]
 mod unix {
     use super::super::{
-        discovery::{resolve_with, Env},
-        spawn_launch, AiError, AiProvider,
+        discovery::{resolve_with, Env, Protocol},
+        spawn, AiError, AiProvider,
     };
     use super::*;
     use std::{
@@ -182,6 +205,7 @@ mod unix {
         let home = dir.path();
         let path_dir = home.join("path-bin");
         write_exec(&path_dir.join("codex"), "#!/bin/sh\nexit 0\n");
+        write_exec(&path_dir.join("codex-acp"), "#!/bin/sh\nexit 0\n");
         let nvm_bin = home.join(".nvm/versions/node/v22.22.0/bin");
         write_exec(&nvm_bin.join("node"), "#!/bin/sh\nexit 0\n");
         write_exec(&nvm_bin.join("codex"), "#!/usr/bin/env node\n");
@@ -189,22 +213,70 @@ mod unix {
         let mut env = base_env(home);
         env.path = Some(path_dir.into_os_string());
 
+        // Manual legacy CLI path overrides discovered ACP adapter.
         let manual = write_exec(&home.join("manual/codex"), "#!/usr/bin/env node\n");
         let found = resolve_with(AiProvider::Codex, manual.to_str().unwrap(), &env).unwrap();
         assert_eq!(found.executable, manual);
+        assert_eq!(found.protocol, Protocol::Legacy);
 
         fs::remove_file(nvm_bin.join("node")).unwrap();
+        let broken_manual_acp = write_exec(
+            &home.join("manual/broken/codex-acp"),
+            "#!/usr/bin/env node\n",
+        );
         for invalid in [
             home.join("missing"),
             PathBuf::from("codex"),
+            PathBuf::from("codex-acp"),
             home.join("manual"),
             write_file(&home.join("manual/non-exec"), "#!/bin/sh\n"),
-            manual, // Missing interpreter
+            manual,            // Missing interpreter
+            broken_manual_acp, // Missing interpreter; must not fall back to PATH codex-acp
         ] {
             assert_eq!(
                 resolve_with(AiProvider::Codex, invalid.to_str().unwrap(), &env),
                 Err(AiError::CliNotFound)
             );
+        }
+    }
+
+    #[test]
+    fn prefers_acp_adapters_across_path_and_install_dirs_before_legacy_cli() {
+        for (provider, adapter, legacy) in [
+            (AiProvider::Codex, "codex-acp", "codex"),
+            (AiProvider::ClaudeCode, "claude-agent-acp", "claude"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            let path_dir = home.join("path-bin");
+            let local_bin = home.join(".local/bin");
+            let legacy_path = write_exec(&path_dir.join(legacy), "#!/bin/sh\nexit 0\n");
+
+            let mut env = base_env(home);
+            env.path = Some(path_dir.clone().into_os_string());
+
+            // Without adapter, falls back to legacy CLI.
+            let found = resolve_with(provider, "", &env).unwrap();
+            assert_eq!(found.executable, legacy_path);
+            assert_eq!(found.protocol, Protocol::Legacy);
+
+            // Broken adapter in PATH must not mask working legacy CLI.
+            write_exec(&path_dir.join(adapter), "#!/usr/bin/env node\n");
+            let found = resolve_with(provider, "", &env).unwrap();
+            assert_eq!(found.executable, legacy_path);
+            assert_eq!(found.protocol, Protocol::Legacy);
+
+            // Working adapter in install dir takes precedence over legacy CLI in PATH.
+            let install_adapter = write_exec(&local_bin.join(adapter), "#!/bin/sh\nexit 0\n");
+            let found = resolve_with(provider, "", &env).unwrap();
+            assert_eq!(found.executable, install_adapter);
+            assert_eq!(found.protocol, Protocol::Acp);
+
+            // Working adapter in PATH takes precedence over install dir adapter.
+            let path_adapter = write_exec(&path_dir.join(adapter), "#!/bin/sh\nexit 0\n");
+            let found = resolve_with(provider, "", &env).unwrap();
+            assert_eq!(found.executable, path_adapter);
+            assert_eq!(found.protocol, Protocol::Acp);
         }
     }
 
@@ -333,7 +405,9 @@ mod unix {
         let mut env = base_env(home);
         for (provider, name) in [
             (AiProvider::Codex, "codex"),
+            (AiProvider::Codex, "codex-acp"),
             (AiProvider::ClaudeCode, "claude"),
+            (AiProvider::ClaudeCode, "claude-agent-acp"),
             (AiProvider::Antigravity, "agy"),
             (AiProvider::Workbuddy, "cbc"),
             (AiProvider::Workbuddy, "codebuddy"),
@@ -351,14 +425,20 @@ mod unix {
         let old = home.join("old-path");
         write_exec(&old.join("node"), "#!/bin/sh\nexit 1\n");
         env.path = Some(old.into_os_string());
-        check_launch(AiProvider::ClaudeCode, "", &env, &nvm_bin.join("claude")).await;
+        check_launch(
+            AiProvider::ClaudeCode,
+            "",
+            &env,
+            &nvm_bin.join("claude-agent-acp"),
+        )
+        .await;
         assert_eq!(env::var_os("PATH"), env_before);
     }
 
     async fn check_launch(provider: AiProvider, path: &str, env: &Env, cli: &Path) {
         let launch = resolve_with(provider, path, env).unwrap();
         assert_eq!(launch.executable, cli);
-        let mut proc = spawn_launch(
+        let mut proc = spawn(
             provider,
             launch,
             &Default::default(),

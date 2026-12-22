@@ -79,6 +79,8 @@ pub(super) async fn execute(
         images,
     } = input;
     let mut input = format_input(messages, mode, !images.is_empty())?;
+    let launch = process::resolve(provider, cli_path)?;
+    let protocol = launch.protocol;
 
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
@@ -90,7 +92,7 @@ pub(super) async fn execute(
         .prefix("uclip-ai-")
         .tempdir()
         .map_err(|_| AiError::Storage)?;
-    if provider == AiProvider::Codex {
+    if protocol == process::Protocol::Legacy && provider == AiProvider::Codex {
         // The CLI accepts paths only. Use private files inside this request's
         // disposable directory, removed on success, error and cancellation.
         use std::io::Write;
@@ -107,7 +109,10 @@ pub(super) async fn execute(
                 .and_then(|mut f| f.write_all(image))
                 .map_err(|_| AiError::Storage)?;
         }
-    } else if provider == AiProvider::ClaudeCode && !images.is_empty() {
+    } else if protocol == process::Protocol::Legacy
+        && provider == AiProvider::ClaudeCode
+        && !images.is_empty()
+    {
         let mut content = vec![json!({"type":"text","text":input})];
         content.extend(images.iter().map(|image| {
             json!({"type":"image","source":{
@@ -117,12 +122,13 @@ pub(super) async fn execute(
         input = json!({"type":"user","message":{"role":"user","content":content}}).to_string();
         input.push('\n');
     }
-    let mut process = process::spawn(provider, cli_path, options, cwd.path(), images.len())?;
+    let mut process = process::spawn(provider, launch, options, cwd.path(), images.len())?;
     let result = tokio::time::timeout(timeout, async {
-        match provider {
-            AiProvider::Antigravity | AiProvider::Workbuddy => {
+        match protocol {
+            process::Protocol::Acp => {
                 acp::prompt(
                     &mut process.child,
+                    provider,
                     cwd.path(),
                     options,
                     &input,
@@ -131,7 +137,7 @@ pub(super) async fn execute(
                 )
                 .await
             }
-            _ => {
+            process::Protocol::Legacy => {
                 print(
                     &mut process.child,
                     provider,

@@ -717,13 +717,14 @@ export const english = {
   ai_cli_target_0: 'local {0} CLI',
   ai_cli_default_model: 'CLI default model',
   ai_cli_path: 'Absolute path to CLI executable (optional)',
-  ai_cli_path_placeholder_codex: 'Auto-detect (codex)',
-  ai_cli_path_placeholder_claude_code: 'Auto-detect (claude)',
+  ai_cli_path_placeholder_codex: 'Auto-detect (codex-acp or codex)',
+  ai_cli_path_placeholder_claude_code: 'Auto-detect (claude-agent-acp or claude)',
   ai_cli_path_placeholder_antigravity: 'Auto-detect (agy)',
   ai_cli_path_placeholder_workbuddy: 'Auto-detect (codebuddy / cbc)',
-  ai_cli_guide_codex: 'UClip uses your Codex login. Run codex login in a terminal to sign in.',
+  ai_cli_guide_codex:
+    'UClip looks for codex-acp first, then codex. Run codex login in a terminal to sign in.',
   ai_cli_guide_claude_code:
-    'UClip uses your Claude Code login. Run claude auth login in a terminal to sign in.',
+    'UClip looks for claude-agent-acp first, then claude. Run claude auth login in a terminal to sign in.',
   ai_cli_guide_antigravity:
     'UClip uses your Antigravity login. Run agy acp --login in a terminal to sign in.',
   ai_cli_guide_workbuddy:
@@ -762,6 +763,11 @@ export const english = {
   ai_api_key_endpoint_changed:
     'Base URL changed. Re-enter the API key before saving or testing this endpoint.',
   ai_api_key_saved_badge: 'Key set for this session',
+  ai_test_timeout: 'Connection test timeout (seconds)',
+  ai_test_timeout_hint:
+    'Only affects connection tests. Choose {min}–{max} seconds. The default is {default} seconds.',
+  ai_test_timeout_invalid: 'Enter a whole number from {min} to {max} for the test timeout.',
+  ai_test_timed_out: 'Connection test timed out. Try again later or increase the test timeout.',
   ai_test_connection: 'Test connection',
   ai_testing_connection: 'Testing connection…',
   ai_test_succeeded: 'Connection succeeded.',
@@ -1709,12 +1715,14 @@ export const chinese: Record<keyof typeof english, string> = {
   ai_cli_target_0: '本机 {0} CLI',
   ai_cli_default_model: 'CLI 默认模型',
   ai_cli_path: 'CLI 可执行文件的绝对路径（可选）',
-  ai_cli_path_placeholder_codex: '留空自动查找（codex）',
-  ai_cli_path_placeholder_claude_code: '留空自动查找（claude）',
+  ai_cli_path_placeholder_codex: '留空自动查找（codex-acp 或 codex）',
+  ai_cli_path_placeholder_claude_code: '留空自动查找（claude-agent-acp 或 claude）',
   ai_cli_path_placeholder_antigravity: '留空自动查找（agy）',
   ai_cli_path_placeholder_workbuddy: '留空自动查找（codebuddy / cbc）',
-  ai_cli_guide_codex: '复用本机 Codex 登录。如未登录，请在终端运行 codex login。',
-  ai_cli_guide_claude_code: '复用本机 Claude Code 登录。如未登录，请在终端运行 claude auth login。',
+  ai_cli_guide_codex:
+    '优先使用 codex-acp，找不到时使用 codex。如未登录，请在终端运行 codex login。',
+  ai_cli_guide_claude_code:
+    '优先使用 claude-agent-acp，找不到时使用 claude。如未登录，请在终端运行 claude auth login。',
   ai_cli_guide_antigravity: '复用本机 Antigravity 登录。如未登录，请在终端运行 agy acp --login。',
   ai_cli_guide_workbuddy: '复用本机 WorkBuddy 登录。如未登录，请在终端用 codebuddy 或 cbc 登录。',
   ai_base_url: 'Base URL',
@@ -1748,6 +1756,10 @@ export const chinese: Record<keyof typeof english, string> = {
   ai_api_key_session_hint: '密钥只保存在内存中，重启应用或更改地址后需重新输入。',
   ai_api_key_endpoint_changed: 'Base URL 已变更，保存或测试前需重新输入 API Key。',
   ai_api_key_saved_badge: '当前会话已填入密钥',
+  ai_test_timeout: '连接测试超时（秒）',
+  ai_test_timeout_hint: '仅用于连接测试。可设置为 {min}～{max} 秒，默认 {default} 秒。',
+  ai_test_timeout_invalid: '请将连接测试超时设为 {min}～{max} 之间的整数。',
+  ai_test_timed_out: '连接测试超时。请稍后重试，或延长测试超时时间。',
   ai_test_connection: '测试连接',
   ai_testing_connection: '正在测试连接…',
   ai_test_succeeded: '连接测试成功。',

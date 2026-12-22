@@ -1,6 +1,6 @@
 //! A single Agent Client Protocol turn over stdio. We offer no filesystem,
 //! terminal or MCP capabilities, and decline permission requests.
-use super::{AiError, ModelOptions};
+use super::{AiError, AiProvider, ModelOptions};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -100,6 +100,7 @@ fn selector<'a>(session: &'a Value, category: &str) -> Option<&'a Value> {
 
 pub(super) async fn prompt(
     child: &mut Child,
+    provider: AiProvider,
     cwd: &Path,
     options: &ModelOptions,
     input: &str,
@@ -122,7 +123,8 @@ pub(super) async fn prompt(
         .call(
             "initialize",
             json!({
-                "protocolVersion":1, "clientCapabilities":{},
+                // Keep adapter diagnostics separate from the model's text and tool JSON.
+                "protocolVersion":1, "clientCapabilities":{"session":{"notices":{}}},
                 "clientInfo":{"name":"uclip", "version":env!("CARGO_PKG_VERSION")}
             }),
         )
@@ -133,16 +135,31 @@ pub(super) async fn prompt(
     if !images.is_empty() && info["agentCapabilities"]["promptCapabilities"]["image"] != true {
         return Err(AiError::Vision);
     }
-    let session = client
-        .call(
-            "session/new",
-            json!({"cwd": cwd.to_str().ok_or(AiError::Config)?, "mcpServers":[]}),
-        )
-        .await?;
+    let mut params = json!({"cwd": cwd.to_str().ok_or(AiError::Config)?, "mcpServers":[]});
+    if provider == AiProvider::ClaudeCode {
+        // The adapter passes these session options to the Claude Agent SDK.
+        params["_meta"] = json!({
+            "disableBuiltInTools": true,
+            "claudeCode": { "options": {
+                "tools": [], "strictMcpConfig": true, "settingSources": [],
+                "settings": {"disableAllHooks": true}, "allowDangerouslySkipPermissions": false,
+                "persistSession": false, "maxTurns": 1, "extraArgs": {"disable-slash-commands": null}
+            }}
+        });
+    }
+    let session = client.call("session/new", params).await?;
     let id = session["sessionId"]
         .as_str()
         .filter(|id| !id.is_empty())
         .ok_or(AiError::Response)?;
+    // Set the title up front so the adapters do not send an extra prompt to generate it.
+    if matches!(provider, AiProvider::Codex | AiProvider::ClaudeCode)
+        && info["agentCapabilities"]["sessionCapabilities"]["title"].is_object()
+    {
+        client
+            .call("session/set_title", json!({"sessionId":id,"title":"UClip"}))
+            .await?;
+    }
     // Changing the model may change the available thought levels.
     let mut config = &session;
     let mut updated;

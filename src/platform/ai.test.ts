@@ -5,12 +5,14 @@ import {
   AI_CLI_PROVIDERS,
   AI_DEFAULT_BASE_URLS,
   AI_DEFAULT_PROVIDER,
+  AI_DEFAULT_TEST_TIMEOUT_SECONDS,
   AI_ERROR_CODES,
   AI_MAX_ATTACHED_CLIPS,
   aiErrorMessageKey,
   aiModelEfforts,
   aiModelOptions,
   aiProviderLabelKey,
+  aiSettingsValidationMessageKey,
   buildAiAttachmentPayload,
   buildAiSettingsRequest,
   canReuseSavedKey,
@@ -59,6 +61,7 @@ const savedOpenAi: AiSettingsSnapshot = {
   provider: 'openai',
   baseUrl: 'https://api.openai.com/v1',
   cliPath: '',
+  testTimeoutSeconds: AI_DEFAULT_TEST_TIMEOUT_SECONDS,
   model: 'gpt-4o-mini',
   hasKey: true,
   revision: 'ai-rev-1',
@@ -69,6 +72,7 @@ const savedCodex: AiSettingsSnapshot = {
   provider: 'codex',
   baseUrl: '',
   cliPath: '/Users/alice/private/bin/codex',
+  testTimeoutSeconds: AI_DEFAULT_TEST_TIMEOUT_SECONDS,
   model: '',
   hasKey: false,
   revision: 'ai-rev-cli-1',
@@ -148,7 +152,7 @@ describe('provider modes, defaults, and snapshot compatibility', () => {
     expect(getDefaultBaseUrl('ollama')).toBe(AI_DEFAULT_BASE_URLS.ollama);
   });
 
-  test('normalizes legacy snapshots missing cliPath to empty string', () => {
+  test('normalizes legacy snapshots missing cliPath or testTimeoutSeconds to defaults', () => {
     const legacy = normalizeAiSettingsSnapshot({
       enabled: true,
       provider: 'openai',
@@ -158,12 +162,24 @@ describe('provider modes, defaults, and snapshot compatibility', () => {
       revision: 'legacy-1',
     });
     expect(legacy.cliPath).toBe('');
+    expect(legacy.testTimeoutSeconds).toBe(180);
+
+    for (const invalidTimeout of [null, 0, -5, 301, 1.5, Number.NaN]) {
+      expect(
+        normalizeAiSettingsSnapshot({
+          ...savedCodex,
+          testTimeoutSeconds: invalidTimeout,
+        }).testTimeoutSeconds,
+      ).toBe(AI_DEFAULT_TEST_TIMEOUT_SECONDS);
+    }
 
     const withPath = normalizeAiSettingsSnapshot({
       ...savedCodex,
       cliPath: '/opt/bin/codex',
+      testTimeoutSeconds: 45,
     });
     expect(withPath.cliPath).toBe('/opt/bin/codex');
+    expect(withPath.testTimeoutSeconds).toBe(45);
   });
 });
 
@@ -198,7 +214,15 @@ describe('endpoint, CLI, and API key reuse rules', () => {
       const input = { ...stale, provider, cliPath: '  ', model: '  ' };
       expect(buildAiSettingsRequest(input, savedOpenAi, 'save')).toEqual({
         ok: true,
-        request: { enabled: true, provider, baseUrl: '', cliPath: '', model: '', apiKey: null },
+        request: {
+          enabled: true,
+          provider,
+          baseUrl: '',
+          cliPath: '',
+          testTimeoutSeconds: AI_DEFAULT_TEST_TIMEOUT_SECONDS,
+          model: '',
+          apiKey: null,
+        },
       });
     }
     const cliPath = 'C:\\Program Files\\Claude Code\\claude.exe';
@@ -207,6 +231,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
       enabled: false,
       provider: 'claude-code' as const,
       cliPath: '  ' + cliPath,
+      testTimeoutSeconds: ' 45 ',
       model: ' sonnet ',
     };
     for (const mode of ['save', 'test'] as const) {
@@ -217,6 +242,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
           provider: draft.provider,
           baseUrl: '',
           cliPath,
+          testTimeoutSeconds: 45,
           model: 'sonnet',
           apiKey: null,
         },
@@ -234,6 +260,44 @@ describe('endpoint, CLI, and API key reuse rules', () => {
     }
   });
 
+  test('validates testTimeoutSeconds boundaries for both CLI and API on test and save', () => {
+    for (const saved of [savedCodex, savedOpenAi]) {
+      const draft = draftFromAiSettingsSnapshot(saved);
+      for (const mode of ['save', 'test'] as const) {
+        for (const valid of ['1', '180', '300']) {
+          expect(
+            buildAiSettingsRequest({ ...draft, testTimeoutSeconds: valid }, saved, mode),
+          ).toMatchObject({
+            ok: true,
+            request: { testTimeoutSeconds: Number(valid) },
+          });
+        }
+        for (const invalid of ['', '0', '301', '-5', '1.5', '1e2', 'abc']) {
+          expect(
+            buildAiSettingsRequest({ ...draft, testTimeoutSeconds: invalid }, saved, mode),
+          ).toEqual({
+            ok: false,
+            code: 'testTimeout',
+          });
+        }
+      }
+    }
+
+    const validationKey = aiSettingsValidationMessageKey('testTimeout');
+    expect(validationKey).toBe('ai_test_timeout_invalid');
+    for (const key of [
+      'ai_test_timeout',
+      'ai_test_timeout_hint',
+      'ai_test_timed_out',
+      validationKey,
+    ]) {
+      expect(translate('en', key)).not.toBe(key);
+      expect(translate('zh-CN', key)).not.toBe(key);
+    }
+    expect(aiSettingsValidationMessageKey('config')).toBe('ai_error_config');
+    expect(aiSettingsValidationMessageKey('key')).toBe('ai_error_key');
+  });
+
   test('builds API save and test requests with strict key semantics and no cliPath leak', () => {
     // Disabling AI clears key by sending null even when provider is openai and model is blank.
     expect(
@@ -243,6 +307,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
           provider: 'openai',
           baseUrl: AI_DEFAULT_BASE_URLS.openai,
           cliPath: '/usr/local/bin/codex',
+          testTimeoutSeconds: '60',
           model: '',
           apiKey: 'sk-ignored-when-disabled',
         },
@@ -255,6 +320,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
         enabled: false,
         provider: 'openai',
         baseUrl: AI_DEFAULT_BASE_URLS.openai,
+        testTimeoutSeconds: 60,
         model: '',
         apiKey: null,
       },
@@ -268,6 +334,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
           provider: 'openai',
           baseUrl: 'https://api.openai.com/v1/',
           cliPath: '/should/not/be/sent',
+          testTimeoutSeconds: '60',
           model: 'gpt-4o-mini',
           apiKey: '',
         },
@@ -280,6 +347,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
         enabled: true,
         provider: 'openai',
         baseUrl: 'https://api.openai.com/v1/',
+        testTimeoutSeconds: 60,
         model: 'gpt-4o-mini',
         apiKey: null,
       },
@@ -293,6 +361,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
           enabled: true,
           provider: 'openai',
           baseUrl: 'https://other.example.com/v1',
+          testTimeoutSeconds: '60',
           model: 'gpt-4o-mini',
           apiKey: '   ',
         },
@@ -309,6 +378,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
           enabled: true,
           provider: 'openai',
           baseUrl: AI_DEFAULT_BASE_URLS.openai,
+          testTimeoutSeconds: '60',
           model: 'gpt-4o-mini',
           apiKey: '',
         },
@@ -325,6 +395,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
           enabled: true,
           provider: 'openai',
           baseUrl: 'https://other.example.com/v1',
+          testTimeoutSeconds: '90',
           model: 'gpt-4o-mini',
           apiKey: '  sk-new-key  ',
         },
@@ -337,6 +408,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
         enabled: true,
         provider: 'openai',
         baseUrl: 'https://other.example.com/v1',
+        testTimeoutSeconds: 90,
         model: 'gpt-4o-mini',
         apiKey: 'sk-new-key',
       },
@@ -350,6 +422,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
           provider: 'ollama',
           baseUrl: AI_DEFAULT_BASE_URLS.ollama,
           cliPath: '/opt/codex',
+          testTimeoutSeconds: '60',
           model: 'qwen3:4b',
           apiKey: 'should-not-send',
         },
@@ -362,6 +435,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
         enabled: true,
         provider: 'ollama',
         baseUrl: AI_DEFAULT_BASE_URLS.ollama,
+        testTimeoutSeconds: 60,
         model: 'qwen3:4b',
         apiKey: null,
       },
@@ -375,6 +449,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
           enabled: true,
           provider: 'ollama',
           baseUrl: AI_DEFAULT_BASE_URLS.ollama,
+          testTimeoutSeconds: '60',
           model: '   ',
           apiKey: '',
         },
@@ -386,21 +461,29 @@ describe('endpoint, CLI, and API key reuse rules', () => {
 });
 
 describe('connection switching', () => {
-  test('switching discards drafts and only restores the saved provider’s own settings', () => {
+  test('switching preserves timeout draft and only restores the saved provider’s own settings', () => {
     const api = draftFromAiSettingsSnapshot(savedOpenAi);
-    const cli = switchAiConnectionModeDraft({ ...api, apiKey: 'secret' }, 'cli', savedOpenAi);
+    const cli = switchAiConnectionModeDraft(
+      { ...api, apiKey: 'secret', testTimeoutSeconds: '120' },
+      'cli',
+      savedOpenAi,
+    );
     expect(cli).toEqual({
       enabled: true,
       provider: 'codex',
       baseUrl: '',
       cliPath: '',
+      testTimeoutSeconds: '120',
       model: '',
       apiKey: '',
     });
     const edited = { ...cli, cliPath: '/usr/local/bin/codex', model: 'custom' };
     const claude = switchAiProviderDraft(edited, 'claude-code', savedOpenAi);
     expect(claude).toEqual({ ...cli, provider: 'claude-code' });
-    expect(switchAiConnectionModeDraft(edited, 'api', savedOpenAi)).toEqual(api);
+    expect(switchAiConnectionModeDraft(edited, 'api', savedOpenAi)).toEqual({
+      ...api,
+      testTimeoutSeconds: '120',
+    });
 
     const saved = {
       ...savedCodex,
@@ -412,8 +495,12 @@ describe('connection switching', () => {
     const fresh = switchAiConnectionModeDraft(original, 'api', saved);
     expect(fresh).toEqual({ ...api, model: '' });
     expect(
-      switchAiConnectionModeDraft({ ...fresh, enabled: false, apiKey: 'secret' }, 'cli', saved),
-    ).toEqual({ ...original, enabled: false });
+      switchAiConnectionModeDraft(
+        { ...fresh, enabled: false, apiKey: 'secret', testTimeoutSeconds: '90' },
+        'cli',
+        saved,
+      ),
+    ).toEqual({ ...original, enabled: false, testTimeoutSeconds: '90' });
   });
 });
 
@@ -433,6 +520,7 @@ describe('readiness, target display, attachment rules, and request IDs', () => {
           provider: 'ollama',
           baseUrl: AI_DEFAULT_BASE_URLS.ollama,
           cliPath: '',
+          testTimeoutSeconds: AI_DEFAULT_TEST_TIMEOUT_SECONDS,
           model: 'qwen3:4b',
           hasKey: false,
           revision: 'ai-rev-2',

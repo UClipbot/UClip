@@ -230,6 +230,7 @@ fn service_is_send_sync_and_open_handles_missing_or_corrupt_file() {
     assert!(settings.base_url.is_empty());
     assert!(settings.model.is_empty());
     assert!(settings.cli_path.is_empty());
+    assert_eq!(settings.test_timeout_seconds, DEFAULT_TEST_TIMEOUT_SECONDS);
     assert!(!settings.has_key);
     assert!(Uuid::parse_str(&settings.revision).is_ok());
 
@@ -252,11 +253,15 @@ fn service_is_send_sync_and_open_handles_missing_or_corrupt_file() {
     assert!(svc_tampered.settings().base_url.is_empty());
     assert!(svc_tampered.settings().cli_path.is_empty());
 
-    // Unsafe CLI path or argument-like model written manually to disk must be rejected on load.
+    // Revalidate CLI settings loaded from disk.
     for tampered in [
         r#"{"enabled":true,"provider":"codex","cliPath":"relative/codex","model":""}"#,
         r#"{"enabled":true,"provider":"claude-code","cliPath":"","model":"--dangerously-skip-permissions"}"#,
         r#"{"enabled":true,"provider":"antigravity","cliPath":"","model":"gpt-5 --full-auto"}"#,
+        r#"{"enabled":true,"provider":"codex","testTimeoutSeconds":0}"#,
+        r#"{"enabled":true,"provider":"codex","testTimeoutSeconds":301}"#,
+        r#"{"enabled":true,"provider":"codex","testTimeoutSeconds":-1}"#,
+        r#"{"enabled":true,"provider":"codex","testTimeoutSeconds":"60"}"#,
     ] {
         fs::write(dir.path().join(CONFIG_FILE_NAME), tampered).expect("write tampered cli");
         let svc_tampered_cli = AiService::open(dir.path());
@@ -264,6 +269,10 @@ fn service_is_send_sync_and_open_handles_missing_or_corrupt_file() {
         assert_eq!(svc_tampered_cli.settings().provider, AiProvider::Codex);
         assert!(svc_tampered_cli.settings().cli_path.is_empty());
         assert!(svc_tampered_cli.settings().model.is_empty());
+        assert_eq!(
+            svc_tampered_cli.settings().test_timeout_seconds,
+            DEFAULT_TEST_TIMEOUT_SECONDS
+        );
     }
 }
 
@@ -297,6 +306,7 @@ fn serde_contracts_match_camel_case_schema() {
         model: "qwen3:4b".to_owned(),
         cli_path: String::new(),
         reasoning_effort: None,
+        test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
         has_key: false,
         revision: "rev-1".to_owned(),
     };
@@ -309,6 +319,7 @@ fn serde_contracts_match_camel_case_schema() {
             "baseUrl": "http://127.0.0.1:11434",
             "model": "qwen3:4b",
             "cliPath": "",
+            "testTimeoutSeconds": 180,
             "hasKey": false,
             "revision": "rev-1",
         })
@@ -321,6 +332,7 @@ fn serde_contracts_match_camel_case_schema() {
     assert!(parsed.enabled);
     assert_eq!(parsed.provider, AiProvider::Openai);
     assert!(parsed.cli_path.is_empty());
+    assert_eq!(parsed.test_timeout_seconds, DEFAULT_TEST_TIMEOUT_SECONDS);
     assert_eq!(parsed.api_key, None);
     assert!(!format!("{parsed:?}").contains("sk-"));
 }
@@ -409,6 +421,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             model: "gpt-4o-mini".to_owned(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: None,
         })
         .unwrap_err();
@@ -424,6 +437,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             model: "gpt-4o-mini".to_owned(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: Some("sk-secret-value".to_owned()),
         })
         .unwrap();
@@ -452,6 +466,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             model: "gpt-4.1-mini".to_owned(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: None,
         })
         .unwrap();
@@ -468,6 +483,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             model: "gpt-4.1-mini".to_owned(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: None,
         })
         .unwrap_err();
@@ -484,6 +500,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             model: "gpt-4.1-mini".to_owned(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: Some("sk-should-not-keep".to_owned()),
         })
         .unwrap();
@@ -500,10 +517,74 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
             model: "gpt-4.1-mini".to_owned(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: None,
         })
         .unwrap_err();
     assert_eq!(err, AiError::Key);
+}
+
+#[tokio::test]
+async fn connection_test_timeout_is_validated_and_persisted() {
+    let dir = TempDir::new().unwrap();
+    let svc = AiService::open(dir.path());
+    let mut draft: AiConfig = serde_json::from_value(serde_json::json!({
+        "enabled": false, "provider": "codex", "cliPath": dir.path().join("missing")
+    }))
+    .unwrap();
+    assert_eq!(draft.test_timeout_seconds, 180);
+    assert_eq!(svc.limits.request_timeout, Duration::from_secs(180));
+    for seconds in [1, 300] {
+        draft.test_timeout_seconds = seconds;
+        let saved = svc.save(draft.clone()).unwrap();
+        assert_eq!(saved.test_timeout_seconds, seconds);
+        assert_eq!(
+            AiService::open(dir.path()).settings().test_timeout_seconds,
+            seconds
+        );
+    }
+    let saved = svc.settings();
+    for seconds in [0, 301] {
+        draft.test_timeout_seconds = seconds;
+        assert_eq!(svc.save(draft.clone()), Err(AiError::Config));
+        assert_eq!(svc.test(draft.clone()).await, Err(AiError::Config));
+    }
+    assert_eq!(svc.settings(), saved);
+}
+
+#[tokio::test]
+async fn connection_test_uses_draft_timeout_independently_of_generation() {
+    let dir = TempDir::new().unwrap();
+    let svc = AiService::open_with_limits(
+        dir.path(),
+        TransportLimits {
+            request_timeout: Duration::from_millis(150),
+            ..TransportLimits::default()
+        },
+    );
+    let delayed = |ms| MockBehavior::DelayRespond {
+        delay: Duration::from_millis(ms),
+        status: 200,
+        body: r#"{"message":{"role":"assistant","content":"OK"},"done":true}"#.into(),
+    };
+    let server = MockServer::spawn_sequence(vec![delayed(300), delayed(1300)]);
+    let mut draft: AiConfig = serde_json::from_value(serde_json::json!({
+        "enabled": true, "provider": "ollama", "baseUrl": server.base_url,
+        "model": "test", "testTimeoutSeconds": 90
+    }))
+    .unwrap();
+    let saved = svc.save(draft.clone()).unwrap();
+    let (_, mut cancel) = svc
+        .reserve_generation("active".into(), &saved.revision, "hello", &[], None)
+        .unwrap();
+    draft.test_timeout_seconds = 1;
+    svc.test(draft.clone()).await.unwrap();
+    assert_eq!(svc.test(draft).await, Err(AiError::Timeout));
+    assert_eq!(svc.settings(), saved);
+    assert!(matches!(
+        cancel.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
 }
 
 #[tokio::test]
@@ -527,6 +608,7 @@ async fn openai_test_and_generate_work_without_mutating_saved_config() {
         model: "gpt-4o-mini".to_owned(),
         cli_path: String::new(),
         reasoning_effort: None,
+        test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
         api_key: Some("sk-test-key".to_owned()),
     })
     .await
@@ -558,6 +640,7 @@ async fn openai_test_and_generate_work_without_mutating_saved_config() {
             model: "gpt-4o-mini".to_owned(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: Some("sk-live-key".to_owned()),
         })
         .unwrap();
@@ -623,6 +706,7 @@ async fn ollama_generate_uses_api_chat_without_auth_header() {
             model: "qwen3:4b".to_owned(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: None,
         })
         .unwrap();
@@ -678,7 +762,6 @@ async fn error_classification_covers_auth_rate_redirect_empty_refusal_truncated_
     let limits = TransportLimits {
         connect_timeout: Duration::from_millis(300),
         request_timeout: Duration::from_millis(150),
-        test_timeout: Duration::from_millis(150),
         max_response_bytes: 256,
     };
     let svc = AiService::open_with_limits(dir.path(), limits);
@@ -692,6 +775,7 @@ async fn error_classification_covers_auth_rate_redirect_empty_refusal_truncated_
             model: "qwen3:4b".to_owned(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: None,
         })
         .unwrap();
@@ -784,6 +868,7 @@ async fn error_classification_covers_auth_rate_redirect_empty_refusal_truncated_
                 model: "test".into(),
                 cli_path: String::new(),
                 reasoning_effort: None,
+                test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
                 api_key: Some("test-key".into()),
             })
             .unwrap()
@@ -818,6 +903,7 @@ async fn generate_prevents_concurrency_and_supports_true_cancellation() {
             model: "qwen3:4b".to_owned(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: None,
         })
         .unwrap();
@@ -874,6 +960,7 @@ async fn generate_prevents_concurrency_and_supports_true_cancellation() {
             model: "qwen3:4b".to_owned(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: None,
         })
         .unwrap();
@@ -900,6 +987,7 @@ async fn cancellation_and_config_change_prevent_sending_an_attachment_being_load
         model: "fixture".into(),
         cli_path: String::new(),
         reasoning_effort: None,
+        test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
         api_key: None,
     };
     for reason in [AiError::Cancelled, AiError::Changed] {
@@ -974,6 +1062,7 @@ async fn transform_with_openai_and_ollama_omit_tools_and_isolate_untrusted_input
             model: "gpt-4o-mini".to_owned(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: Some("sk-transform-key".to_owned()),
         })
         .unwrap();
@@ -1037,6 +1126,7 @@ async fn transform_with_openai_and_ollama_omit_tools_and_isolate_untrusted_input
             model: "qwen3:4b".to_owned(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: None,
         })
         .unwrap();
@@ -1155,6 +1245,7 @@ async fn transform_with_rejects_tool_calls_and_non_text_responses() {
                 model: "test".to_owned(),
                 cli_path: String::new(),
                 reasoning_effort: None,
+                test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
                 api_key: Some("test-key".to_owned()),
             })
             .unwrap();
@@ -1179,7 +1270,6 @@ async fn transform_with_enforces_disabled_revision_limits_timeout_and_errors() {
     let limits = TransportLimits {
         connect_timeout: Duration::from_millis(300),
         request_timeout: Duration::from_millis(150),
-        test_timeout: Duration::from_millis(150),
         max_response_bytes: 256,
     };
     let svc = AiService::open_with_limits(dir.path(), limits);
@@ -1205,6 +1295,7 @@ async fn transform_with_enforces_disabled_revision_limits_timeout_and_errors() {
             model: "qwen3:4b".to_owned(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: None,
         })
         .unwrap();
@@ -1307,6 +1398,7 @@ async fn transform_with_enforces_disabled_revision_limits_timeout_and_errors() {
                 model: "test".to_owned(),
                 cli_path: String::new(),
                 reasoning_effort: None,
+                test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
                 api_key: Some("sk-key".to_owned()),
             })
             .unwrap()
@@ -1333,6 +1425,7 @@ async fn transform_with_prevents_concurrency_and_supports_cancellation_and_confi
         model: "qwen3:4b".to_owned(),
         cli_path: String::new(),
         reasoning_effort: None,
+        test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
         api_key: None,
     };
 
@@ -1381,6 +1474,7 @@ async fn transform_with_prevents_concurrency_and_supports_cancellation_and_confi
             model: "qwen3:4b".to_owned(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: None,
         })
         .unwrap();
@@ -1446,6 +1540,7 @@ async fn transform_with_prevents_concurrency_and_supports_cancellation_and_confi
             model: "qwen3:4b".to_owned(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: None,
         })
         .unwrap();
@@ -1462,7 +1557,7 @@ async fn transform_with_prevents_concurrency_and_supports_cancellation_and_confi
 }
 
 #[test]
-fn legacy_api_config_loads_without_cli_path() {
+fn legacy_api_config_loads_without_cli_path_or_timeout() {
     let dir = TempDir::new().unwrap();
     for (provider, url) in [
         (AiProvider::Openai, DEFAULT_OPENAI_BASE_URL),
@@ -1477,6 +1572,7 @@ fn legacy_api_config_loads_without_cli_path() {
         assert_eq!(settings.provider, provider);
         assert_eq!(settings.base_url, url);
         assert_eq!(settings.model, "demo");
+        assert_eq!(settings.test_timeout_seconds, DEFAULT_TEST_TIMEOUT_SECONDS);
         assert!(settings.cli_path.is_empty() && !settings.has_key);
     }
 }
@@ -1493,6 +1589,7 @@ fn cli_settings_round_trip_and_do_not_share_credentials_or_paths_with_api_provid
         base_url: DEFAULT_OPENAI_BASE_URL.into(),
         cli_path: "ignored".into(),
         reasoning_effort: None,
+        test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
         api_key: Some("sk-api-secret".into()),
     };
     for (id, provider) in [
@@ -1640,6 +1737,7 @@ async fn ask_user_tool_calls_parse_for_http_providers_and_plain_text_never_trigg
             model: "gpt-4o-mini".into(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: Some("sk-test-key".into()),
         })
         .await
@@ -1665,6 +1763,7 @@ async fn generate_with_clarifications_appends_pairs_in_order_and_preserves_promp
             model: "gpt-4o-mini".into(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: Some("sk-live-key".into()),
         })
         .unwrap();
@@ -1731,6 +1830,7 @@ async fn clarifications_validation_rejects_bad_inputs_before_polling_attachment(
             model: "qwen3:4b".into(),
             cli_path: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: None,
         })
         .unwrap();

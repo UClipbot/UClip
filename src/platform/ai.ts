@@ -13,6 +13,18 @@ export type AiProvider = AiCliProvider | AiApiProvider;
 export type AiConnectionMode = 'cli' | 'api';
 
 export const AI_DEFAULT_PROVIDER = AI_CLI_PROVIDERS[0];
+export const AI_DEFAULT_TEST_TIMEOUT_SECONDS = 180;
+export const AI_MIN_TEST_TIMEOUT_SECONDS = 1;
+export const AI_MAX_TEST_TIMEOUT_SECONDS = 300;
+
+function isValidTestTimeout(value: number | null | undefined): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= AI_MIN_TEST_TIMEOUT_SECONDS &&
+    value <= AI_MAX_TEST_TIMEOUT_SECONDS
+  );
+}
 
 export function isCliProvider(provider: AiProvider): provider is AiCliProvider {
   return AI_CLI_PROVIDERS.some((value) => value === provider);
@@ -61,18 +73,24 @@ export interface AiSettingsSnapshot extends AiModelOptions {
   provider: AiProvider;
   baseUrl: string;
   cliPath: string;
+  testTimeoutSeconds: number;
   hasKey: boolean;
   revision: string;
 }
 
-type RawAiSettingsSnapshot = Omit<AiSettingsSnapshot, 'cliPath'> & {
+type RawAiSettingsSnapshot = Omit<AiSettingsSnapshot, 'cliPath' | 'testTimeoutSeconds'> & {
   cliPath?: string | null;
+  testTimeoutSeconds?: number | null;
 };
 
 export function normalizeAiSettingsSnapshot(raw: RawAiSettingsSnapshot): AiSettingsSnapshot {
+  const { testTimeoutSeconds } = raw;
   return {
     ...raw,
     cliPath: typeof raw.cliPath === 'string' ? raw.cliPath : '',
+    testTimeoutSeconds: isValidTestTimeout(testTimeoutSeconds)
+      ? testTimeoutSeconds
+      : AI_DEFAULT_TEST_TIMEOUT_SECONDS,
   };
 }
 
@@ -81,6 +99,7 @@ export interface SaveAiSettingsRequest extends AiModelOptions {
   provider: AiProvider;
   baseUrl: string;
   cliPath?: string;
+  testTimeoutSeconds: number;
   apiKey: string | null;
 }
 
@@ -89,6 +108,7 @@ export interface AiSettingsDraft extends AiModelOptions {
   provider: AiProvider;
   baseUrl: string;
   cliPath: string;
+  testTimeoutSeconds: string;
   apiKey: string;
 }
 
@@ -311,6 +331,7 @@ export function draftFromAiSettingsSnapshot(snapshot: AiSettingsSnapshot): AiSet
     provider: snapshot.provider,
     baseUrl: cli ? '' : snapshot.baseUrl || getDefaultBaseUrl(snapshot.provider),
     cliPath: cli ? snapshot.cliPath : '',
+    testTimeoutSeconds: String(snapshot.testTimeoutSeconds),
     ...aiModelOptions(snapshot),
     apiKey: '',
   };
@@ -323,13 +344,18 @@ export function switchAiProviderDraft(
 ): AiSettingsDraft {
   if (next === current.provider) return current;
   if (snapshot?.provider === next) {
-    return { ...draftFromAiSettingsSnapshot(snapshot), enabled: current.enabled };
+    return {
+      ...draftFromAiSettingsSnapshot(snapshot),
+      enabled: current.enabled,
+      testTimeoutSeconds: current.testTimeoutSeconds,
+    };
   }
   return {
     enabled: current.enabled,
     provider: next,
     baseUrl: getDefaultBaseUrl(next),
     cliPath: '',
+    testTimeoutSeconds: current.testTimeoutSeconds,
     model: '',
     apiKey: '',
   };
@@ -349,14 +375,26 @@ export function switchAiConnectionModeDraft(
   return switchAiProviderDraft(current, next, snapshot);
 }
 
+export type AiSettingsValidationError = 'config' | 'key' | 'testTimeout';
+
 export type AiSettingsRequestResult =
-  { ok: true; request: SaveAiSettingsRequest } | { ok: false; code: 'config' | 'key' };
+  { ok: true; request: SaveAiSettingsRequest } | { ok: false; code: AiSettingsValidationError };
+
+export function aiSettingsValidationMessageKey(code: AiSettingsValidationError): string {
+  return code === 'testTimeout' ? 'ai_test_timeout_invalid' : aiErrorMessageKey(code);
+}
 
 export function buildAiSettingsRequest(
   input: AiSettingsDraft,
   snapshot: AiSettingsSnapshot | null,
   mode: 'save' | 'test',
 ): AiSettingsRequestResult {
+  const timeout = input.testTimeoutSeconds.trim();
+  const testTimeoutSeconds = Number(timeout);
+  if (!/^\d+$/.test(timeout) || !isValidTestTimeout(testTimeoutSeconds)) {
+    return { ok: false, code: 'testTimeout' };
+  }
+
   const model = input.model.trim();
   const effectiveEnabled = mode === 'test' ? true : input.enabled;
 
@@ -376,6 +414,7 @@ export function buildAiSettingsRequest(
         provider: input.provider,
         baseUrl: '',
         cliPath,
+        testTimeoutSeconds,
         ...aiModelOptions(input),
         apiKey: null,
       },
@@ -406,6 +445,7 @@ export function buildAiSettingsRequest(
       enabled: effectiveEnabled,
       provider: input.provider,
       baseUrl,
+      testTimeoutSeconds,
       ...aiModelOptions(input),
       apiKey,
     },

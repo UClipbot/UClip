@@ -4,9 +4,13 @@ import {
   AI_API_PROVIDERS,
   AI_CLI_PROVIDERS,
   AI_DEFAULT_PROVIDER,
+  AI_DEFAULT_TEST_TIMEOUT_SECONDS,
+  AI_MAX_TEST_TIMEOUT_SECONDS,
+  AI_MIN_TEST_TIMEOUT_SECONDS,
   aiClient,
   aiErrorMessageKey,
   aiProviderLabelKey,
+  aiSettingsValidationMessageKey,
   buildAiSettingsRequest,
   canReuseSavedKey,
   draftFromAiSettingsSnapshot,
@@ -25,11 +29,18 @@ import {
 import { Icon } from './Icon';
 import { AiModelControls } from './AiModelControls';
 
+const timeoutLabels = {
+  min: AI_MIN_TEST_TIMEOUT_SECONDS,
+  max: AI_MAX_TEST_TIMEOUT_SECONDS,
+  default: AI_DEFAULT_TEST_TIMEOUT_SECONDS,
+};
+
 const DEMO_SNAPSHOT: AiSettingsSnapshot = {
   enabled: false,
   provider: AI_DEFAULT_PROVIDER,
   baseUrl: '',
   cliPath: '',
+  testTimeoutSeconds: AI_DEFAULT_TEST_TIMEOUT_SECONDS,
   model: '',
   hasKey: false,
   revision: 'demo',
@@ -118,7 +129,7 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
   if (!active) return null;
 
   const busy = saving || testing;
-  const { enabled, provider, baseUrl, cliPath, apiKey } = draft;
+  const { enabled, provider, baseUrl, cliPath, testTimeoutSeconds, apiKey } = draft;
   const connectionMode = getAiConnectionMode(provider);
   const cliProvider = isCliProvider(provider) ? provider : null;
   const reusesSavedKey = canReuseSavedKey(snapshot, provider, baseUrl);
@@ -153,7 +164,7 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
     const built = buildAiSettingsRequest(draft, snapshot, 'test');
     if (!built.ok) {
       setStatusMessage('');
-      setErrorMessage(aiErrorMessageKey(built.code));
+      setErrorMessage(aiSettingsValidationMessageKey(built.code));
       return;
     }
 
@@ -168,7 +179,7 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
       setStatusMessage('ai_test_succeeded');
     } catch (failure) {
       if (!mountedRef.current || generation !== actionGenRef.current) return;
-      setErrorMessage(aiErrorMessageKey(failure));
+      setErrorMessage(failure === 'timeout' ? 'ai_test_timed_out' : aiErrorMessageKey(failure));
     } finally {
       busyRef.current = false;
       if (mountedRef.current) setTesting(false);
@@ -181,7 +192,7 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
     const built = buildAiSettingsRequest(draft, snapshot, 'save');
     if (!built.ok) {
       setStatusMessage('');
-      setErrorMessage(aiErrorMessageKey(built.code));
+      setErrorMessage(aiSettingsValidationMessageKey(built.code));
       return;
     }
 
@@ -237,7 +248,7 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
         </div>
       )}
 
-      <form onSubmit={(event) => void handleSave(event)}>
+      <form noValidate onSubmit={(event) => void handleSave(event)}>
         <div className="settings-card">
           <label className="setting-row">
             <span>{t('ai_enable_assistant')}</span>
@@ -415,6 +426,33 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
             </label>
           )}
 
+          <label className="policy-field" htmlFor="ai-test-timeout">
+            <span>{t('ai_test_timeout')}</span>
+            <input
+              id="ai-test-timeout"
+              data-testid="ai-test-timeout"
+              type="number"
+              inputMode="numeric"
+              min={AI_MIN_TEST_TIMEOUT_SECONDS}
+              max={AI_MAX_TEST_TIMEOUT_SECONDS}
+              step={1}
+              dir="ltr"
+              className="ai-mono-input"
+              aria-describedby="ai-test-timeout-hint"
+              aria-invalid={errorMessage === 'ai_test_timeout_invalid' || undefined}
+              value={testTimeoutSeconds}
+              placeholder={String(AI_DEFAULT_TEST_TIMEOUT_SECONDS)}
+              disabled={busy || loading}
+              onChange={(event) => {
+                clearFeedback();
+                setDraft((current) => ({ ...current, testTimeoutSeconds: event.target.value }));
+              }}
+            />
+            <span id="ai-test-timeout-hint" className="ai-field-hint">
+              {t('ai_test_timeout_hint', timeoutLabels)}
+            </span>
+          </label>
+
           <div className="settings-card-actions">
             <button
               type="button"
@@ -436,7 +474,7 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
           </div>
           {errorMessage && (
             <p className="ai-settings-message ai-settings-message--error" role="alert">
-              {t(errorMessage)}
+              {t(errorMessage, timeoutLabels)}
             </p>
           )}
           {statusMessage && (

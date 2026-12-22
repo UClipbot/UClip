@@ -763,6 +763,7 @@ mod tests {
                 model: "vision".into(),
                 reasoning_effort: None,
                 cli_path: String::new(),
+                test_timeout_seconds: uclip_runtime::ai::DEFAULT_TEST_TIMEOUT_SECONDS,
                 api_key: None,
             })
             .unwrap();
@@ -997,6 +998,7 @@ mod tests {
                 model: "test".into(),
                 cli_path: String::new(),
                 reasoning_effort: None,
+                test_timeout_seconds: uclip_runtime::ai::DEFAULT_TEST_TIMEOUT_SECONDS,
                 api_key: None,
             })
             .unwrap();

@@ -47,8 +47,9 @@ pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_MULTI_IMAGE_PIXELS: usize = 4_194_304;
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+pub const DEFAULT_TEST_TIMEOUT_SECONDS: u32 = 180;
+const TEST_TIMEOUT_SECONDS: std::ops::RangeInclusive<u32> = 1..=300;
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -121,6 +122,10 @@ pub enum AssistantInput {
     Images(Vec<uclip_core::ClipPayload>),
 }
 
+fn default_test_timeout_seconds() -> u32 {
+    DEFAULT_TEST_TIMEOUT_SECONDS
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AiSettings {
@@ -131,6 +136,7 @@ pub struct AiSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     pub cli_path: String,
+    pub test_timeout_seconds: u32,
     pub has_key: bool,
     pub revision: String,
 }
@@ -147,6 +153,8 @@ pub struct AiConfig {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub cli_path: String,
+    #[serde(default = "default_test_timeout_seconds")]
+    pub test_timeout_seconds: u32,
     #[serde(default)]
     pub api_key: Option<String>,
 }
@@ -160,6 +168,7 @@ impl fmt::Debug for AiConfig {
             .field("model", &self.model)
             .field("reasoning_effort", &self.reasoning_effort)
             .field("cli_path", &self.cli_path)
+            .field("test_timeout_seconds", &self.test_timeout_seconds)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
@@ -186,6 +195,8 @@ struct PersistedAiConfig {
     reasoning_effort: Option<String>,
     #[serde(default)]
     cli_path: String,
+    #[serde(default = "default_test_timeout_seconds")]
+    test_timeout_seconds: u32,
 }
 
 impl Default for PersistedAiConfig {
@@ -197,6 +208,7 @@ impl Default for PersistedAiConfig {
             model: String::new(),
             reasoning_effort: None,
             cli_path: String::new(),
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
         }
     }
 }
@@ -224,6 +236,7 @@ impl ServiceState {
             model: self.config.model.clone(),
             reasoning_effort: self.config.reasoning_effort.clone(),
             cli_path: self.config.cli_path.clone(),
+            test_timeout_seconds: self.config.test_timeout_seconds,
             has_key: self.api_key.is_some(),
             revision: self.revision.clone(),
         }
@@ -255,7 +268,6 @@ impl Drop for ActiveGuard<'_> {
 struct TransportLimits {
     connect_timeout: Duration,
     request_timeout: Duration,
-    test_timeout: Duration,
     max_response_bytes: usize,
 }
 
@@ -264,7 +276,6 @@ impl Default for TransportLimits {
         Self {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            test_timeout: DEFAULT_TEST_TIMEOUT,
             max_response_bytes: MAX_RESPONSE_BYTES,
         }
     }
@@ -313,8 +324,12 @@ impl PersistedAiConfig {
         model: &str,
         reasoning_effort: Option<&str>,
         cli_path: &str,
+        test_timeout_seconds: u32,
     ) -> Result<Self, AiError> {
         let options = ModelOptions::validated(provider, model, reasoning_effort, enabled)?;
+        if !TEST_TIMEOUT_SECONDS.contains(&test_timeout_seconds) {
+            return Err(AiError::Config);
+        }
         Ok(Self {
             enabled,
             provider,
@@ -322,6 +337,7 @@ impl PersistedAiConfig {
             model: options.model,
             reasoning_effort: options.reasoning_effort,
             cli_path: normalize_cli_path(provider, cli_path)?,
+            test_timeout_seconds,
         })
     }
 
@@ -371,6 +387,7 @@ impl AiConfig {
             &self.model,
             self.reasoning_effort.as_deref(),
             &self.cli_path,
+            self.test_timeout_seconds,
         )
     }
 }
@@ -445,7 +462,7 @@ impl AiService {
                 &build_test_messages(),
                 mode,
                 &[],
-                self.limits.test_timeout,
+                Duration::from_secs(u64::from(config.test_timeout_seconds)),
             )
             .await?;
         match reply {
@@ -780,6 +797,7 @@ fn load_persisted_state(dir: &Path) -> Option<ServiceState> {
             &persisted.model,
             persisted.reasoning_effort.as_deref(),
             &persisted.cli_path,
+            persisted.test_timeout_seconds,
         )
         .ok()?,
         api_key: None,

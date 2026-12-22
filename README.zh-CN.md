@@ -119,10 +119,13 @@ Linux 用户可以用系统包管理器安装 `.deb` 或 `.rpm`。使用 AppImag
 在桌面版 **设置 → AI** 中选择接入方式。新配置默认选中 Codex，AI 默认关闭。
 
 - **本机 CLI** 复用已安装工具的登录。先在终端运行 `codex login`、`claude auth login` 或 `agy acp --login`，或通过 WorkBuddy（`codebuddy` / `cbc`）登录。选择对应工具即可，无需在 UClip 填写 API Key。模型留空使用 CLI 默认模型。本机登录的 CLI 仍可能将请求发送到云端或保留会话。
+  - 四个工具均优先使用 ACP。Antigravity 和 WorkBuddy 直接支持 ACP。对于 Codex 和 Claude Code，UClip 分别查找 [codex-acp](https://github.com/agentclientprotocol/codex-acp) 和 [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp)，找不到适配器时才使用 `codex exec --json` 或 `claude -p`。手动指定路径时只使用该适配器或 CLI。请求失败后不会切换工具重发。
   - 路径留空时，UClip 先查找 `PATH`，再检查常见安装目录。在 Linux 和 macOS 上，即使从桌面启动时没有加载 nvm，也会检查 `NVM_DIR` 和 `~/.nvm` 下安装的各个 Node.js 版本。要固定使用某个版本，可填写可执行文件的绝对路径。
 - **API** 支持 OpenAI 兼容的 Chat Completions 服务和本机 Ollama。填写服务地址和支持工具调用的模型名。OpenAI 兼容服务还需要 API Key，密钥仅保存在当前进程内。重启应用、更换地址、关闭 AI 或改用其他连接后需要重新输入。
 
-测试连接只发送示例文本。勾选「启用 AI 助手」并保存后，主窗口才会显示机器人。关闭并保存会退出助手。试着问「UClip 是什么工具，你能调用哪些接口？」助手可请求本机搜索（`search_history`）和移入回收站的预览（`trash_history`）。
+「测试连接」只发送示例文本，默认等待模型回复 180 秒。可将测试超时设为 1～300 秒的整数。修改后可直接测试，保存后下次仍会使用该值。普通 AI 请求的超时时间单独设为 180 秒。
+
+勾选「启用 AI 助手」并保存后，主窗口才会显示机器人。关闭并保存会退出助手。试着问「UClip 是什么工具，你能调用哪些接口？」助手可请求本机搜索（`search_history`）和移入回收站的预览（`trash_history`）。
 
 点击主窗口底栏放大镜旁的机器人，窗口会向右扩展，给助手留出空间。屏幕边缘空间不足时会调整位置，关闭助手后收回扩展宽度。拖动列表与助手之间的分隔条即可调整两侧宽度，也可以选中分隔条后按 **← / →** 微调。UClip 会在本机记住助手宽度。双击分隔条恢复默认布局。按 **Enter** 提交，**Shift+Enter** 换行。右侧保留本次打开助手期间的提问和回复，左侧列表显示本机匹配的记录或待确认的删除预览。按 **Esc** 退出助手并恢复原来的搜索。
 

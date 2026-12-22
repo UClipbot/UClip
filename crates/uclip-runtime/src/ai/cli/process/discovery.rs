@@ -8,10 +8,31 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ai::cli) enum Protocol {
+    Acp,
+    Legacy,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Launch {
+pub(in crate::ai::cli) struct Launch {
     pub(super) executable: PathBuf,
     pub(super) path: Option<OsString>,
+    pub(in crate::ai::cli) protocol: Protocol,
+}
+
+pub(super) fn matches_adapter_name(file_name: &str, adapter: &str) -> bool {
+    let base = match file_name.rsplit_once('.') {
+        Some((stem, ext))
+            if ["exe", "cmd", "bat"]
+                .iter()
+                .any(|e| ext.eq_ignore_ascii_case(e)) =>
+        {
+            stem
+        }
+        _ => file_name,
+    };
+    base.eq_ignore_ascii_case(adapter)
 }
 
 #[derive(Default)]
@@ -148,28 +169,29 @@ impl Env {
     }
 }
 
-pub(super) fn resolve(provider: AiProvider, path: &str) -> Result<Launch, AiError> {
+pub(in crate::ai::cli) fn resolve(provider: AiProvider, path: &str) -> Result<Launch, AiError> {
     resolve_with(provider, path, &Env::system())
 }
 
 pub(super) fn resolve_with(provider: AiProvider, path: &str, env: &Env) -> Result<Launch, AiError> {
-    let names: &[&str] = match provider {
-        AiProvider::Codex => &["codex"],
-        AiProvider::ClaudeCode => &["claude"],
-        AiProvider::Antigravity => &["agy"],
-        AiProvider::Workbuddy => &["codebuddy", "cbc"],
+    let (adapter, names): (Option<&str>, &[&str]) = match provider {
+        AiProvider::Codex => (Some("codex-acp"), &["codex"]),
+        AiProvider::ClaudeCode => (Some("claude-agent-acp"), &["claude"]),
+        AiProvider::Antigravity => (None, &["agy"]),
+        AiProvider::Workbuddy => (None, &["codebuddy", "cbc"]),
         _ => return Err(AiError::Config),
     };
 
     let paths: Vec<_> = env::split_paths(env.path.as_deref().unwrap_or_default())
         .filter(|dir| dir.is_absolute())
         .collect();
-    // A configured executable or a working PATH entry needs no nvm directory scan.
+    // Avoid scanning installation directories when the preferred executable is on PATH.
     let installs = LazyCell::new(|| env.install_dirs(provider));
-    let prepare = |exe: PathBuf| {
+    let prepare = |exe: PathBuf, protocol| {
         if !exe.is_absolute() || !executable(&exe) {
             return None;
         }
+
         let node = if cfg!(windows) { "node.exe" } else { "node" };
         let mut path = None;
         if needs_node(&exe) {
@@ -192,32 +214,54 @@ pub(super) fn resolve_with(provider: AiProvider, path: &str, env: &Env) -> Resul
         Some(Launch {
             executable: exe,
             path,
+            protocol,
         })
     };
     if !path.is_empty() {
-        return prepare(PathBuf::from(path)).ok_or(AiError::CliNotFound);
+        let exe = PathBuf::from(path);
+        let name = exe.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        let protocol = match adapter {
+            Some(adapter) if !matches_adapter_name(name, adapter) => Protocol::Legacy,
+            _ => Protocol::Acp,
+        };
+        return prepare(exe, protocol).ok_or(AiError::CliNotFound);
     }
     let extensions: &[&str] = if cfg!(windows) {
         &[".exe", ".cmd", ".bat"]
     } else {
         &[""]
     };
-    let find = |dir: &Path| {
+    let find = |dir: &Path, names: &[&str], protocol| {
         names.iter().find_map(|name| {
             extensions
                 .iter()
-                .find_map(|ext| prepare(dir.join(format!("{name}{ext}"))))
+                .find_map(|ext| prepare(dir.join(format!("{name}{ext}")), protocol))
         })
     };
-    if let Some(launch) = paths.iter().find_map(|dir| find(dir)) {
+    // Resolve the transport once, before preparing attachments or sending any data.
+    let protocol = if let Some(adapter) = adapter {
+        let candidate = |dir: &PathBuf| find(dir, &[adapter], Protocol::Acp);
+        if let Some(launch) = paths
+            .iter()
+            .find_map(candidate)
+            .or_else(|| installs.iter().find_map(candidate))
+        {
+            return Ok(launch);
+        }
+        Protocol::Legacy
+    } else {
+        Protocol::Acp
+    };
+    let candidate = |dir: &PathBuf| find(dir, names, protocol);
+    if let Some(launch) = paths.iter().find_map(candidate) {
         return Ok(launch);
     }
     for dir in installs.iter() {
-        if let Some(launch) = find(dir) {
+        if let Some(launch) = candidate(dir) {
             return Ok(launch);
         }
         if provider == AiProvider::Codex {
-            if let Some(launch) = codex_vendor_dirs(dir).iter().find_map(|dir| find(dir)) {
+            if let Some(launch) = codex_vendor_dirs(dir).iter().find_map(candidate) {
                 return Ok(launch);
             }
         }

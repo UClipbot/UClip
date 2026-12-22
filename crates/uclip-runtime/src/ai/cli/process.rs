@@ -3,6 +3,7 @@ mod discovery;
 mod tests;
 
 use super::{AiError, AiProvider, ModelOptions};
+pub(super) use discovery::{resolve, Launch, Protocol};
 use std::{path::Path, process::Stdio};
 use tokio::process::{Child, Command};
 
@@ -50,23 +51,7 @@ fn job(child: &Child) -> Result<std::os::windows::io::OwnedHandle, AiError> {
 
 pub(super) fn spawn(
     provider: AiProvider,
-    path: &str,
-    options: &ModelOptions,
-    cwd: &Path,
-    image_count: usize,
-) -> Result<Process, AiError> {
-    spawn_launch(
-        provider,
-        discovery::resolve(provider, path)?,
-        options,
-        cwd,
-        image_count,
-    )
-}
-
-fn spawn_launch(
-    provider: AiProvider,
-    launch: discovery::Launch,
+    launch: Launch,
     options: &ModelOptions,
     cwd: &Path,
     image_count: usize,
@@ -84,8 +69,8 @@ fn spawn_launch(
     cmd.process_group(0);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    match provider {
-        AiProvider::Codex => {
+    match (provider, launch.protocol) {
+        (AiProvider::Codex, Protocol::Legacy) => {
             cmd.args([
                 "exec",
                 "--json",
@@ -107,8 +92,22 @@ fn spawn_launch(
                 "-c",
                 "web_search=\"disabled\"",
             ]);
+            if !options.model.is_empty() {
+                cmd.args(["--model", &options.model]);
+            }
+            if let Some(level) = &options.reasoning_effort {
+                cmd.arg("-c")
+                    .arg(format!(r#"model_reasoning_effort="{level}""#));
+            }
+            for index in 0..image_count {
+                cmd.arg("--image").arg(format!("image-{index}.png"));
+            }
+            if image_count > 0 {
+                cmd.arg("--");
+            }
+            cmd.arg("-");
         }
-        AiProvider::ClaudeCode => {
+        (AiProvider::ClaudeCode, Protocol::Legacy) => {
             cmd.arg("-p");
             if image_count > 0 {
                 cmd.args([
@@ -134,8 +133,31 @@ fn spawn_launch(
                 "--max-turns",
                 "1",
             ]);
+            if !options.model.is_empty() {
+                cmd.args(["--model", &options.model]);
+            }
+            if let Some(level) = &options.reasoning_effort {
+                cmd.args(["--effort", level]);
+            }
         }
-        AiProvider::Antigravity => {
+        (AiProvider::Codex, Protocol::Acp) => {
+            // The adapter starts its own app server. Keep this session read-only.
+            let config = serde_json::json!({
+                "sandbox_mode": "read-only", "web_search": "disabled",
+                "history": {"persistence":"none"}, "mcp_servers": {},
+                "features": {
+                    "shell_tool": false, "unified_exec": false, "apps": false,
+                    "plugins": false, "hooks": false, "view_image": false,
+                    "multi_agent": false, "goals": false, "image_generation": false
+                }
+            });
+            cmd.env("INITIAL_AGENT_MODE", "read-only")
+                .env("CODEX_CONFIG", config.to_string());
+        }
+        (AiProvider::ClaudeCode, Protocol::Acp) => {
+            // Session options are sent with session/new.
+        }
+        (AiProvider::Antigravity, Protocol::Acp) => {
             cmd.args([
                 "acp",
                 "--stdio",
@@ -143,7 +165,7 @@ fn spawn_launch(
                 "--include-default-customizations=false",
             ]);
         }
-        AiProvider::Workbuddy => {
+        (AiProvider::Workbuddy, Protocol::Acp) => {
             cmd.args([
                 "--acp",
                 "--agent",
@@ -161,30 +183,6 @@ fn spawn_launch(
             .env("CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS", "1");
         }
         _ => return Err(AiError::Config),
-    }
-    if matches!(provider, AiProvider::Codex | AiProvider::ClaudeCode) && !options.model.is_empty() {
-        cmd.args(["--model", &options.model]);
-    }
-    if let Some(level) = &options.reasoning_effort {
-        match provider {
-            AiProvider::Codex => {
-                cmd.arg("-c")
-                    .arg(format!(r#"model_reasoning_effort="{level}""#));
-            }
-            AiProvider::ClaudeCode => {
-                cmd.args(["--effort", level]);
-            }
-            _ => {} // ACP applies options after session/new.
-        }
-    }
-    if provider == AiProvider::Codex {
-        for index in 0..image_count {
-            cmd.arg("--image").arg(format!("image-{index}.png"));
-        }
-        if image_count > 0 {
-            cmd.arg("--");
-        }
-        cmd.arg("-");
     }
     let child = cmd.spawn().map_err(|err| match err.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => AiError::CliNotFound,

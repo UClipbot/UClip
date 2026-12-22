@@ -161,11 +161,17 @@ fn codex_does_not_return_progress_or_partial_output() {
 #[cfg(unix)]
 mod subprocess {
     use super::*;
-    use crate::ai::{AiConfig, AiService, ModelOptions, TransportLimits};
+    use crate::ai::{
+        AiConfig, AiService, ModelOptions, TransportLimits, DEFAULT_TEST_TIMEOUT_SECONDS,
+    };
     use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
     fn fixture(dir: &Path, provider: AiProvider, script: &str) -> AiConfig {
-        let file = dir.join("test CLI");
+        fixture_named(dir, "test CLI", provider, script)
+    }
+
+    fn fixture_named(dir: &Path, name: &str, provider: AiProvider, script: &str) -> AiConfig {
+        let file = dir.join(name);
         fs::write(&file, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
         AiConfig {
@@ -175,26 +181,30 @@ mod subprocess {
             cli_path: file.to_str().unwrap().into(),
             base_url: String::new(),
             reasoning_effort: None,
+            test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
             api_key: None,
         }
     }
 
     #[tokio::test]
     async fn vision_fixtures_use_private_codex_files_or_structured_stdin_and_no_tools() {
-        for provider in [
-            AiProvider::Codex,
-            AiProvider::ClaudeCode,
-            AiProvider::Antigravity,
-            AiProvider::Workbuddy,
+        for (provider, name) in [
+            (AiProvider::Codex, "test CLI"),
+            (AiProvider::Codex, "codex-acp"),
+            (AiProvider::ClaudeCode, "test CLI"),
+            (AiProvider::ClaudeCode, "claude-agent-acp"),
+            (AiProvider::Antigravity, "test CLI"),
+            (AiProvider::Workbuddy, "test CLI"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let svc = AiService::open(dir.path());
-            let cfg = fixture(
+            let cfg = fixture_named(
                 dir.path(),
+                name,
                 provider,
                 r#"
 case "$*" in *iVBOR*|*transcribe*) exit 1;; esac
-case "$1" in
+case "${1:-}" in
   exec)
     case "$*" in *"--image image-0.png"*) ;; *) exit 1;; esac
     test -s image-0.png
@@ -209,15 +219,35 @@ case "$1" in
     case "$input" in *'"data":"iVBOR'*'"media_type":"image/png"'*) ;; *) exit 1;; esac
     echo '{"type":"system"}'
     echo '{"type":"result","subtype":"success","result":"OK"}';;
-  acp|--acp)
+  ""|acp|--acp)
+    case "$(basename "$0")" in
+      codex-acp|claude-agent-acp) test $# -eq 0;;
+      *) case "${1:-}" in acp|--acp) ;; *) exit 1;; esac;;
+    esac
+    test ! -e image-0.png
     IFS= read -r line
-    echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true}}}}'
+    echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true},"sessionCapabilities":{"title":{}}}}}'
     IFS= read -r line
+    case "$(basename "$0")" in
+      codex-acp)
+        test "$INITIAL_AGENT_MODE" = read-only
+        case "$CODEX_CONFIG" in *'"shell_tool":false'*) ;; *) exit 1;; esac;;
+      claude-agent-acp)
+        case "$line" in *'"persistSession":false'*) ;; *) exit 1;; esac
+        case "$line" in *'"tools":[]'*) ;; *) exit 1;; esac;;
+    esac
     echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"vision"}}'
+    prompt_id=3
+    if test $# -eq 0; then
+      IFS= read -r line
+      case "$line" in *session/set_title*'"title":"UClip"'*) ;; *) exit 1;; esac
+      echo '{"jsonrpc":"2.0","id":3,"result":{"title":"UClip"}}'
+      prompt_id=4
+    fi
     IFS= read -r line
-    case "$line" in *'"data":"iVBOR'*'"mimeType":"image/png"'*) ;; *) exit 1;; esac
+    case "$line" in *'"type":"user"'*) exit 1;; *'"data":"iVBOR'*'"mimeType":"image/png"'*) ;; *) exit 1;; esac
     echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"vision","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK"}}}}'
-    echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}';;
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt_id";;
   *) exit 1;;
 esac
 "#,
@@ -238,8 +268,8 @@ esac
                     async { Ok(Some(crate::ai::AssistantInput::Image(image))) },
                 )
                 .await;
-            assert_eq!(reply, Ok(Reply::Text("OK".into())), "{provider:?}");
-            if provider == AiProvider::Codex {
+            assert_eq!(reply, Ok(Reply::Text("OK".into())), "{provider:?} ({name})");
+            if provider == AiProvider::Codex && name == "test CLI" {
                 let dir = fs::read_to_string(dir.path().join("cwd")).unwrap();
                 assert!(!Path::new(dir.trim()).exists());
             }
@@ -439,15 +469,25 @@ echo '{"type":"turn.completed"}'
 
     #[tokio::test]
     async fn acp_uses_the_requested_model_and_only_the_current_sessions_text() {
-        for provider in [AiProvider::Antigravity, AiProvider::Workbuddy] {
+        for (provider, name) in [
+            (AiProvider::Antigravity, "test CLI"),
+            (AiProvider::Workbuddy, "test CLI"),
+            (AiProvider::Codex, "codex-acp"),
+            (AiProvider::ClaudeCode, "claude-agent-acp"),
+        ] {
             let dir = tempfile::tempdir().unwrap();
-            let mut config = fixture(
+            let mut config = fixture_named(
                 dir.path(),
+                name,
                 provider,
                 r#"
-case "$1" in acp|--acp) ;; *) exit 1;; esac
+case "$(basename "$0")" in
+  codex-acp|claude-agent-acp) test $# -eq 0;;
+  *) case "${1:-}" in acp|--acp) ;; *) exit 1;; esac;;
+esac
 read_request() { IFS= read -r line; case "$line" in *"$1"*) ;; *) exit 1;; esac; }
 read_request initialize
+case "$line" in *'"notices":{}'*) ;; *) exit 1;; esac
 echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
 read_request session/new
 echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"here","configOptions":[{"type":"select","id":"model","currentValue":"old"}]}}'
@@ -460,6 +500,7 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"configOptions":[{"type":"select","id":"
 read_request session/prompt
 echo '{"jsonrpc":"2.0","id":10,"method":"session/request_permission","params":{}}'
 read_request cancelled
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"here","update":{"sessionUpdate":"notice","severity":"warning","title":"Model metadata not found"}}}'
 for session in other here; do
   printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK"}}}}\n' "$session"
 done
@@ -478,7 +519,32 @@ echo '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}'
                     async { Ok("x".into()) },
                 )
                 .await;
-            assert_eq!(response.unwrap(), "OK");
+            assert_eq!(response.unwrap(), "OK", "{provider:?} ({name})");
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_adapter_errors_do_not_retry_or_fall_back() {
+        for (provider, name) in [
+            (AiProvider::Codex, "codex-acp"),
+            (AiProvider::ClaudeCode, "claude-agent-acp"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let calls = dir.path().join("calls");
+            let config = fixture_named(
+                dir.path(),
+                name,
+                provider,
+                r#"
+test $# -eq 0
+echo x >> "$(dirname "$0")/calls"
+IFS= read -r _
+echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"auth required"}}'
+"#,
+            );
+            let svc = AiService::open(dir.path());
+            assert_eq!(svc.test(config).await, Err(AiError::Auth));
+            assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 1);
         }
     }
 
@@ -489,10 +555,10 @@ echo '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}'
             dir.path(),
             TransportLimits {
                 max_response_bytes: 100,
-                test_timeout: Duration::from_millis(500),
                 ..TransportLimits::default()
             },
         );
+        let initial = svc.settings();
         // Cancellation after the output limit may still be reaping the previous
         // child. Keep the executable immutable across launches.
         let mut config = fixture(
@@ -507,6 +573,7 @@ case "$*" in
 esac
 "#,
         );
+        config.test_timeout_seconds = 1;
         for (model, expected) in [
             ("fail", AiError::CliFailed),
             ("limit", AiError::Limit),
@@ -515,6 +582,7 @@ esac
             config.model = model.into();
             assert_eq!(svc.test(config.clone()).await, Err(expected));
         }
+        assert_eq!(svc.settings(), initial);
         config.cli_path.push_str("-missing");
         assert_eq!(svc.test(config).await, Err(AiError::CliNotFound));
     }
