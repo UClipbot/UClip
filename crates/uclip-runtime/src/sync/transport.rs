@@ -34,7 +34,23 @@ pub(super) fn encode<T: Serialize + ?Sized>(
     value: &T,
     limit_bytes: usize,
 ) -> Result<Vec<u8>, AppError> {
-    let data = rmp_serde::to_vec(value).map_err(|_| invalid())?;
+    bounded(rmp_serde::to_vec(value), limit_bytes)
+}
+
+// Old peers reject trailing tuple elements. Named fields let them skip newer
+// record metadata, while inventories and other messages stay compact.
+pub(super) fn encode_records<T: Serialize + ?Sized>(
+    value: &T,
+    limit_bytes: usize,
+) -> Result<Vec<u8>, AppError> {
+    bounded(rmp_serde::to_vec_named(value), limit_bytes)
+}
+
+fn bounded(
+    data: Result<Vec<u8>, rmp_serde::encode::Error>,
+    limit_bytes: usize,
+) -> Result<Vec<u8>, AppError> {
+    let data = data.map_err(|_| invalid())?;
     if data.len() > limit_bytes {
         return Err(limit());
     }
@@ -400,6 +416,60 @@ pub(super) fn reconcile_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_readers_can_skip_the_capture_host_and_old_clips_still_decode() {
+        #[derive(serde::Deserialize)]
+        enum LegacyBody {
+            Clip { text: String, note: Option<String> },
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let source = block(CoreService::open_with_host(
+            directory.path().join("origin"),
+            Some("Studio".into()),
+        ))
+        .unwrap();
+        block(source.enroll_replica()).unwrap();
+        block(source.create_text("before sync".into())).unwrap();
+        let stamp = block(source.replica_inventory()).unwrap().remove(0);
+        let body = block(source.replica_entry(stamp))
+            .unwrap()
+            .unwrap()
+            .body
+            .unwrap();
+        let encoded = encode_records(&body, MAX_RECORD).unwrap();
+        let LegacyBody::Clip { text, note } = decode(&encoded).unwrap();
+        assert_eq!(text, "before sync");
+        assert!(note.is_none());
+        let new: ReplicaBody = decode(&encoded).unwrap();
+        assert!(new == body);
+
+        // Previous versions used the compact tuple form, ending with note.
+        let mut legacy = std::collections::BTreeMap::new();
+        legacy.insert(
+            "Clip",
+            (
+                "text",
+                "old",
+                Vec::<u8>::new(),
+                None::<u32>,
+                None::<u32>,
+                true,
+                false,
+                false,
+                None::<String>,
+                1i64,
+                1i64,
+                None::<String>,
+                None::<String>,
+                "my note",
+            ),
+        );
+        let old: ReplicaBody = decode(&encode(&legacy, MAX_RECORD).unwrap()).unwrap();
+        assert!(
+            matches!(old, ReplicaBody::Clip{source_host: None, note:Some(n), ..} if n=="my note")
+        );
+    }
 
     struct BrokenObject {
         offered: Vec<ReplicaStamp>,

@@ -27,6 +27,14 @@ pub struct CoreService {
 
 impl CoreService {
     pub async fn open(path: PathBuf) -> Result<Self, AppError> {
+        Self::open_with_host(path, None).await
+    }
+
+    /// Supply the capturing machine's label once, outside the clipboard hot path.
+    pub async fn open_with_host(
+        path: PathBuf,
+        source_host: Option<String>,
+    ) -> Result<Self, AppError> {
         let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
         let (ready_tx, ready_rx) = oneshot::channel();
         let reader = Arc::new(Mutex::new(None));
@@ -38,7 +46,9 @@ impl CoreService {
         std::thread::Builder::new()
             .name("uclip-storage".into())
             .spawn(move || {
-                let mut storage = match Storage::open(&path).and_then(|storage| {
+                let mut storage = match Storage::open(&path).and_then(|mut storage| {
+                    storage.source_host =
+                        source_host.filter(|name| crate::history::valid_host(name));
                     let initial_revision =
                         crate::history::history_revision_number(&storage.connection)?;
                     Ok((

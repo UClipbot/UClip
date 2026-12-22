@@ -22,8 +22,8 @@ use uclip_core::{
 use uuid::Uuid;
 
 use super::transport::{
-    block, decode, encode, invalid, limit, merge_paste_order, unavailable, FetchSource,
-    ReplicaTransport, MAX_INVENTORY, MAX_RECORD, MAX_STAMPS,
+    block, decode, encode, encode_records, invalid, limit, merge_paste_order, unavailable,
+    FetchSource, ReplicaTransport, MAX_INVENTORY, MAX_RECORD, MAX_STAMPS,
 };
 
 const MAGIC: &[u8] = b"UClip encrypted sync v1\0";
@@ -918,7 +918,7 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
                 let name = object_name(&entry.stamp);
                 if verify_existing_clips && self.object_present(&name)? {
                     self.verify_clip(entry)?;
-                    let encoded = encode(entry, MAX_RECORD)?;
+                    let encoded = encode_records(entry, MAX_RECORD)?;
                     let location = if encoded.len() <= PACK_ENTRY_MAX_BYTES {
                         StoredLocation::LooseClip
                     } else {
@@ -927,7 +927,7 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
                     self.promote_location(entry.stamp.key(), location);
                     return Ok(None);
                 }
-                let encoded = encode(entry, MAX_RECORD)?;
+                let encoded = encode_records(entry, MAX_RECORD)?;
                 if encoded.len() <= PACK_ENTRY_MAX_BYTES {
                     small.push((index, encoded.len()));
                     return Ok(None);
@@ -982,7 +982,9 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
                 let (index, _) = slice[0];
                 let entry = small_entries[index].as_ref().expect("entry present");
                 let name = object_name(&entry.stamp);
-                match encode(entry, MAX_RECORD).and_then(|encoded| self.seal(&name, &encoded)) {
+                match encode_records(entry, MAX_RECORD)
+                    .and_then(|encoded| self.seal(&name, &encoded))
+                {
                     Ok(data) => pending.push(PendingItem::Clip {
                         index,
                         name,
@@ -1018,14 +1020,14 @@ impl<'a, S: ArchiveStore> Archive<'a, S> {
                     entries: pack_entries,
                 };
                 let staged = (|| {
-                    let mut plaintext = encode(&pack, PACK_MAX_BYTES + 64 * 1024)?;
+                    let mut plaintext = encode_records(&pack, PACK_MAX_BYTES + 64 * 1024)?;
                     let mut name = pack_name(&plaintext);
                     if self.object_present(&name)? {
                         match self.verify_pack(&name, &plaintext) {
                             Ok(()) => return Ok((name, plaintext, None)),
                             Err(error) if damaged(&error) => {
                                 // Preserve the immutable object and offer a healthy alternate.
-                                plaintext = encode(
+                                plaintext = encode_records(
                                     &RepairedPack {
                                         pack: &pack,
                                         nonce: Uuid::new_v4(),
@@ -2244,6 +2246,7 @@ mod tests {
                 captured_at: number as i64,
                 sequence: number as i64,
                 source_app: None,
+                source_host: None,
                 file: None,
                 note: None,
             }),

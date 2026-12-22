@@ -14,6 +14,8 @@ def viewport(execute):
 
 
 def drag_resize(execute, wait, xdo, window, *, horizontal_only=False):
+    # Tiling and smart placement can leave the grip against the screen edge.
+    xdo('windowmove', '--sync', window, '48', '32')
     old = viewport(execute)
     selector = '[data-resize="East"]' if horizontal_only else '.window-resize-grip'
     grip = wait(lambda: execute("""const el = document.querySelector(arguments[0]);
@@ -51,6 +53,12 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
     )
 
     def xdo(*args):
+        if args == ('getactivewindow',):
+            # The active-window property is briefly unset during an X11 focus handoff.
+            result = subprocess.run(['xdotool', *args], env=env, capture_output=True, text=True)
+            if result.returncode:
+                raise RuntimeError(result.stderr.strip())
+            return result.stdout.strip()
         return subprocess.check_output(['xdotool', *args], env=env, text=True).strip()
 
     def find_window(title):
@@ -86,7 +94,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
             xdo('keyup', chord[-1])
         wait(lambda: xdo('getactivewindow') != target, 'window manager moved focus to quick paste', timeout=4)
         switch_window('quick-paste')
-        wait(lambda: execute('return document.hasFocus() && document.querySelectorAll(".quick-paste-items button").length === arguments[0]', [count]),
+        wait(lambda: execute('return document.hasFocus() && document.querySelectorAll(".quick-panel-list [data-quick-slot]").length === arguments[0]', [count]),
              'focused quick panel and stable slots')
         window = xdo('getactivewindow')
         geometry = subprocess.check_output(['xwininfo', '-id', window], env=env, text=True)
@@ -245,9 +253,9 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         pinned = action('create_text', text='quick pinned')
         action('change_clip_pin', request={'id': pinned, 'expectedRevision': '0', 'pinned': True})
 
-        layout = """const list = document.querySelector('.quick-paste-items');
+        layout = """const list = document.querySelector('.quick-panel-list');
           const row = list?.querySelector('button')?.getBoundingClientRect();
-          const footer = document.querySelector('.quick-paste-footer')?.getBoundingClientRect();
+          const footer = document.querySelector('.quick-panel-footer')?.getBoundingClientRect();
           if (!row || !footer) return null;
           const box = list.getBoundingClientRect();
           return {left: box.left, right: innerWidth - box.right, top: box.top,
@@ -269,13 +277,13 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         panel = popup('ctrl+alt+v', at_edge=False)
         assert viewport(execute)[0] >= 520, viewport(execute)
         compact = wait(lambda: (box := execute(layout)) and box['overflow'] == 0
-                       and box['gap'] <= 9 and viewport(execute)[1] < 350 and box,
+                       and box['gap'] <= 9 and viewport(execute)[1] < 480 and box,
                        'compact five-row automatic layout')
-        assert 6 <= compact['right'] <= 9 and compact['left'] < 12, compact
+        assert 0 <= compact['right'] <= 9 and 0 <= compact['left'] < 12, compact
         assert compact['firstTop'] >= compact['top'], compact
         full_height = viewport(execute)[1]
         assert execute('''
-            const text = document.querySelector(".quick-paste-items button span");
+            const text = document.querySelector(".quick-panel-list .quick-panel-text");
             const menu = new MouseEvent("contextmenu", {bubbles: true, cancelable: true});
             return getComputedStyle(text).webkitUserSelect === "none" && !text.dispatchEvent(menu);
         ''')
@@ -294,7 +302,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
             window.recordQuickHeight = () => window.quickHeights.push(innerHeight);
             window.addEventListener("resize", window.recordQuickHeight);''')
         xdo('type', 'quick sample 5')
-        wait(lambda: execute('return document.querySelectorAll(".quick-paste-items button").length === 1')
+        wait(lambda: execute('return document.querySelectorAll(".quick-panel-list [data-quick-slot]").length === 1')
              and viewport(execute)[1] < full_height - 50 and execute(layout)['overflow'] == 0,
              'single search result shrinks the window')
         search_heights = execute('''window.removeEventListener("resize", window.recordQuickHeight);
@@ -318,7 +326,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         wait(lambda: xdo('getactivewindow') == target, 'closed resized quick panel')
         popup('ctrl+alt+v')
         wait(lambda: viewport(execute) == panel_size, 'quick panel restored width and fitted height')
-        assert execute('return [...document.querySelectorAll(".quick-paste-items button span")].map(e=>e.textContent)') == [
+        assert execute('return [...document.querySelectorAll(".quick-panel-list .quick-panel-text")].map(e=>e.textContent)') == [
             f'quick sample {number}' for number in range(5, 0, -1)
         ]
         denied = invoke_current('history_query', {'request': {
@@ -329,8 +337,9 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         token = invoke_current('quick_paste_snapshot')['value']['token']
         assert not invoke_current('select_quick_paste', {'token': 'stale', 'slot': 0})['ok']
         assert not invoke_current('select_quick_paste', {'token': token, 'slot': 99})['ok']
-        assert open_item_menu('.quick-paste-items li:nth-child(2) button') == ['粘贴']
-        click('.action-menu button')
+        names = open_item_menu('.quick-panel-list li:nth-child(2) [data-quick-slot]')
+        assert names[:2] == ['复制', '置顶'] and '粘贴' in names and names[-1] == '移入回收站', names
+        click('.action-menu [data-testid=paste-quick-item]')
         def received():
             try:
                 return json.loads(receiver_path.read_text())
@@ -346,7 +355,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
             # Holding the opening letter did not expand the panel. Select with Ctrl+Alt still held.
             popup(('ctrl', 'alt', 'v'))
             assert execute('return document.hasFocus()'), 'held opening key expanded'
-            assert execute('return document.querySelector(".quick-paste-items button span").textContent') == 'quick sample 4'
+            assert execute('return document.querySelector(".quick-panel-list .quick-panel-text").textContent') == 'quick sample 4'
             xdo('key', '3')
         finally:
             xdo('keyup', 'v', 'alt', 'ctrl')
@@ -366,7 +375,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
 
         assert set_quick('Control+1', True)['ok']
         popup('ctrl+1')
-        assert execute('return document.querySelector(".quick-paste-items button span").textContent') == 'quick sample 3'
+        assert execute('return document.querySelector(".quick-panel-list .quick-panel-text").textContent') == 'quick sample 3'
         xdo('key', 'ctrl+1')
         time.sleep(0.15)
         assert execute('return document.hasFocus()'), 'numeric Quick Paste chord expanded'
@@ -380,8 +389,8 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         assert received() == {'kind': 'text', 'text': 'quick sample 4quick sample 3'}
 
         popup('ctrl+1')
-        pinned_slot = execute('''return [...document.querySelectorAll('.quick-paste-items button')]
-            .findIndex(row=>row.querySelector('span')?.textContent==='quick pinned') + 1;''')
+        pinned_slot = execute('''return [...document.querySelectorAll('.quick-panel-list [data-quick-slot]')]
+            .findIndex(row=>row.parentElement.querySelector('.quick-panel-text')?.textContent==='quick pinned') + 1;''')
         assert pinned_slot == 3
         xdo('key', str(pinned_slot))
         wait(lambda: (received() or {}).get('text', '').endswith('quick pinned'), 'bare number pasted pinned slot')
@@ -389,8 +398,8 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         assert action('desktop_status')['preferences']['shortcut'] == restored_main_binding
         assert len(ids) == 6
 
-        search = '.quick-paste-search input'
-        search_toggle = '.quick-paste-header-actions button[aria-controls="quick-paste-search"]'
+        search = '.quick-panel-search input'
+        search_toggle = '.quick-panel-header-actions button[aria-controls="quick-paste-search"]'
         popup('ctrl+1')
         assert execute('''const input = document.querySelector(arguments[0]);
           const toggle = document.querySelector(arguments[1]);
@@ -403,16 +412,16 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
             toggle.getAttribute('aria-expanded') === 'true';''', [search, search_toggle]),
              'search toggle revealed and focused search')
         xdo('type', '--delay', '0', 'no matching fixture')
-        wait(lambda: execute('''const list = document.querySelector('.quick-paste-items');
+        wait(lambda: execute('''const list = document.querySelector('.quick-panel-list');
           return list.getAttribute('aria-busy') === 'false' && !list.querySelector('button') &&
-            !!document.querySelector('.quick-paste-status').textContent;'''), 'no results for missing query')
+            !!document.querySelector('.quick-panel-status').textContent;'''), 'no results for missing query')
         xdo('key', 'ctrl+a')
         xdo('type', '--delay', '0', older_text[:-1])
         xdo('key', older_text[-1])
         wait(lambda: execute('''const input = document.querySelector(arguments[0]);
-          const rows = document.querySelectorAll('.quick-paste-items button');
+          const rows = document.querySelectorAll('.quick-panel-list [data-quick-slot]');
           return input.value === arguments[1] && rows.length === 1 &&
-            rows[0].querySelector('span').textContent === arguments[1];''', [search, older_text]),
+            rows[0].parentElement.querySelector('.quick-panel-text').textContent === arguments[1];''', [search, older_text]),
              'digit entered as text and older history found')
         xdo('key', 'Return')
         assert wait(lambda: (received() or {}).get('text', '').endswith(older_text),
@@ -424,8 +433,8 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         wait(lambda: execute('return document.activeElement === document.querySelector(arguments[0])', [search]),
              'Ctrl+F revealed and focused the search field')
         xdo('type', '--delay', '0', 'quick sample')
-        wait(lambda: execute('''const row = document.querySelectorAll('.quick-paste-items button')[1];
-          return row?.querySelector('span').textContent === 'quick sample 4';'''),
+        wait(lambda: execute('''const row = document.querySelectorAll('.quick-panel-list [data-quick-slot]')[1];
+          return row?.parentElement.querySelector('.quick-panel-text').textContent === 'quick sample 4';'''),
              'second filtered item is ready')
 
         previous_paste = received()
@@ -437,14 +446,14 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
             xdo('keyup', 'Shift_L')
         wait(lambda: execute('return document.querySelector(arguments[0]).value === "quick sample!@#";', [search]),
              'Shift+1/2/3 typed !@# into search with active matches')
-        wait(lambda: execute('''const list = document.querySelector('.quick-paste-items');
+        wait(lambda: execute('''const list = document.querySelector('.quick-panel-list');
           return list.getAttribute('aria-busy') === 'false' && !list.querySelector('button');'''),
              'search used the typed punctuation')
         assert received() == previous_paste
         for _ in range(3):
             xdo('key', 'BackSpace')
-        wait(lambda: execute('''const row = document.querySelectorAll('.quick-paste-items button')[1];
-          return row?.querySelector('span').textContent === 'quick sample 4';'''),
+        wait(lambda: execute('''const row = document.querySelectorAll('.quick-panel-list [data-quick-slot]')[1];
+          return row?.parentElement.querySelector('.quick-panel-text').textContent === 'quick sample 4';'''),
              'filtered items restored after deleting !@#')
 
         xdo('keydown', 'Control_L')
@@ -464,12 +473,13 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
              'search focused before global conflict check')
         xdo('type', '--delay', '0', 'quick sample')
         # Ctrl+2 promoted the previous second result to the first slot.
-        wait(lambda: execute('''const row = document.querySelectorAll('.quick-paste-items button')[0];
-          return row?.querySelector('span').textContent === 'quick sample 4';'''),
+        wait(lambda: execute('''const row = document.querySelectorAll('.quick-panel-list [data-quick-slot]')[0];
+          return !!row?.parentElement.querySelector('.quick-panel-origin') &&
+            row.parentElement.querySelector('.quick-panel-text').textContent === 'quick sample 4';'''),
              'promoted search result ready for conflict fallback')
         before_fallback = received()['text']
         xdo('key', 'Down')
-        wait(lambda: execute('return document.activeElement.matches(".quick-paste-items button")'),
+        wait(lambda: execute('return document.activeElement.matches(".quick-panel-list [data-quick-slot]")'),
              'Down moved focus from search to result')
         xdo('key', '1')
         wait(lambda: (received() or {}).get('text') == before_fallback + 'quick sample 4',
@@ -481,7 +491,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         wait(lambda: execute('return document.activeElement === document.querySelector(arguments[0])', [search]),
              'search focused before pressing its reserved chord')
         xdo('type', '--delay', '0', older_text)
-        wait(lambda: execute('return document.querySelectorAll(".quick-paste-items button").length === 1'),
+        wait(lambda: execute('return document.querySelectorAll(".quick-panel-list [data-quick-slot]").length === 1'),
              'filtered list ready before pressing its reserved chord')
         previous_paste = received()
         xdo('key', 'ctrl+1')
@@ -499,14 +509,14 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         wait(lambda: execute('return document.activeElement === document.querySelector(arguments[0])', [search]),
              'Ctrl+F opened search on a fresh invocation')
         xdo('type', '--delay', '0', older_text)
-        wait(lambda: execute('return document.querySelectorAll(".quick-paste-items button").length === 1'),
+        wait(lambda: execute('return document.querySelectorAll(".quick-panel-list [data-quick-slot]").length === 1'),
              'filtered list ready before Ctrl+F toggle close')
         xdo('key', 'ctrl+f')
         wait(lambda: execute('''const input = document.querySelector(arguments[0]);
           const toggle = document.querySelector(arguments[1]);
           return input.value === '' && !input.getClientRects().length && document.activeElement !== input &&
             toggle.getAttribute('aria-expanded') === 'false' &&
-            document.querySelectorAll('.quick-paste-items button').length === 5;''', [search, search_toggle]),
+            document.querySelectorAll('.quick-panel-list [data-quick-slot]').length === 5;''', [search, search_toggle]),
              'second Ctrl+F hid search, cleared results and restored recent slots')
         xdo('key', 'ctrl+f')
         wait(lambda: execute('return document.activeElement === document.querySelector(arguments[0]) && document.querySelector(arguments[0]).value === ""', [search]),
@@ -515,7 +525,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         xdo('key', 'Escape')
         wait(lambda: execute('''const input = document.querySelector(arguments[0]);
           return input.value === '' && !input.getClientRects().length && document.activeElement !== input &&
-            document.querySelectorAll('.quick-paste-items button').length === 5;''', [search]),
+            document.querySelectorAll('.quick-panel-list [data-quick-slot]').length === 5;''', [search]),
              'Escape cleared and hid search and restored the recent slots')
         xdo('key', 'Escape')
         wait(lambda: xdo('getactivewindow') == target, 'second Escape closed the panel')
@@ -586,12 +596,13 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
 
         panel = popup('ctrl+1')
         token = invoke_current('quick_paste_snapshot')['value']['token']
-        wait(lambda: execute('return !!document.querySelector(".quick-paste-items button img")'), 'image thumbnail')
+        wait(lambda: execute('return !!document.querySelector(".quick-panel-list img")'), 'image thumbnail')
         previous_paste = received()
-        assert open_item_menu('.quick-paste-items button:has(img)') == ['粘贴', '贴图到桌面']
-        xdo('key', 'End', 'Return')
+        names = open_item_menu('.quick-panel-card:has(img) [data-quick-slot]')
+        assert '粘贴' in names and '贴图到桌面' in names and names[0] == '复制', names
+        click_panel('.action-menu [data-testid=pin-image]')
         floating = wait(lambda: find_window('^UClip Pin$'), 'right click pinned the image')[0]
-        wait(lambda: execute('return document.hasFocus() && document.activeElement.matches(".quick-paste-items button:enabled:has(img)")'),
+        wait(lambda: execute('return document.hasFocus() && document.activeElement.matches(".quick-panel-card:has(img) [data-quick-slot]:enabled")'),
              'menu pin restores focus to the image row')
         assert xdo('getactivewindow') == panel
         assert invoke_current('quick_paste_snapshot')['value']['token'] == token
@@ -603,7 +614,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         print('PASS right-click image pin retains main, image preview and Quick Paste focus until dismissal', flush=True)
 
         popup('ctrl+1')
-        execute('document.querySelector(".quick-paste-items button:has(img)").focus()')
+        execute('document.querySelector(".quick-panel-card:has(img) [data-quick-slot]").focus()')
         xdo('key', 'shift+Return')
         image_pin = wait(lambda: find_window('^UClip Pin$'), 'Shift+Enter pinned the focused image')[0]
         wait(lambda: invoke_current('quick_paste_snapshot')['value'] is None, 'image pin closed the panel')
@@ -648,7 +659,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
                         and value['feedbackOnly'] and value, 'non-activating completion feedback')
         assert not feedback['items'] and feedback['result']['copied'] and not feedback['result']['pasteRequested'], feedback
         assert feedback['result']['warning']['code'] == 'target_lost', feedback
-        wait(lambda: execute(r'return document.querySelector(".quick-paste-status").textContent.includes("\u5df2\u590d\u5236")'),
+        wait(lambda: execute(r'return document.querySelector(".quick-panel-status").textContent.includes("\u5df2\u590d\u5236")'),
              'manual paste fallback displayed')
         assert panel in find_window('^UClip$') and xdo('getactivewindow') == target
         assert received() == {'kind': 'files', 'uris': [file_path.as_uri()]}
@@ -664,7 +675,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
             assert saved['viMode'] is enabled
 
         def focused_row():
-            return execute('return Array.from(document.querySelectorAll(".quick-paste-items button")).indexOf(document.activeElement)')
+            return execute('return Array.from(document.querySelectorAll(".quick-panel-list [data-quick-slot]")).indexOf(document.activeElement)')
 
         set_vi_mode(True)
         assert set_quick('Control+Alt+J', True)['ok']
@@ -710,17 +721,17 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         xdo('key', 'slash')
         wait(lambda: execute('return document.activeElement.matches(arguments[0])', [search]), '/ focuses the search field')
         xdo('type', '--delay', '20', older_text)
-        wait(lambda: execute('return document.querySelector(".quick-paste-items button span")?.textContent === arguments[0]', [older_text]), 'older text appears in vi search')
+        wait(lambda: execute('return document.querySelector(".quick-panel-list .quick-panel-text")?.textContent === arguments[0]', [older_text]), 'older text appears in vi search')
         execute('''const field = document.activeElement;
           field.dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}));''')
-        wait(lambda: execute('return document.querySelector(".quick-paste-items").getAttribute("aria-busy") === "true"'), 'IME suspends the active search')
+        wait(lambda: execute('return document.querySelector(".quick-panel-list").getAttribute("aria-busy") === "true"'), 'IME suspends the active search')
         execute('''const field = document.activeElement;
           const ev = new KeyboardEvent('keydown', {key: 'Escape', code: 'Escape', isComposing: true, bubbles: true, cancelable: true});
           Object.defineProperty(ev, 'keyCode', {get: () => 229});
           field.dispatchEvent(ev);''')
         assert execute('return document.activeElement.matches(arguments[0])', [search]), 'IME Escape stays in search'
         execute('''document.activeElement.dispatchEvent(new CompositionEvent('compositionend', {bubbles: true}));''')
-        wait(lambda: execute('return document.querySelector(".quick-paste-items button span")?.textContent === arguments[0]', [older_text]), 'an unchanged query works after cancelling composition')
+        wait(lambda: execute('return document.querySelector(".quick-panel-list .quick-panel-text")?.textContent === arguments[0]', [older_text]), 'an unchanged query works after cancelling composition')
         xdo('key', 'Escape')
         wait(lambda: focused_row() == 0, 'Escape focuses the result')
         assert execute('return document.querySelector(arguments[0]).value', [search]) == older_text
@@ -728,7 +739,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         xdo('key', 'Escape')
         wait(lambda: execute('''const input = document.querySelector(arguments[0]);
           return input.value === '' && !input.getClientRects().length &&
-            document.querySelectorAll('.quick-paste-items button').length === 5;''', [search]),
+            document.querySelectorAll('.quick-panel-list [data-quick-slot]').length === 5;''', [search]),
              'second Escape closes search and restores recent slots')
         wait(lambda: focused_row() == 0, 'closing search in vi mode returns focus to row 0')
         xdo('key', 'j')
@@ -737,7 +748,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         xdo('key', 'slash')
         wait(lambda: execute('return document.activeElement.matches(arguments[0])', [search]), '/ reopens search after closing it')
         xdo('type', '--delay', '20', older_text)
-        wait(lambda: execute('return document.querySelector(".quick-paste-items button span")?.textContent === arguments[0]', [older_text]), 'older text ready for main editor')
+        wait(lambda: execute('return document.querySelector(".quick-panel-list .quick-panel-text")?.textContent === arguments[0]', [older_text]), 'older text ready for main editor')
         xdo('key', 'Escape')
         wait(lambda: focused_row() == 0, 'Escape focuses searched row before i')
         previous_paste = received()
@@ -753,7 +764,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         xdo('key', 'slash')
         wait(lambda: execute('return document.activeElement.matches(arguments[0])', [search]), '/ focuses search for yy')
         xdo('type', '--delay', '20', older_text)
-        wait(lambda: execute('return document.querySelector(".quick-paste-items button span")?.textContent === arguments[0]', [older_text]), 'searched text ready for yy')
+        wait(lambda: execute('return document.querySelector(".quick-panel-list .quick-panel-text")?.textContent === arguments[0]', [older_text]), 'searched text ready for yy')
         xdo('key', 'Escape')
         wait(lambda: focused_row() == 0, 'Escape focuses searched row for yy')
         xdo('key', 'y', 'y')
@@ -849,8 +860,8 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         wait(lambda: execute('return document.querySelector(arguments[0]).value === ""', [search]),
              'cleared punctuation from image search')
         xdo('type', image_note)
-        wait(lambda: execute('''const rows = document.querySelectorAll('.quick-paste-items button');
-          return rows.length === 1 && rows[0].querySelector('.original-position')?.textContent === '#4';'''),
+        wait(lambda: execute('''const rows = document.querySelectorAll('.quick-panel-list [data-quick-slot]');
+          return rows.length === 1 && rows[0].parentElement.querySelector('.quick-panel-origin')?.textContent === '#4';'''),
              'matching image appeared at its search result slot')
         xdo('key', 'Escape')
         snapshot = invoke_current('quick_paste_snapshot')['value']

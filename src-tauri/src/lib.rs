@@ -236,6 +236,8 @@ pub fn run() {
             quick_paste::search_quick_paste,
             quick_paste::select_quick_paste,
             quick_paste::pin_quick_paste_image,
+            quick_paste::change_quick_paste_pin,
+            quick_paste::trash_quick_paste_item,
             quick_paste::edit_quick_paste,
             quick_paste::take_pending_quick_paste_edit,
             quick_paste::expand_quick_paste,
@@ -278,8 +280,11 @@ pub fn run() {
                     })
                     .await
                     .map_err(|_| uclip_core::AppError::new(uclip_core::ErrorCode::Unavailable))??;
-                    let core =
-                        CoreService::open(directory.join(uclip_runtime::paths::DATABASE)).await?;
+                    let core = CoreService::open_with_host(
+                        directory.join(uclip_runtime::paths::DATABASE),
+                        uclip_runtime::source_host(),
+                    )
+                    .await?;
                     Ok::<_, uclip_core::AppError>(core)
                 }
                 .await;

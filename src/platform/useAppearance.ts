@@ -44,9 +44,9 @@ export function useAppearance() {
   const [previewShowSearch, setPreviewShowSearch] = useState(() => {
     if (native) return false;
     try {
-      return localStorage.getItem('uclip-preview-show-search') !== 'false';
+      return localStorage.getItem('uclip-preview-show-search') === 'true';
     } catch {
-      return true;
+      return false;
     }
   });
   const [error, setError] = useState('');

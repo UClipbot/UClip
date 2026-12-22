@@ -103,9 +103,11 @@ pub enum ReplicaBody {
         captured_at: i64,
         sequence: i64,
         source_app: Option<String>,
-        file: Option<FileTicket>,
+        file: Option<Box<FileTicket>>,
         #[serde(default)]
         note: Option<String>,
+        #[serde(default)]
+        source_host: Option<String>,
     },
 }
 
@@ -692,6 +694,7 @@ impl ReplicaEntry {
                     captured_at,
                     sequence,
                     source_app,
+                    source_host,
                     file,
                     note,
                     ..
@@ -699,6 +702,9 @@ impl ReplicaEntry {
             ) => {
                 if collection.as_deref().is_some_and(|id| !canonical_uuid(id))
                     || !(*captured_at >= 0 && (0..i64::MAX).contains(sequence))
+                    || source_host
+                        .as_deref()
+                        .is_some_and(|h| !crate::history::valid_host(h))
                     || source_app.as_ref().is_some_and(|name| {
                         name.trim().is_empty()
                             || name.len() > 256
@@ -838,18 +844,18 @@ fn entry_for_stamp(
             )?,
             ReplicaType::Clip => {
                 let mut body = conn.query_row(
-                    "SELECT c.kind,c.text,coalesce(b.data,c.data),c.width,c.height,c.origin='manual',c.pinned,c.deleted,c.collection,c.captured_at,c.sequence,c.source_app,c.note
+                    "SELECT c.kind,c.text,coalesce(b.data,c.data),c.width,c.height,c.origin='manual',c.pinned,c.deleted,c.collection,c.captured_at,c.sequence,c.source_app,c.note,c.source_host
                      FROM clips c LEFT JOIN clip_blobs b ON b.id=c.id WHERE c.id=?1",
                     [&stamp.id.id], |r| Ok(ReplicaBody::Clip {
                         kind: r.get(0)?, text: r.get(1)?, data: r.get(2)?, width: r.get(3)?, height: r.get(4)?,
                         manual: r.get(5)?, pinned: r.get(6)?, deleted: r.get(7)?, collection: r.get(8)?,
                         captured_at: r.get(9)?, sequence: r.get(10)?, source_app: r.get(11)?, file: None,
-                        note: r.get(12)?,
+                        note: r.get(12)?, source_host: r.get(13)?,
                     }),
                 )?;
                 if let ReplicaBody::Clip { kind, text, file, .. } = &mut body {
                     if kind == "files" {
-                        *file = Some(file_ticket(conn, &stamp.id.id, text)?);
+                        *file = Some(Box::new(file_ticket(conn, &stamp.id.id, text)?));
                     }
                 }
                 body
@@ -1051,6 +1057,7 @@ fn project_entry(
             captured_at,
             sequence,
             source_app,
+            source_host,
             file,
             note,
         }) => {
@@ -1089,15 +1096,15 @@ fn project_entry(
                 ClipProjectionSchema::Current => {
                     tx.execute(
                         "INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,origin,pinned,
-                                deleted,collection,captured_at,sequence,revision,source_app,note)
-                         VALUES(?1,?2,?3,X'',?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?15,?14,?16)
+                                deleted,collection,captured_at,sequence,revision,source_app,note,source_host)
+                         VALUES(?1,?2,?3,X'',?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?15,?14,?16,?17)
                          ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,text=excluded.text,data=X'',
                            width=excluded.width,height=excluded.height,file_count=excluded.file_count,
                            fingerprint=excluded.fingerprint,origin=excluded.origin,pinned=excluded.pinned,
                            deleted=excluded.deleted,collection=excluded.collection,captured_at=excluded.captured_at,
-                           sequence=excluded.sequence,source_app=excluded.source_app,note=excluded.note,revision=clips.revision+1",
+                           sequence=excluded.sequence,source_app=excluded.source_app,source_host=excluded.source_host,note=excluded.note,revision=clips.revision+1",
                         params![id,kind,text,width,height,count,fingerprint,if *manual { "manual" } else { "capture" },
-                            pinned,deleted,collection,captured_at,sequence,source_app,revision,note],
+                            pinned,deleted,collection,captured_at,sequence,source_app,revision,note,source_host],
                     )?;
                     crate::history::set_clip_blob(tx, id, data)?;
                 }

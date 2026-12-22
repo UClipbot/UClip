@@ -4,12 +4,13 @@ use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
 use crate::{AppError, ErrorCode, Language, SettingsSnapshot, Theme, UpdateSettings};
 
-pub const SCHEMA_VERSION: u32 = 30;
+pub const SCHEMA_VERSION: u32 = 31;
 pub(crate) const APPLICATION_ID: i64 = 0x434c4e58; // Stable database format ID (CLNX), independent of the product name.
 
 /// Owned by one dedicated worker. No Tauri handles or frontend state enter storage.
 pub struct Storage {
     pub(crate) connection: Connection,
+    pub(crate) source_host: Option<String>,
 }
 
 impl Storage {
@@ -308,18 +309,35 @@ impl Storage {
             )?;
             tx.pragma_update(None, "user_version", 30)?;
         }
+        if version < 31 {
+            if !tx
+                .prepare("SELECT 1 FROM pragma_table_info('clips') WHERE name='source_host'")?
+                .exists([])?
+            {
+                tx.execute_batch("ALTER TABLE clips ADD COLUMN source_host TEXT CHECK(source_host IS NULL OR length(CAST(source_host AS BLOB)) BETWEEN 1 AND 255);")?;
+            }
+            // A saved preference always advances revision. Only replace the untouched default.
+            tx.execute(
+                "UPDATE settings SET show_search_by_default=0 WHERE revision=0",
+                [],
+            )?;
+            tx.pragma_update(None, "user_version", 31)?;
+        }
         tx.commit()?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.pragma_update(None, "cache_size", -16384)?;
-        let storage = Self { connection };
+        let storage = Self {
+            connection,
+            source_host: None,
+        };
         storage.capture_policy()?;
         storage.quick_paste_preferences()?;
         storage.auxiliary_window_size(crate::AuxiliaryWindow::Settings)?;
-        storage
-            .connection
-            .prepare("SELECT source_app,note,paste_sequence,pasted_at FROM clips LIMIT 0")?;
+        storage.connection.prepare(
+            "SELECT source_host,source_app,note,paste_sequence,pasted_at FROM clips LIMIT 0",
+        )?;
         storage.history_revision()?;
         crate::history::validate_payload_usage(&storage.connection)?;
         storage.desktop_preferences()?;

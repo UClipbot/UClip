@@ -149,3 +149,74 @@ fn v7_migration_preserves_records_and_partial_migration_rolls_back() {
         "old record"
     );
 }
+
+#[tokio::test]
+async fn host_follows_captures_through_quick_search_sync_and_pin_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = CoreService::open_with_host(dir.path().join("a"), Some("Desk-A".into()))
+        .await
+        .unwrap();
+    let b = CoreService::open_with_host(dir.path().join("b"), Some("Desk-B".into()))
+        .await
+        .unwrap();
+    a.enroll_replica().await.unwrap();
+    b.enroll_replica().await.unwrap();
+    let id = a
+        .capture_with_source(ClipPayload::Text("record".into()), Some("Editor".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    let stamp = a.replica_inventory().await.unwrap().remove(0);
+    let entry = a.replica_entry(stamp).await.unwrap().unwrap();
+    let bytes = rmp_serde::to_vec_named(&entry).unwrap();
+    b.apply_replica_entry(rmp_serde::from_slice(&bytes).unwrap())
+        .await
+        .unwrap();
+    let item = b
+        .history(HistoryQuery {
+            query: "desk-a".into(),
+            ..query()
+        })
+        .await
+        .unwrap()
+        .items
+        .remove(0);
+    assert_eq!(item.id, id);
+    assert_eq!(item.source_host.as_deref(), Some("Desk-A"));
+    b.change_clip_pin(ChangeClipPin {
+        id: id.clone(),
+        expected_revision: item.revision,
+        pinned: true,
+    })
+    .await
+    .unwrap();
+    let hit = b
+        .search_quick_paste_slots("Desk-A".into(), true, 5, || true)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(hit.id, id);
+    assert!(hit.item.pinned);
+    assert_eq!(hit.item.source_app.as_deref(), Some("Editor"));
+    assert_eq!(hit.item.captured_at, item.captured_at);
+    assert_eq!(hit.item.source_host.as_deref(), Some("Desk-A"));
+    assert!(b.quick_paste_slots(false, 5).await.unwrap().is_empty());
+    let pinned = b.quick_paste_slots(true, 5).await.unwrap().remove(0);
+    assert_eq!(pinned.item.source_host.as_deref(), Some("Desk-A"));
+    assert!(pinned.item.pinned);
+}
+
+#[test]
+fn v30_keeps_unknown_origins_and_existing_search_preference() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v30.sqlite");
+    let mut storage = Storage::open(&path).unwrap();
+    storage.create_text("old record".into()).unwrap();
+    drop(storage);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("ALTER TABLE clips DROP COLUMN source_host; UPDATE settings SET show_search_by_default=1,revision=1; PRAGMA user_version=30;").unwrap();
+    drop(db);
+    let storage = Storage::open(&path).unwrap();
+    assert!(storage.settings().unwrap().show_search_by_default);
+    assert_eq!(storage.history(query()).unwrap().items[0].source_host, None);
+}

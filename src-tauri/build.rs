@@ -85,6 +85,8 @@ fn main() {
             "search_quick_paste",
             "select_quick_paste",
             "pin_quick_paste_image",
+            "change_quick_paste_pin",
+            "trash_quick_paste_item",
             "edit_quick_paste",
             "take_pending_quick_paste_edit",
             "expand_quick_paste",

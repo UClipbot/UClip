@@ -9,7 +9,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use snow::{Builder, TransportState};
 use uclip_core::{AppError, ErrorCode};
 
-use super::transport::{decode, encode, invalid, limit, unavailable};
+use super::transport::{decode, encode, encode_records, invalid, limit, unavailable};
 
 const NOISE_SUITE: &str = "Noise_NNpsk0_25519_ChaChaPoly_SHA256";
 const CHUNK: usize = 32 * 1024;
@@ -159,7 +159,14 @@ impl Wire {
     }
 
     pub fn send<T: Serialize>(&mut self, message: &T, bound: usize) -> Result<(), AppError> {
-        let data = encode(message, bound)?;
+        self.send_bytes(&encode(message, bound)?)
+    }
+
+    pub fn send_record<T: Serialize>(&mut self, message: &T, bound: usize) -> Result<(), AppError> {
+        self.send_bytes(&encode_records(message, bound)?)
+    }
+
+    fn send_bytes(&mut self, data: &[u8]) -> Result<(), AppError> {
         let length = u32::try_from(data.len())
             .map_err(|_| limit())?
             .to_be_bytes();

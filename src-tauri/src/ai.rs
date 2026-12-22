@@ -99,6 +99,10 @@ pub(crate) enum Output {
 }
 
 impl Assistant {
+    pub(crate) fn enabled(&self) -> bool {
+        self.service.settings().enabled
+    }
+
     pub(crate) fn open(dir: &Path) -> Self {
         Self {
             service: AiService::open(dir),

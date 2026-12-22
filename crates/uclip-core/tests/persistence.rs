@@ -298,11 +298,11 @@ fn language_validation_rejects_unknown_values_and_accepts_older_requests() {
 }
 
 #[test]
-fn search_toolbar_defaults_to_visible_and_keeps_a_saved_opt_out() {
+fn search_toolbar_starts_closed_and_preserves_legacy_and_saved_preferences() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("v12.sqlite3");
     let mut storage = Storage::open(&path).unwrap();
-    assert!(storage.settings().unwrap().show_search_by_default);
+    assert!(!storage.settings().unwrap().show_search_by_default);
     storage.update_settings(update(Theme::Dark, "0")).unwrap();
     drop(storage);
 

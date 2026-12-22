@@ -48,9 +48,9 @@ try {
   await page.setViewportSize({ width: 640, height: 440 });
   await page.goto(appUrl, { waitUntil: 'domcontentloaded' });
   await rows.first().waitFor();
-  assert.equal(await rows.first().evaluate((e) => e.getBoundingClientRect().height), 56);
+  assert.equal(await rows.first().evaluate((e) => e.getBoundingClientRect().height), 68);
   const imageRow = page.locator('[data-clip-id="image-1"]');
-  assert.equal(await imageRow.evaluate((e) => e.getBoundingClientRect().height), 56);
+  assert.equal(await imageRow.evaluate((e) => e.getBoundingClientRect().height), 68);
   const originalImage = await imageRow.locator('img').getAttribute('src');
   const imageBody = Buffer.from(originalImage.split(',')[1], 'base64').toString('utf8');
   await page.route('**/__image_delay.svg', async (route) => {
@@ -74,7 +74,7 @@ try {
   });
   releaseImage();
   await imageRow.locator('img').evaluate((e) => e.decode());
-  assert.equal(await imageRow.evaluate((e) => e.getBoundingClientRect().height), 56);
+  assert.equal(await imageRow.evaluate((e) => e.getBoundingClientRect().height), 68);
   await page.waitForFunction(({ id, offset }) => {
     const e = document.querySelector('.history-scroll'),
       r = [...e.querySelectorAll('[data-clip-id]')].find((r) => r.dataset.clipId === id);
@@ -84,12 +84,16 @@ try {
     e.scrollTop = 0;
   });
   await page.setViewportSize({ width: 640, height: 650 });
+  assert.equal(await search.isVisible(), false);
+  await page.locator('.search-toggle').click();
   await search.focus();
-  interactions.push('Fixed 56px rows; delayed image decode preserves reserved height and viewport');
+  interactions.push('Fixed 68px rows; delayed image decode preserves reserved height and viewport');
   assert.equal(await search.evaluate((e) => e === document.activeElement), true);
   assert.equal(await page.locator('.sidebar, .detail-panel').count(), 0);
   // Select a record before invoking the default action from search.
   await rows.first().locator('[data-row-main]').click();
+  await page.locator('.detail-panel').waitFor();
+  await page.keyboard.press('Escape');
   await search.press('Enter');
   assert.match(await clipboard(), /好的工具/);
   await copyRow('link-1');
@@ -128,7 +132,7 @@ try {
   await previewRow.locator('[data-row-main]').click();
   const position = await page.locator('.history-scroll').evaluate((e) => e.scrollTop);
   await page.keyboard.press('Space');
-  await page.getByRole('button', { name: '返回历史列表' }).waitFor();
+  await page.locator('.uc-panel-close-btn').waitFor();
   await page.keyboard.press('Escape');
   assert.equal(await search.inputValue(), '设计');
   await page.waitForFunction(
@@ -150,7 +154,7 @@ try {
   const scrolled = await page.locator('.history-scroll').evaluate((e) => e.scrollTop);
   assert.ok(scrolled > 0, 'Preview restoration must also cover a scrolled list');
   await page.keyboard.press('Space');
-  await page.getByRole('button', { name: '返回历史列表' }).waitFor();
+  await page.locator('.uc-panel-close-btn').waitFor();
   await page.keyboard.press('Escape');
   await page.waitForFunction(
     (id) =>
@@ -196,7 +200,7 @@ try {
   await page.locator('#theme').focus();
   await page.keyboard.press('Tab');
   assert.equal(await page.evaluate(() => document.activeElement.id), 'show-search-by-default');
-  await page.keyboard.press('Tab');
+  await page.locator('.about-section summary').focus();
   assert.equal(await page.evaluate(() => document.activeElement.tagName), 'SUMMARY');
   await page.keyboard.press('Enter');
   const about = page.locator('.about-section');
@@ -284,8 +288,11 @@ try {
   // Reload resets only demo records. Layout evidence covers compact, minimum and fallback sizes.
   await page.reload();
   await rows.first().waitFor();
-  assert.equal(await search.isVisible(), true);
+  assert.equal(await search.isVisible(), false);
+  await page.locator('.search-toggle').click();
   await rows.first().locator('[data-row-main]').click();
+  await page.locator('.detail-panel').waitFor();
+  await page.keyboard.press('Escape');
   for (const theme of ['dark', 'light']) {
     await appMenu('设置');
     await page.locator('#theme').selectOption(theme);
@@ -295,6 +302,7 @@ try {
       [480, 390],
       [900, 670],
       [375, 650],
+      [320, 650],
       [812, 345],
     ]) {
       await page.setViewportSize({ width, height });
@@ -303,6 +311,7 @@ try {
         return {
           viewport: [innerWidth, innerHeight],
           document: [document.documentElement.scrollWidth, document.documentElement.scrollHeight],
+          headerHeight: document.querySelector('.uc-header').getBoundingClientRect().height,
           visibleRecords: [...document.querySelectorAll('.clip-row')].filter((e) => {
             const r = e.getBoundingClientRect();
             return r.top >= area.top && r.bottom <= area.bottom;
@@ -317,15 +326,18 @@ try {
             .map((e) => e.textContent),
           toolbar: ['.search-box', '.filter-bar'].map((selector) => {
             const r = document.querySelector(selector).getBoundingClientRect();
-            return { left: r.left, right: r.right, top: r.top };
+            return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
           }),
         };
       });
       assert.ok(report.document[0] <= width, JSON.stringify(report));
+      assert.ok(report.headerHeight > 0 && report.headerHeight <= 44, JSON.stringify(report));
       assert.equal(report.overflow.length, 0, JSON.stringify(report));
-      assert.ok(report.toolbar[0].right <= report.toolbar[1].left, JSON.stringify(report));
+      const [box, filters] = report.toolbar;
       assert.ok(
-        Math.abs(report.toolbar[0].top - report.toolbar[1].top) <= 1,
+        box.bottom <= filters.top ||
+          (box.right <= filters.left &&
+            Math.abs(box.top + box.bottom - (filters.top + filters.bottom)) <= 2),
         JSON.stringify(report),
       );
       if (width === 640) assert.ok(report.visibleRecords >= 5);
@@ -344,7 +356,7 @@ try {
             '.clip-row.selected .clip-excerpt',
             '.clip-row.selected .clip-row-meta',
             '.statusbar',
-            '.capture-toggle [aria-live=polite]',
+            '.uc-capture-btn',
             '.scope-control .filter-trigger',
             '.type-control .filter-trigger',
           ].map((selector) => {
@@ -385,8 +397,8 @@ try {
         });
       }
       await rowMenu('note-1', '查看完整内容');
-      assert.equal(await page.getByRole('button', { name: '返回历史列表' }).isVisible(), true);
-      assert.ok(await page.locator('.detail-footer .primary-button').isVisible());
+      assert.equal(await page.locator('.uc-panel-close-btn').isVisible(), true);
+      assert.ok(await page.locator('.detail-toolbar .primary-button').isVisible());
       await page.keyboard.press('Escape');
     }
   }

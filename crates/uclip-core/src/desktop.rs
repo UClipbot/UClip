@@ -40,7 +40,7 @@ impl AuxiliaryWindow {
                 height: 640,
             },
             Self::QuickPaste => AuxiliaryWindowSize {
-                width: 520,
+                width: 580,
                 height: 360,
             },
         }

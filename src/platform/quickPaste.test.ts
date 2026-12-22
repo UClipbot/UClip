@@ -6,11 +6,17 @@ import {
 } from '../generated/contracts';
 import {
   CTRL_MODIFIER_MASK,
+  QUICK_PANEL_ROW_SELECTOR,
   SHIFT_MODIFIER_MASK,
+  formatQuickPasteTimestamp,
+  isQuickPasteListContext,
+  isQuickPasteRowSelectButton,
   quickPasteContentHeight,
   quickPasteDigitSlot,
   quickPasteFinalKeyCollidesWithVi,
+  quickPasteItemSummary,
   quickPastePinSlot,
+  quickPasteRowButtons,
   resolveQuickPasteSlot,
 } from './quickPaste';
 
@@ -119,4 +125,92 @@ test('sums only visible panel blocks plus flex gaps for the window fit', () => {
   expect(quickPasteContentHeight(26, 8, [30, 34, 212, 42])).toBe(368);
   expect(quickPasteContentHeight(26, 8, [])).toBe(26);
   expect(quickPasteContentHeight(26, 8, [30.2])).toBe(57);
+});
+
+test('row selection helpers select only quick-slot buttons and never action buttons', () => {
+  type FakeButton = {
+    tagName: string;
+    attrs: Record<string, string>;
+    hasAttribute: (name: string) => boolean;
+    matches: (selector: string) => boolean;
+    isContentEditable: boolean;
+  };
+  const makeButton = (slot?: number, cls = ''): FakeButton => ({
+    tagName: 'BUTTON',
+    attrs: slot === undefined ? {} : { 'data-quick-slot': String(slot) },
+    hasAttribute: (name) =>
+      slot !== undefined && name === 'data-quick-slot' ? true : cls ? name === 'class' : false,
+    matches: () => false,
+    isContentEditable: false,
+  });
+
+  const row0 = makeButton(0);
+  const row1 = makeButton(1);
+  const copyBtn = makeButton(undefined, 'icon-button row-copy');
+  const pinBtn = makeButton(undefined, 'icon-button row-pin');
+  const deleteBtn = makeButton(undefined, 'icon-button row-delete');
+  const moreBtn = makeButton(undefined, 'icon-button row-more');
+  const outsideRow = makeButton(9);
+  const allInside = new Set<unknown>([row0, row1, copyBtn, pinBtn, deleteBtn, moreBtn]);
+
+  const list = {
+    contains: (node: unknown) => allInside.has(node),
+    querySelectorAll: (selector: string) => {
+      expect(selector).toBe(QUICK_PANEL_ROW_SELECTOR);
+      return [row0, row1];
+    },
+  } as unknown as HTMLElement;
+  const main = { matches: () => false, isContentEditable: false } as unknown as HTMLElement;
+  const body = { matches: () => false, isContentEditable: false } as unknown as HTMLElement;
+  const searchInput = {
+    tagName: 'INPUT',
+    matches: (selector: string) => selector.includes('input'),
+    isContentEditable: false,
+  } as unknown as EventTarget;
+
+  expect(quickPasteRowButtons(list)).toEqual([row0, row1]);
+  expect(quickPasteRowButtons(null)).toEqual([]);
+
+  expect(isQuickPasteRowSelectButton(row0 as unknown as EventTarget, list)).toBe(true);
+  expect(isQuickPasteRowSelectButton(outsideRow as unknown as EventTarget, list)).toBe(false);
+  for (const actionBtn of [copyBtn, pinBtn, deleteBtn, moreBtn]) {
+    expect(isQuickPasteRowSelectButton(actionBtn as unknown as EventTarget, list)).toBe(false);
+    expect(isQuickPasteListContext(actionBtn as unknown as EventTarget, main, list, body)).toBe(
+      false,
+    );
+  }
+
+  expect(isQuickPasteListContext(row0 as unknown as EventTarget, main, list, body)).toBe(true);
+  expect(isQuickPasteListContext(main, main, list, body)).toBe(true);
+  expect(isQuickPasteListContext(list, main, list, body)).toBe(true);
+  expect(isQuickPasteListContext(body, main, list, body)).toBe(true);
+  expect(isQuickPasteListContext(searchInput, main, list, body)).toBe(false);
+});
+
+test('formats quick paste timestamps and item summaries safely', () => {
+  expect(formatQuickPasteTimestamp('')).toEqual({ label: '', full: '' });
+  expect(formatQuickPasteTimestamp(null)).toEqual({ label: '', full: '' });
+  expect(formatQuickPasteTimestamp('not-a-number')).toEqual({ label: '', full: '' });
+  expect(formatQuickPasteTimestamp('0')).toEqual({ label: '', full: '' });
+
+  const now = new Date(2026, 11, 22, 15, 30, 0);
+  const sameDay = new Date(2026, 11, 22, 14, 5, 0).getTime();
+  const yesterday = new Date(2026, 11, 21, 10, 0, 0).getTime();
+  const formattedToday = formatQuickPasteTimestamp(String(sameDay), now);
+  const formattedYesterday = formatQuickPasteTimestamp(String(yesterday), now);
+  expect(formattedToday.label.length).toBeGreaterThan(0);
+  expect(formattedToday.full.length).toBeGreaterThan(0);
+  expect(formattedYesterday.label.length).toBeGreaterThan(0);
+  expect(formattedYesterday.label).not.toBe(formattedToday.label);
+
+  const tr = (key: string, values?: Record<string, string | number>) =>
+    values && 0 in values ? `${key}:${values[0]}` : key;
+  expect(quickPasteItemSummary({ kind: 'files', text: 'a.txt', fileCount: 3 }, tr)).toBe(
+    '0_file_references:3',
+  );
+  expect(quickPasteItemSummary({ kind: 'image', text: '', fileCount: null }, tr)).toBe('image');
+  expect(
+    quickPasteItemSummary({ kind: 'image', text: 'Image 640 × 480', fileCount: null }, tr),
+  ).toBe('Image 640 × 480');
+  expect(quickPasteItemSummary({ kind: 'text', text: 'hello', fileCount: null }, tr)).toBe('hello');
 });

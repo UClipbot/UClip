@@ -543,10 +543,12 @@ fn serve(
                 return Ok(false);
             }
         };
-        wire.send(
-            &result.unwrap_or_else(|error| Response::Error(error.code)),
-            MAX_RECORD,
-        )?;
+        let response = result.unwrap_or_else(|error| Response::Error(error.code));
+        if matches!(response, Response::Entry(_)) {
+            wire.send_record(&response, MAX_RECORD)?;
+        } else {
+            wire.send(&response, MAX_RECORD)?;
+        }
     }
     Err(invalid())
 }
@@ -562,7 +564,11 @@ impl LanTransport {
         if self.stop.load(Ordering::Acquire) {
             return Err(unavailable());
         }
-        self.wire.send(request, MAX_RECORD)?;
+        if matches!(request, Request::Apply(_)) {
+            self.wire.send_record(request, MAX_RECORD)?;
+        } else {
+            self.wire.send(request, MAX_RECORD)?;
+        }
         let reply = response(&mut self.wire, bound)?;
         if self.stop.load(Ordering::Acquire) {
             return Err(unavailable());

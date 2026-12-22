@@ -20,7 +20,7 @@ fn window_sizes_upgrade_from_v14_and_persist_independently() {
     let mut storage = Storage::open(&path).unwrap();
     let quick = AuxiliaryWindow::QuickPaste;
     let settings = AuxiliaryWindow::Settings;
-    assert_eq!(storage.auxiliary_window_size(quick).unwrap().width, 520);
+    assert_eq!(storage.auxiliary_window_size(quick).unwrap().width, 580);
     assert_eq!(storage.auxiliary_window_size(settings).unwrap().width, 720);
     assert_eq!(storage.saved_auxiliary_window_size(quick).unwrap(), None);
 

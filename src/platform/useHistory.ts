@@ -622,6 +622,7 @@ export function useHistory(
           item.kind === 'image'
             ? t('image_0_1', { 0: item.width ?? 0, 1: item.height ?? 0 })
             : item.preview,
+        sourceHost: item.sourceHost ?? undefined,
         sourceApp: item.manual ? undefined : (item.sourceApp ?? undefined),
         source: item.manual ? t('manually_created') : (item.sourceApp ?? t('unknown_source')),
         time: formatHistoryTime(Number(item.capturedAt)),

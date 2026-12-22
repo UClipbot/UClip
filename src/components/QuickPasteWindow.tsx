@@ -1,38 +1,57 @@
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
-import type { QuickPasteItem, QuickPasteSnapshot } from '../generated/contracts';
+import type { QuickPasteIntent, QuickPasteItem, QuickPasteSnapshot } from '../generated/contracts';
 import { t } from '../i18n';
 import { safeError } from '../platform/client';
 import {
   CTRL_MODIFIER_MASK,
+  QUICK_PANEL_ROW_SELECTOR,
   SHIFT_MODIFIER_MASK,
   cancelQuickPaste,
+  changeQuickPastePin,
   editQuickPaste,
   expandQuickPaste,
   fitQuickPaste,
+  formatQuickPasteTimestamp,
+  isQuickPasteListContext,
+  isQuickPasteRowSelectButton,
   onQuickPasteChanged,
   pinQuickPasteImage,
   quickPasteFinalKeyCollidesWithVi,
+  quickPasteItemSummary,
   quickPastePinSlot,
+  quickPasteRowButtons,
   quickPasteWindowHeight,
   readQuickPaste,
   resolveQuickPasteSlot,
   searchQuickPaste,
   selectQuickPaste,
+  trashQuickPasteItem,
 } from '../platform/quickPaste';
 import { decodeViHistoryKey, type ViPrefixState } from '../platform/keyboard';
 import { useAppearance } from '../platform/useAppearance';
 import { globalShortcutKeyCode } from '../platform/globalShortcut';
 import { WindowResizeHandles } from './WindowResizeHandles';
 import { ActionMenu } from './ActionMenu';
-import { Icon } from './Icon';
+import { ClipMenuActions } from './ClipMenuActions';
+import { ClipRowActions } from './ClipRowActions';
+import { BrandMark, Icon, type IconName } from './Icon';
+import './quickPanel.css';
 
 const noItems: QuickPasteItem[] = [];
+
 type ItemMenu = {
   anchor: HTMLButtonElement;
   token: string;
   slot: number;
   request?: number;
   point?: { x: number; y: number };
+};
+
+type SearchState = {
+  token: string;
+  query: string;
+  request: number;
+  immediate?: boolean;
 };
 
 function modifiers(event: KeyboardEvent) {
@@ -44,6 +63,14 @@ function modifiers(event: KeyboardEvent) {
   );
 }
 
+function kindIcon(kind: QuickPasteItem['kind']): IconName {
+  return kind === 'files' ? 'file' : kind;
+}
+
+function kindLabel(kind: QuickPasteItem['kind']): string {
+  return t(kind === 'files' ? 'file' : kind);
+}
+
 export function QuickPasteWindow() {
   const appearance = useAppearance();
   const [view, setView] = useState<QuickPasteSnapshot | null>(null);
@@ -51,9 +78,7 @@ export function QuickPasteWindow() {
   const [refreshError, setRefreshError] = useState('');
   const [busy, setBusy] = useState(false);
   const [itemMenu, setItemMenu] = useState<ItemMenu | null>(null);
-  const [search, setSearch] = useState<{ token: string; query: string; request: number } | null>(
-    null,
-  );
+  const [search, setSearch] = useState<SearchState | null>(null);
   const [matches, setMatches] = useState<{
     request: number;
     items: QuickPasteItem[];
@@ -61,6 +86,7 @@ export function QuickPasteWindow() {
   } | null>(null);
   const [composing, setComposing] = useState(false);
   const nextRequest = useRef(0);
+  const refreshGeneration = useRef(0);
   const composingRef = useRef(false);
   const viPrefixRef = useRef<ViPrefixState>(null);
   const pressedKeysRef = useRef<Set<string>>(new Set());
@@ -94,18 +120,19 @@ export function QuickPasteWindow() {
     !view.feedbackOnly
       ? itemMenu
       : null;
+  const menuItem = menu ? items[menu.slot] : undefined;
 
   function clearViPrefix() {
     viPrefixRef.current = null;
   }
 
   function rowButtons(): HTMLButtonElement[] {
-    return list.current ? Array.from(list.current.querySelectorAll('button')) : [];
+    return quickPasteRowButtons(list.current);
   }
 
   function focusedRowIndex(): number {
     const active = document.activeElement;
-    if (!(active instanceof HTMLButtonElement)) return -1;
+    if (!isQuickPasteRowSelectButton(active, list.current)) return -1;
     return rowButtons().indexOf(active);
   }
 
@@ -142,13 +169,12 @@ export function QuickPasteWindow() {
   useEffect(() => {
     document.body.classList.add('quick-paste-window');
     let disposed = false;
-    let generation = 0;
     let unlisten: (() => void) | undefined;
     const refresh = async () => {
-      const request = ++generation;
+      const request = ++refreshGeneration.current;
       try {
         const next = await readQuickPaste();
-        if (disposed || request !== generation) return;
+        if (disposed || request !== refreshGeneration.current) return;
         if (current.current?.token !== next?.token) {
           if (next) main.current?.focus({ preventScroll: true });
           clearViPrefix();
@@ -167,7 +193,8 @@ export function QuickPasteWindow() {
         current.current = next;
         setView(next);
       } catch (failure) {
-        if (!disposed && request === generation) setRefreshError(safeError(failure).message);
+        if (!disposed && request === refreshGeneration.current)
+          setRefreshError(safeError(failure).message);
       }
     };
     void onQuickPasteChanged(() => void refresh()).then(
@@ -195,18 +222,25 @@ export function QuickPasteWindow() {
 
   useEffect(() => {
     if (!activeSearch || !query || composing || view?.result) return;
-    const { token, request } = activeSearch;
+    const { token, request, immediate } = activeSearch;
     let disposed = false;
-    const timer = window.setTimeout(() => {
+    const run = () => {
       void searchQuickPaste(token, request, query).then(
-        (items) => {
-          if (!disposed) setMatches({ request, items });
+        (resultItems) => {
+          if (!disposed) setMatches({ request, items: resultItems });
         },
         (failure) => {
           if (!disposed) setMatches({ request, items: noItems, error: safeError(failure).message });
         },
       );
-    }, 100);
+    };
+    if (immediate) {
+      run();
+      return () => {
+        disposed = true;
+      };
+    }
+    const timer = window.setTimeout(run, 100);
     return () => {
       disposed = true;
       window.clearTimeout(timer);
@@ -318,12 +352,12 @@ export function QuickPasteWindow() {
     updateSearch(token, '');
   }
 
-  function updateSearch(token: string, query: string) {
+  function updateSearch(token: string, nextQuery: string, immediate = false) {
     const request = ++nextRequest.current;
     setError('');
     setItemMenu(null);
     setMatches(null);
-    setSearch({ token, query, request });
+    setSearch({ token, query: nextQuery, request, immediate });
   }
 
   async function act(session: QuickPasteSnapshot, action: () => Promise<unknown>) {
@@ -342,7 +376,72 @@ export function QuickPasteWindow() {
     }
   }
 
-  useEffect(() => {
+  // Menu cleanup runs while the row is disabled. Wait for React to commit the
+  // refreshed buttons before restoring keyboard focus, including search results.
+  const [restoreFocus, setRestoreFocus] = useState<{ token: string; slot: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!restoreFocus || busy || loading) return;
+    setRestoreFocus(null);
+    if (restoreFocus.token !== view?.token || !document.hasFocus() || menu) return;
+    const active = document.activeElement;
+    if (
+      active === searchField.current ||
+      (active &&
+        active !== main.current &&
+        active !== document.body &&
+        !list.current?.contains(active))
+    )
+      return;
+    if (items.length) focusRow(restoreFocus.slot);
+    else (searchOpen ? searchField.current : main.current)?.focus({ preventScroll: true });
+  }, [restoreFocus, busy, loading, view?.token, menu, items.length, searchOpen]);
+
+  async function runMutation(
+    session: QuickPasteSnapshot,
+    action: () => Promise<QuickPasteSnapshot | null>,
+    options?: { restoreRow?: number },
+  ) {
+    if (acting.current) return;
+    acting.current = true;
+    setItemMenu(null);
+    setBusy(true);
+    setError('');
+    const activeQuery =
+      activeSearch && activeSearch.token === session.token ? activeSearch.query : null;
+    try {
+      const next = await action();
+      if (current.current?.token !== session.token) return;
+      ++refreshGeneration.current;
+      if (!next) {
+        if (current.current?.token === session.token) {
+          current.current = null;
+          setView(null);
+          setSearch(null);
+          setMatches(null);
+          setItemMenu(null);
+        }
+        return;
+      }
+      if (next.token === session.token) {
+        current.current = next;
+        setView(next);
+        if (activeQuery && activeQuery.trim()) {
+          updateSearch(session.token, activeQuery, true);
+        }
+        if (options?.restoreRow !== undefined) {
+          setRestoreFocus({ token: session.token, slot: options.restoreRow });
+        }
+      }
+    } catch (failure) {
+      if (current.current?.token === session.token) setError(safeError(failure).message);
+    } finally {
+      acting.current = false;
+      setBusy(false);
+    }
+  }
+
+  // Keyboard actions must see the same slot map as the newly rendered results.
+  useLayoutEffect(() => {
     const handle = (event: KeyboardEvent) => {
       const session = current.current;
       const typingInSearch = event.target === searchField.current;
@@ -357,6 +456,14 @@ export function QuickPasteWindow() {
         event.key === 'Process'
       ) {
         clearViPrefix();
+        return;
+      }
+      if (menu) {
+        if (event.key === 'Escape') {
+          clearViPrefix();
+          event.preventDefault();
+          setItemMenu(null);
+        }
         return;
       }
       const keyId = event.code || event.key;
@@ -450,7 +557,7 @@ export function QuickPasteWindow() {
       if (typingInSearch) {
         if (mask === 0 && event.key === 'ArrowDown' && items.length) {
           event.preventDefault();
-          list.current?.querySelector('button')?.focus();
+          rowButtons()[0]?.focus();
         }
         if (mask === 0 && event.key === 'Enter') {
           event.preventDefault();
@@ -463,12 +570,9 @@ export function QuickPasteWindow() {
       if (
         mask === SHIFT_MODIFIER_MASK &&
         event.key === 'Enter' &&
-        event.target instanceof HTMLButtonElement &&
-        list.current
+        isQuickPasteRowSelectButton(event.target, list.current)
       ) {
-        const focusedSlot = Array.from(list.current.querySelectorAll('button')).indexOf(
-          event.target,
-        );
+        const focusedSlot = rowButtons().indexOf(event.target);
         if (focusedSlot !== -1 && items[focusedSlot]?.kind === 'image') {
           clearViPrefix();
           event.preventDefault();
@@ -478,15 +582,34 @@ export function QuickPasteWindow() {
           return;
         }
       }
-      const target = event.target;
-      const inListContext =
-        target instanceof HTMLElement &&
-        !target.matches('input, textarea, select') &&
-        !target.isContentEditable &&
-        (target === main.current ||
-          target === document.body ||
-          target === list.current ||
-          (list.current !== null && list.current.contains(target) && target.tagName === 'BUTTON'));
+      if (
+        mask === 0 &&
+        (event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
+        isQuickPasteRowSelectButton(event.target, list.current) &&
+        !loading &&
+        !session.result &&
+        !busy &&
+        !found?.error &&
+        items.length > 0
+      ) {
+        clearViPrefix();
+        event.preventDefault();
+        const currentIdx = rowButtons().indexOf(event.target);
+        if (event.key === 'ArrowDown') {
+          focusRow(currentIdx + 1);
+        } else if (currentIdx <= 0 && searchOpen) {
+          searchField.current?.focus();
+        } else {
+          focusRow(currentIdx - 1);
+        }
+        return;
+      }
+      const inListContext = isQuickPasteListContext(
+        event.target,
+        main.current,
+        list.current,
+        document.body,
+      );
       if (viMode && inListContext && mask === 0 && event.key === 'Enter') {
         clearViPrefix();
         event.preventDefault();
@@ -590,7 +713,13 @@ export function QuickPasteWindow() {
     busy,
     query,
     viMode,
+    menu,
   ]);
+
+  function openInMain(intent: QuickPasteIntent) {
+    if (!view || !menu || !canActivateSlot(view, menu.slot)) return;
+    void act(view, () => editQuickPaste(menu.token, menu.slot, menu.request, intent));
+  }
 
   const warning = view?.result?.warning;
   const failure =
@@ -602,25 +731,40 @@ export function QuickPasteWindow() {
   const result = view?.result;
   const finalKey = view?.finalKey?.replace(/^Key/, '') ?? view?.mainShortcut ?? '';
   const feedbackOnly = view?.feedbackOnly ?? false;
+  const resizable = !feedbackOnly && (os === 'windows' || os === 'linux');
+
   return (
     <main
       ref={main}
       tabIndex={-1}
-      className="quick-paste-panel"
+      className="quick-paste-panel quick-panel"
       data-vi-mode={viMode ? 'true' : undefined}
+      data-resize-os={resizable ? os : undefined}
       aria-label={t('quick_paste')}
     >
-      {!feedbackOnly && (os === 'windows' || os === 'linux') && (
-        <WindowResizeHandles os={os} horizontalOnly onError={setError} />
-      )}
-      <header className="quick-paste-header">
-        <strong>{t('quick_paste')}</strong>
+      {resizable && <WindowResizeHandles os={os} horizontalOnly onError={setError} />}
+      <header className="quick-panel-header">
+        <div className="quick-panel-brand">
+          <span className="quick-panel-logo" aria-hidden="true">
+            <BrandMark />
+          </span>
+          <div className="quick-panel-title-wrap">
+            <strong className="quick-panel-title">{t('quick_paste')}</strong>
+            {view && !feedbackOnly && view.copyOnly && (
+              <span className="quick-panel-pill quick-panel-pill--accent">
+                {t('quick_paste_copy_only')}
+              </span>
+            )}
+            {view && !feedbackOnly && !loading && items.length > 0 && (
+              <span className="quick-panel-pill">{items.length}</span>
+            )}
+          </div>
+        </div>
         {view && !feedbackOnly && (
-          <div className="quick-paste-header-actions">
-            {view.copyOnly && <span>{t('quick_paste_copy_only')}</span>}
+          <div className="quick-panel-header-actions">
             <button
               ref={searchToggle}
-              className="icon-button"
+              className="quick-panel-tool"
               type="button"
               aria-label={t('search_history')}
               aria-controls="quick-paste-search"
@@ -630,153 +774,368 @@ export function QuickPasteWindow() {
               disabled={busy || !!result}
               onClick={() => (searchOpen ? closeSearch() : openSearch(view.token))}
             >
-              <Icon name="search" size={16} />
+              <Icon name="search" size={14} />
+            </button>
+            <button
+              className="quick-panel-tool"
+              type="button"
+              aria-label={t('show_window_shortcut')}
+              title={t('quick_paste_open_main_0', { 0: view.mainShortcut })}
+              disabled={busy || !!result}
+              onClick={() => void act(view, () => expandQuickPaste(view.token))}
+            >
+              <Icon name="external" size={14} />
+              <span className="quick-panel-tool-label">{t('show_window_shortcut')}</span>
             </button>
           </div>
         )}
       </header>
       {view && !feedbackOnly && (
-        <label
-          id="quick-paste-search"
-          className="search-box quick-paste-search"
-          hidden={!searchOpen}
-        >
-          <Icon name="search" size={16} />
-          {/* WebKitGTK can stall the first Quick Paste action when mounting a search input. */}
-          <input
-            ref={searchField}
-            type="text"
-            role="searchbox"
-            aria-label={t('search_history')}
-            placeholder={t('search_history_2')}
-            value={activeSearch?.query ?? ''}
-            readOnly={busy || !!result}
-            onChange={(event) => {
-              if (activeSearch) updateSearch(view.token, event.target.value);
-            }}
-            onCompositionStart={() => {
-              clearViPrefix();
-              composingRef.current = true;
-              setComposing(true);
-            }}
-            onCompositionEnd={(event) => {
-              composingRef.current = false;
-              if (activeSearch) updateSearch(view.token, event.currentTarget.value);
-              setComposing(false);
-            }}
-          />
-        </label>
-      )}
-      {view && !feedbackOnly && (
-        <ol ref={list} className="quick-paste-items" aria-busy={loading || busy}>
-          {items.map((item, index) => (
-            <li key={index}>
+        <div id="quick-paste-search" className="quick-panel-search" hidden={!searchOpen}>
+          <div className="quick-panel-search-box">
+            <Icon name="search" size={14} />
+            {/* WebKitGTK can stall the first Quick Paste action when mounting a search input. */}
+            <input
+              ref={searchField}
+              type="text"
+              role="searchbox"
+              aria-label={t('search_history')}
+              placeholder={t('search_history_2')}
+              value={activeSearch?.query ?? ''}
+              readOnly={busy || !!result}
+              onChange={(event) => {
+                if (activeSearch) updateSearch(view.token, event.target.value);
+              }}
+              onCompositionStart={() => {
+                clearViPrefix();
+                composingRef.current = true;
+                setComposing(true);
+              }}
+              onCompositionEnd={(event) => {
+                composingRef.current = false;
+                if (activeSearch) updateSearch(view.token, event.currentTarget.value);
+                setComposing(false);
+              }}
+            />
+            {activeSearch && activeSearch.query.length > 0 && (
               <button
                 type="button"
-                aria-keyshortcuts={
-                  item.kind === 'image'
-                    ? pinByNumber
-                      ? `Shift+${index + 1} Shift+Enter`
-                      : 'Shift+Enter'
-                    : undefined
-                }
+                className="quick-panel-search-clear"
+                aria-label={t('close')}
                 disabled={busy || !!result}
                 onClick={() => {
-                  if (canActivateSlot(view, index)) {
-                    void act(view, () => selectQuickPaste(view.token, index, found?.request));
-                  }
-                }}
-                aria-haspopup="menu"
-                aria-expanded={menu?.slot === index}
-                onContextMenu={(event) => {
-                  event.preventDefault();
-                  if (!canActivateSlot(view, index)) return;
-                  setItemMenu({
-                    anchor: event.currentTarget,
-                    token: view.token,
-                    slot: index,
-                    request: found?.request,
-                    point: { x: event.clientX, y: event.clientY },
-                  });
-                }}
-                onKeyDown={(event) => {
-                  if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10'))
-                    return;
-                  event.preventDefault();
-                  if (event.nativeEvent.isComposing || !canActivateSlot(view, index)) return;
-                  setItemMenu({
-                    anchor: event.currentTarget,
-                    token: view.token,
-                    slot: index,
-                    request: found?.request,
-                  });
+                  updateSearch(view.token, '');
+                  searchField.current?.focus();
                 }}
               >
-                <kbd>{index + 1}</kbd>
-                {item.thumbnail ? (
-                  <img src={item.thumbnail} alt="" />
-                ) : (
-                  <Icon name={item.kind === 'files' ? 'file' : item.kind} size={17} />
-                )}
-                <span>
-                  {item.kind === 'files'
-                    ? t('0_file_references', { 0: item.fileCount ?? 0 })
-                    : item.kind === 'image'
-                      ? t('image')
-                      : item.text}
-                </span>
-                {item.originalPosition !== null && (
-                  <span
-                    className="original-position"
-                    title={t('original_item_number', { 0: item.originalPosition })}
-                    aria-label={t('original_item_number', { 0: item.originalPosition })}
-                  >
-                    #{item.originalPosition}
-                  </span>
-                )}
+                <Icon name="close" size={12} />
               </button>
-            </li>
-          ))}
+            )}
+            <span className="quick-panel-esc-chip" aria-hidden="true">
+              Esc
+            </span>
+          </div>
+        </div>
+      )}
+      {view && !feedbackOnly && (
+        <ol ref={list} className="quick-panel-list" aria-busy={loading || busy}>
+          {items.map((item, index) => {
+            const summary = quickPasteItemSummary(item, t);
+            const shortLabel = summary.slice(0, 32) || kindLabel(item.kind);
+            const sourceApp = item.manual
+              ? t('manually_created')
+              : item.sourceApp?.trim() || t('unknown_source');
+            const sourceHost = item.sourceHost?.trim() || t('unknown_host');
+            const time = formatQuickPasteTimestamp(item.capturedAt);
+            const hostTooltip = t('detail_source_host') + ' · ' + sourceHost;
+            const isMenuOpen = menu?.slot === index;
+            const rowAriaLabel = [
+              `${index + 1}.`,
+              summary || kindLabel(item.kind),
+              item.pinned ? t('pinned') : '',
+              sourceApp,
+              sourceHost,
+            ]
+              .filter(Boolean)
+              .join(' · ');
+            return (
+              <li key={index} className="quick-panel-item">
+                <article
+                  className={`quick-panel-card${item.pinned ? ' is-pinned' : ''}${isMenuOpen ? ' is-menu-open' : ''}`}
+                  data-kind={item.kind}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    if (!canActivateSlot(view, index)) return;
+                    const anchor =
+                      event.currentTarget.querySelector<HTMLButtonElement>(
+                        QUICK_PANEL_ROW_SELECTOR,
+                      );
+                    if (!anchor) return;
+                    setItemMenu({
+                      anchor,
+                      token: view.token,
+                      slot: index,
+                      request: found?.request,
+                      point: { x: event.clientX, y: event.clientY },
+                    });
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="quick-panel-card-select"
+                    data-quick-slot={index}
+                    aria-label={rowAriaLabel}
+                    aria-keyshortcuts={
+                      item.kind === 'image'
+                        ? pinByNumber
+                          ? `Shift+${index + 1} Shift+Enter`
+                          : 'Shift+Enter'
+                        : undefined
+                    }
+                    aria-haspopup="menu"
+                    aria-expanded={isMenuOpen}
+                    disabled={busy || !!result}
+                    onClick={() => {
+                      if (canActivateSlot(view, index)) {
+                        void act(view, () => selectQuickPaste(view.token, index, found?.request));
+                      }
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10'))
+                        return;
+                      event.preventDefault();
+                      if (event.nativeEvent.isComposing || !canActivateSlot(view, index)) return;
+                      setItemMenu({
+                        anchor: event.currentTarget,
+                        token: view.token,
+                        slot: index,
+                        request: found?.request,
+                      });
+                    }}
+                  />
+                  <div className="quick-panel-card-type" aria-hidden="true">
+                    <kbd className="quick-panel-kbd">{index + 1}</kbd>
+                    <span className="quick-panel-type-badge" data-kind={item.kind}>
+                      <Icon name={kindIcon(item.kind)} size={12} />
+                      <span className="quick-panel-type-label">{kindLabel(item.kind)}</span>
+                    </span>
+                    {item.pinned && (
+                      <span className="quick-panel-pin-indicator">
+                        <Icon name="pin" size={12} />
+                      </span>
+                    )}
+                    {item.originalPosition !== null && (
+                      <span
+                        className="quick-panel-origin"
+                        title={t('original_item_number', { 0: item.originalPosition })}
+                      >
+                        #{item.originalPosition}
+                      </span>
+                    )}
+                  </div>
+                  <div className="quick-panel-card-main" aria-hidden="true">
+                    {item.kind === 'image' ? (
+                      <div className="quick-panel-media">
+                        {item.thumbnail ? (
+                          <img className="quick-panel-thumb" src={item.thumbnail} alt="" />
+                        ) : (
+                          <span className="quick-panel-thumb quick-panel-thumb--placeholder">
+                            <Icon name="image" size={15} />
+                          </span>
+                        )}
+                        <div className="quick-panel-media-copy">
+                          <span className="quick-panel-media-title">{summary}</span>
+                        </div>
+                      </div>
+                    ) : item.kind === 'files' ? (
+                      <div className="quick-panel-media">
+                        <span className="quick-panel-file-box">
+                          <Icon name="file" size={15} />
+                        </span>
+                        <div className="quick-panel-media-copy">
+                          <span className="quick-panel-media-title">{summary}</span>
+                          {item.text.trim() && (
+                            <span className="quick-panel-media-sub">{item.text}</span>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="quick-panel-text">{summary}</div>
+                    )}
+                  </div>
+                  <div className="quick-panel-card-meta">
+                    <div className="quick-panel-meta-primary">
+                      <span className="quick-panel-source-app" title={sourceApp}>
+                        {sourceApp}
+                      </span>
+                      {time.label && (
+                        <>
+                          <span className="quick-panel-meta-dot" aria-hidden="true">
+                            ·
+                          </span>
+                          <span className="quick-panel-time" title={time.full}>
+                            {time.label}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <div className="quick-panel-meta-sub" title={hostTooltip}>
+                      <span className="quick-panel-host-icon" aria-hidden="true">
+                        <Icon name="monitor" size={11} />
+                      </span>
+                      <span className="sr-only">{hostTooltip}</span>
+                      <span className="quick-panel-host-name" aria-hidden="true">
+                        {sourceHost}
+                      </span>
+                    </div>
+                  </div>
+                  <ClipRowActions
+                    pinned={item.pinned}
+                    expanded={isMenuOpen}
+                    label={t('more_actions_0', { 0: shortLabel })}
+                    disabled={busy || !!result}
+                    onCopy={() => {
+                      if (canActivateSlot(view, index)) {
+                        void act(view, () =>
+                          selectQuickPaste(view.token, index, found?.request, false),
+                        );
+                      }
+                    }}
+                    onPin={() => {
+                      if (canActivateSlot(view, index)) {
+                        void runMutation(
+                          view,
+                          () =>
+                            changeQuickPastePin(view.token, index, !item.pinned, found?.request),
+                          { restoreRow: index },
+                        );
+                      }
+                    }}
+                    onDelete={() => {
+                      if (canActivateSlot(view, index)) {
+                        void runMutation(
+                          view,
+                          () => trashQuickPasteItem(view.token, index, found?.request),
+                          { restoreRow: index },
+                        );
+                      }
+                    }}
+                    onMore={(anchor) => {
+                      if (!canActivateSlot(view, index)) return;
+                      setItemMenu((existing) =>
+                        existing?.token === view.token &&
+                        existing.slot === index &&
+                        existing.request === found?.request &&
+                        existing.anchor === anchor
+                          ? null
+                          : {
+                              anchor,
+                              token: view.token,
+                              slot: index,
+                              request: found?.request,
+                            },
+                      );
+                    }}
+                  />
+                </article>
+              </li>
+            );
+          })}
         </ol>
       )}
-      {view && menu && (
+      {view && menu && menuItem && (
         <ActionMenu anchor={menu.anchor} point={menu.point} onClose={() => setItemMenu(null)}>
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
+          <ClipMenuActions
+            pinned={menuItem.pinned}
+            disabled={busy || !!result || !!loading}
+            onCopy={() => {
               if (canActivateSlot(view, menu.slot)) {
-                void act(view, () => selectQuickPaste(menu.token, menu.slot, menu.request));
+                void act(view, () => selectQuickPaste(menu.token, menu.slot, menu.request, false));
               }
             }}
+            onPin={() => {
+              if (canActivateSlot(view, menu.slot)) {
+                void runMutation(
+                  view,
+                  () => changeQuickPastePin(menu.token, menu.slot, !menuItem.pinned, menu.request),
+                  { restoreRow: menu.slot },
+                );
+              }
+            }}
+            onDelete={() => {
+              if (canActivateSlot(view, menu.slot)) {
+                void runMutation(
+                  view,
+                  () => trashQuickPasteItem(menu.token, menu.slot, menu.request),
+                  { restoreRow: menu.slot },
+                );
+              }
+            }}
+            onDetail={() => openInMain('detail')}
+            onAi={view.aiEnabled && menuItem.kind !== 'files' ? () => openInMain('ai') : undefined}
           >
-            <Icon name="copy" size={15} />
-            {t(view.copyOnly ? 'copy' : 'paste')}
-          </button>
-          {items[menu.slot]?.kind === 'image' && (
+            <div className="menu-separator" />
+            {!view.copyOnly && (
+              <button
+                data-testid="paste-quick-item"
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  if (canActivateSlot(view, menu.slot)) {
+                    void act(view, () =>
+                      selectQuickPaste(menu.token, menu.slot, menu.request, true),
+                    );
+                  }
+                }}
+              >
+                <Icon name="arrow" size={15} />
+                {t('paste')}
+              </button>
+            )}
+            {menuItem.kind !== 'image' && (
+              <button
+                type="button"
+                data-testid="edit-clip"
+                role="menuitem"
+                onClick={() => openInMain('edit')}
+              >
+                <Icon name="text" size={15} />
+                {t('edit_record')}
+              </button>
+            )}
+            {menuItem.kind === 'image' && (
+              <button
+                data-testid="pin-image"
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  if (canActivateSlot(view, menu.slot)) {
+                    void act(view, () =>
+                      pinQuickPasteImage(menu.token, menu.slot, menu.request, true),
+                    ).then(() => setRestoreFocus({ token: menu.token, slot: menu.slot }));
+                  }
+                }}
+              >
+                <Icon name="pin" size={15} />
+                {t('pin_image_to_desktop')}
+              </button>
+            )}
             <button
               type="button"
               role="menuitem"
-              onClick={() => {
-                if (canActivateSlot(view, menu.slot)) {
-                  void act(view, () =>
-                    pinQuickPasteImage(menu.token, menu.slot, menu.request, true),
-                  ).then(() =>
-                    requestAnimationFrame(() => {
-                      if (current.current?.token === menu.token && document.hasFocus())
-                        menu.anchor.focus({ preventScroll: true });
-                    }),
-                  );
-                }
-              }}
+              data-testid="quick-main-actions"
+              onClick={() => openInMain('actions')}
             >
-              <Icon name="pin" size={15} />
-              {t('pin_image_to_desktop')}
+              <Icon name="more" size={15} />
+              {t('more_content_actions')}
             </button>
-          )}
+          </ClipMenuActions>
         </ActionMenu>
       )}
-      <div role="status" className="quick-paste-status">
+      <div
+        role="status"
+        className={`quick-panel-status${failure ? ' quick-panel-status--error' : ''}`}
+      >
         {result &&
           t(
             result.pasteRequested
@@ -803,16 +1162,18 @@ export function QuickPasteWindow() {
           t(query ? 'no_matching_records' : 'quick_paste_empty')}
       </div>
       {view && feedbackOnly && (
-        <button
-          className="secondary-button"
-          type="button"
-          onClick={() => void act(view, () => cancelQuickPaste(view.token))}
-        >
-          {t('dismiss_notification')}
-        </button>
+        <div className="quick-panel-feedback-actions">
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={() => void act(view, () => cancelQuickPaste(view.token))}
+          >
+            {t('dismiss_notification')}
+          </button>
+        </div>
       )}
       {view && !feedbackOnly && (
-        <footer className="quick-paste-footer">
+        <footer className="quick-panel-footer">
           <span>
             {t('quick_paste_open_main_0', {
               0:

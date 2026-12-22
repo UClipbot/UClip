@@ -244,6 +244,7 @@ pub struct HistoryQuery {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryItem {
+    pub source_host: Option<String>,
     pub manual: bool,
     pub source_app: Option<String>,
     pub note: Option<String>,
@@ -572,6 +573,11 @@ pub struct QuickPasteSettings {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickPasteItem {
+    pub manual: bool,
+    pub pinned: bool,
+    pub source_host: Option<String>,
+    pub source_app: Option<String>,
+    pub captured_at: String,
     pub kind: ClipKind,
     pub text: String,
     pub file_count: Option<u32>,
@@ -581,7 +587,25 @@ pub struct QuickPasteItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+pub struct QuickPasteOpen {
+    pub clip: ClipVersion,
+    pub intent: QuickPasteIntent,
+    pub position: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum QuickPasteIntent {
+    Edit,
+    Detail,
+    Ai,
+    Actions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
 pub struct QuickPasteSnapshot {
+    pub ai_enabled: bool,
     pub token: String,
     pub items: Vec<QuickPasteItem>,
     pub loading: bool,

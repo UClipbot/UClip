@@ -18,7 +18,8 @@ type Props = {
   onRangeChange?: (range: HistoryRange) => void;
   onVisibleImages?: (ids: readonly string[]) => void;
 };
-type Metrics = { top: number; height: number; columns: number };
+type RowLayout = 'stacked' | 'medium' | 'wide';
+type Metrics = { top: number; height: number; width: number; columns: number };
 type Anchor = { id: string; index: number; offset: number };
 type Snapshot = {
   reset: boolean;
@@ -29,10 +30,19 @@ type Snapshot = {
 
 const OVERSCAN_ROWS = 8;
 const MAX_SCROLL_HEIGHT = 8_000_000;
+const STACKED_BREAKPOINT = 520;
+const WIDE_BREAKPOINT = 690;
 
-function geometry(total: number, grid: boolean, { top, height, columns }: Metrics) {
-  const rowHeight = grid ? 208 : 56;
-  const gap = grid ? 8 : 0;
+function resolveRowLayout(width: number): RowLayout {
+  if (width > 0 && width < STACKED_BREAKPOINT) return 'stacked';
+  if (width >= WIDE_BREAKPOINT) return 'wide';
+  return 'medium';
+}
+
+function geometry(total: number, grid: boolean, { top, height, width, columns }: Metrics) {
+  const layoutMode = resolveRowLayout(width);
+  const rowHeight = grid ? 216 : layoutMode === 'stacked' ? 96 : 68;
+  const gap = grid ? 10 : 7;
   const stride = rowHeight + gap;
   const lanes = grid ? columns : 1;
   const rows = Math.ceil(total / lanes);
@@ -48,6 +58,7 @@ function geometry(total: number, grid: boolean, { top, height, columns }: Metric
   const lastRow = Math.min(rows, Math.ceil((logicalTop + Math.max(height, stride)) / stride));
   const firstRendered = Math.max(0, firstRow - OVERSCAN_ROWS);
   return {
+    layoutMode,
     rowHeight,
     gap,
     lanes,
@@ -64,7 +75,7 @@ function geometry(total: number, grid: boolean, { top, height, columns }: Metric
 }
 
 export class HistoryViewport extends Component<Props, Metrics, Snapshot> {
-  state: Metrics = { top: 0, height: 0, columns: 1 };
+  state: Metrics = { top: 0, height: 0, width: 0, columns: 1 };
   private node: HTMLDivElement | null = null;
   private observer: ResizeObserver | null = null;
   private hiddenTop: number | null = null;
@@ -79,12 +90,16 @@ export class HistoryViewport extends Component<Props, Metrics, Snapshot> {
       0,
       node.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom),
     );
+    const width = node.clientWidth;
     const top = node.scrollTop;
-    const columns = window.innerWidth <= 480 ? 1 : 2;
+    const columns = (width || window.innerWidth) <= STACKED_BREAKPOINT ? 1 : 2;
     this.setState((previous) =>
-      previous.top === top && previous.height === height && previous.columns === columns
+      previous.top === top &&
+      previous.height === height &&
+      previous.width === width &&
+      previous.columns === columns
         ? null
-        : { top, height, columns },
+        : { top, height, width, columns },
     );
   };
 
@@ -108,10 +123,11 @@ export class HistoryViewport extends Component<Props, Metrics, Snapshot> {
     const node = this.node;
     if (!node) return;
     const height = this.state.height || node.clientHeight;
+    const width = this.state.width || node.clientWidth;
     const { stride, lanes, ratio, logicalTop, rowHeight } = geometry(
       this.props.total,
       this.props.grid,
-      { ...this.state, top: node.scrollTop, height },
+      { ...this.state, top: node.scrollTop, height, width },
     );
     const start = Math.floor(index / lanes) * stride;
     if (start < logicalTop) node.scrollTop = start / ratio;
@@ -182,6 +198,11 @@ export class HistoryViewport extends Component<Props, Metrics, Snapshot> {
     const node = this.node;
     if (!node) return;
     const showing = previous.hidden && !this.props.hidden;
+    const reflow =
+      !snapshot.reset &&
+      !showing &&
+      !this.props.hidden &&
+      (metrics.width !== this.state.width || metrics.columns !== this.state.columns);
     if (snapshot.reset) {
       this.hiddenTop = null;
       this.reportedRange = { start: 0, end: 0 };
@@ -190,6 +211,16 @@ export class HistoryViewport extends Component<Props, Metrics, Snapshot> {
     else if (showing && this.hiddenTop !== null) {
       node.scrollTop = this.hiddenTop;
       this.hiddenTop = null;
+    } else if (reflow && node.clientHeight && metrics.top > 1) {
+      // Opening a rail may stack the cards or change the number of grid columns.
+      // Keep the same record in view even when its new row isn't mounted yet.
+      const before = geometry(previous.total, previous.grid, metrics);
+      const after = this.layout();
+      if (before.stride !== after.stride || before.lanes !== after.lanes) {
+        const offset = (before.logicalTop % before.stride) / before.stride;
+        const row = Math.floor(before.firstVisible / after.lanes);
+        node.scrollTop = ((row + offset) * after.stride) / after.ratio;
+      }
     } else if (
       snapshot.anchors.length &&
       metrics.top > 1 &&
@@ -214,7 +245,13 @@ export class HistoryViewport extends Component<Props, Metrics, Snapshot> {
       document.activeElement === document.body
     )
       node.focus({ preventScroll: true });
-    if (snapshot.reset || showing || previous.total !== this.props.total || snapshot.anchors.length)
+    if (
+      snapshot.reset ||
+      showing ||
+      reflow ||
+      previous.total !== this.props.total ||
+      snapshot.anchors.length
+    )
       this.measure();
     if (snapshot.reset && this.state.top !== node.scrollTop) return;
     this.report();
@@ -233,7 +270,8 @@ export class HistoryViewport extends Component<Props, Metrics, Snapshot> {
 
   render() {
     const { grid, pending, items, renderRow, children, total } = this.props;
-    const { start, end, scrollHeight, windowTop, rowHeight, gap, lanes } = this.layout();
+    const { layoutMode, start, end, scrollHeight, windowTop, rowHeight, gap, lanes } =
+      this.layout();
     const windowHeight = Math.ceil((end - start) / lanes) * (rowHeight + gap) - gap;
     // Keep the full-height spacer out of WebKit's overflow clipping layers.
     // Only the small row window needs a clip if scaled overscan crosses the end.
@@ -254,6 +292,7 @@ export class HistoryViewport extends Component<Props, Metrics, Snapshot> {
       <div
         ref={this.setRef}
         className={`history-scroll ${grid ? 'clip-grid' : ''}`}
+        data-layout={grid ? 'grid' : layoutMode}
         tabIndex={0}
         aria-label={t('history_list_arrow_keys_select_space_previews')}
         aria-busy={pending}

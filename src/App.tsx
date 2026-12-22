@@ -11,6 +11,7 @@ import {
   type FormEvent,
 } from 'react';
 import { PanelResizer } from './components/PanelResizer';
+import { AiPanelResizer } from './components/AiPanelResizer';
 import {
   collectionSidebarWidthBounds,
   resolveCollectionSidebarWidth,
@@ -24,8 +25,11 @@ import {
   quickPasteDigitSlot,
   takePendingQuickPasteEdit,
 } from './platform/quickPaste';
-import type { ClipVersion } from './generated/contracts';
+import type { ClipVersion, QuickPasteOpen } from './generated/contracts';
+import appIcon from '../assets/app-icon.svg';
 import { Icon } from './components/Icon';
+import { ClipMenuActions } from './components/ClipMenuActions';
+import { ClipRowActions } from './components/ClipRowActions';
 import { TransformModal } from './components/TransformModal';
 import { transformClient, hasTransformChoice, type TransformInput } from './platform/transforms';
 import { Modal } from './components/Modal';
@@ -139,7 +143,13 @@ import type {
 } from './generated/contracts';
 
 type Toast = { message: string; undo?: () => void; persistent?: boolean };
-type Menu = { anchor: HTMLElement; clipId?: string; collectionId?: string };
+type Menu = {
+  anchor: HTMLElement;
+  point?: { x: number; y: number };
+  clipId?: string;
+  collectionId?: string;
+};
+type RightPanelTab = 'detail' | 'ai';
 type AppView = View | `collection:${string}`;
 type AppModal =
   | 'settings'
@@ -176,14 +186,19 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const [historyType, setType] = useState<ClipType | 'all'>('all');
   const [searchQuery, setQuery] = useState('');
   const [searchOverride, setSearchOverride] = useState<boolean | null>(null);
+  const prevShowSearchDefault = useRef(appearance.showSearchByDefault);
   const searchVisible = searchOverride ?? appearance.showSearchByDefault;
   const filtersActive = historyView !== 'all' || historyType !== 'all';
   const searchToggleLabel = t(filtersActive ? 'toggle_search_filtered' : 'toggle_search');
   const [historyRegex, setRegex] = useState(false);
   const [oldest, setOldest] = useState(false);
   const [grid, setGrid] = useState(false);
+  const [isNarrow, setIsNarrow] = useState(() => matchMedia('(max-width: 880px)').matches);
+  const [compactAi, setCompactAi] = useState(() => matchMedia('(max-width: 479px)').matches);
   const [collectionsOpen, setCollectionsOpen] = useState(false);
   const [collectionWidth, setCollectionWidth] = useState<number | null>(null);
+  const [rightPanelOpen, setRightPanelOpen] = useState(false);
+  const [rightTab, setRightTab] = useState<RightPanelTab>('detail');
   const [selectedId, setSelectedId] = useState('note-1');
   const [selection, setSelection] = useState<{
     scope: string;
@@ -194,9 +209,17 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const currentSelectionScope = useRef('');
   const [batchBusy, setBatchBusy] = useState(false);
   const batchLock = useRef(false);
-  const [preview, setPreview] = useState<{ id: string; focus: HTMLElement | null } | null>(null);
+  const [preview, setPreview] = useState<{
+    id: string;
+    focus: HTMLElement | null;
+    focusPanel?: boolean;
+  } | null>(null);
   const [menu, setMenu] = useState<Menu | null>(null);
   const [modal, setModal] = useState<AppModal | null>(null);
+  const rightPanelOpenRef = useRef(rightPanelOpen);
+  rightPanelOpenRef.current = rightPanelOpen;
+  const rightTabRef = useRef(rightTab);
+  rightTabRef.current = rightTab;
   const previewRef = useRef(preview);
   previewRef.current = preview;
   const menuRef = useRef(menu);
@@ -209,6 +232,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const aiOpenRef = useRef(aiOpen);
   aiOpenRef.current = aiOpen;
   const aiPanelRef = useRef<HTMLElement>(null);
+  const detailPanelRef = useRef<HTMLElement>(null);
+  const detailOpenTimerRef = useRef<number | null>(null);
   const [aiPreview, setAiPreview] = useState<AiPreview | null>(null);
   const [attachmentRequest, setAttachmentRequest] = useState<AttachedClip[] | null>(null);
   const [settingsPage, setSettingsPage] = useState(() => {
@@ -264,13 +289,40 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const { settings: aiSettings, refresh: refreshAiSettings } = useAiSettings(
     appearance.native && !settingsWindow,
   );
-  const aiVisible = aiOpen && !!aiSettings?.enabled;
+  const aiVisible = rightPanelOpen && aiOpen && !!aiSettings?.enabled;
+  const aiTabActive = aiVisible && rightTab === 'ai';
+  const detailTabActive = rightPanelOpen && rightTab === 'detail';
+  useEffect(() => {
+    const media = matchMedia('(max-width: 880px)');
+    const compact = matchMedia('(max-width: 479px)');
+    const update = () => {
+      setCompactAi(compact.matches);
+      setIsNarrow(media.matches);
+      if (media.matches && rightPanelOpenRef.current) setCollectionsOpen(false);
+    };
+    update();
+    media.addEventListener('change', update);
+    compact.addEventListener('change', update);
+    return () => {
+      media.removeEventListener('change', update);
+      compact.removeEventListener('change', update);
+    };
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (detailOpenTimerRef.current !== null) {
+        window.clearTimeout(detailOpenTimerRef.current);
+        detailOpenTimerRef.current = null;
+      }
+    };
+  }, []);
   useEffect(() => {
     if (!appearance.native || settingsWindow) return;
     void aiClient.setPanelOpen(aiVisible).catch(() => {});
   }, [aiVisible, appearance.native, settingsWindow]);
   const aiHistory = aiVisible && aiPreview?.kind === 'history' ? aiPreview : undefined;
   const aiTrashActive = !!aiHistory?.trash;
+  const hideSearchForAi = aiTabActive || !!aiHistory;
   const aiSearch = !aiTrashActive ? aiHistory : undefined;
   // An AI search is a separate local view, even if it was opened from Trash or a collection.
   const view = aiSearch ? 'all' : historyView;
@@ -298,7 +350,14 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   );
   const desktop = useDesktop(
     appearance.native,
-    !!(modal || menu || preview || remoteFileBusy || pluginCopyPreview || pluginCopyBanner?.busy),
+    !!(
+      modal ||
+      menu ||
+      detailTabActive ||
+      remoteFileBusy ||
+      pluginCopyPreview ||
+      pluginCopyBanner?.busy
+    ),
     !settingsWindow,
   );
   const viMode = appearance.native && !settingsWindow && !!desktop.status?.keyboard.viMode;
@@ -377,6 +436,10 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const wasHiddenRef = useRef(false);
   const nativeCollectionId =
     appearance.native && view.startsWith('collection:') ? view.slice(11) : null;
+  const requestedDetailId =
+    detailTabActive && (!appearance.native || view !== 'trash')
+      ? (preview?.id ?? (selectedId || undefined))
+      : undefined;
   const live = useHistory(
     appearance.native,
     query,
@@ -385,7 +448,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     view === 'pinned',
     nativeCollectionId,
     view === 'trash',
-    preview?.id,
+    requestedDetailId,
     settingsWindow,
     aiSearch,
   );
@@ -547,6 +610,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         : withoutCurrent
       : [entry];
     replaceSelection(entries.sort((a, b) => a.index - b.index));
+    if (!toggle && rightPanelOpenRef.current && rightTabRef.current === 'detail') {
+      setPreview({ id, focus: null, focusPanel: false });
+    }
   }
   function clearSelection() {
     if (batchLock.current) return;
@@ -714,23 +780,32 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       setBatchBusy(false);
     }
   }
-  const previewBase = preview && result.items.find((clip) => clip.id === preview.id);
+  const previewCandidate = detailTabActive
+    ? ((preview && result.items.find((clip) => clip.id === preview.id)) ?? selected)
+    : undefined;
+  const previewDeletedUnavailable = !!(
+    appearance.native &&
+    previewCandidate &&
+    previewCandidate.deleted
+  );
   const previewClip =
-    previewBase && appearance.native
+    previewCandidate && appearance.native && !previewCandidate.deleted
       ? {
-          ...previewBase,
+          ...previewCandidate,
           content:
-            live.detail?.id === previewBase.id ? live.detail.text : t('loading_full_content'),
+            live.detail?.id === previewCandidate.id ? live.detail.text : t('loading_full_content'),
           image:
-            live.detail?.id === previewBase.id
+            live.detail?.id === previewCandidate.id
               ? (live.detail.imageDataUrl ?? undefined)
               : undefined,
         }
-      : previewBase;
-  const sidebarVisible =
-    appearance.native && !settingsWindow && collectionsOpen && !previewClip && !aiVisible;
+      : previewCandidate;
+  const sidebarVisible = !settingsWindow && collectionsOpen;
+  // A docked conversation keeps search results and deletion confirmations reachable.
+  const narrowOverlayOpen =
+    isNarrow && (sidebarVisible || (rightPanelOpen && (!aiTabActive || compactAi)));
   const collectionCounts = useCollectionCounts(
-    sidebarVisible && live.collections.length > 0,
+    appearance.native && sidebarVisible && live.collections.length > 0,
     live.status?.historyRevision,
   );
   const scopeOptions: {
@@ -769,7 +844,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     ? live.collections.find((collection) => collection.id === menu.collectionId)
     : undefined;
   const { panel: remoteFile, deleteConfirmation: remoteFileDelete } = useRemoteFileTransfer(
-    previewClip || (selectedClips.length <= 1 ? menuClip : undefined),
+    (selectedClips.length <= 1 ? menuClip : undefined) ?? previewClip,
     setToast,
     setRemoteFileBusy,
     () => openModal('delete-remote-file'),
@@ -980,28 +1055,103 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       setToast({ message: safeError(error).message });
     }
   }
-  function openPreview(clip: Clip) {
-    if (!ready || batchLock.current || (appearance.native && clip.deleted)) return;
-    setSelectedId(clip.id);
-    setPreview({ id: clip.id, focus: menu?.anchor ?? (document.activeElement as HTMLElement) });
+  function cancelPendingDetailOpen() {
+    if (detailOpenTimerRef.current !== null) {
+      window.clearTimeout(detailOpenTimerRef.current);
+      detailOpenTimerRef.current = null;
+    }
   }
-  function closePreview() {
-    const previous = preview?.focus;
-    setPreview(null);
-    requestAnimationFrame(() => {
-      (previous?.getClientRects().length ? previous : list.current)?.focus({
-        preventScroll: true,
-      });
+  function toggleLeftSidebar() {
+    clearViPrefix();
+    clearPendingTarget();
+    cancelPendingDetailOpen();
+    const next = !collectionsOpen;
+    if (next && isNarrow && rightPanelOpenRef.current) closeRightPanel();
+    setCollectionsOpen(next);
+  }
+  function openPreview(clip: Clip, { focusPanel = true }: { focusPanel?: boolean } = {}) {
+    if (!ready || batchLock.current) return;
+    cancelPendingDetailOpen();
+    setSelectedId(clip.id);
+    if (isNarrow) setCollectionsOpen(false);
+    setRightTab('detail');
+    setRightPanelOpen(true);
+    setPreview({
+      id: clip.id,
+      focus: menu?.anchor ?? (document.activeElement as HTMLElement),
+      focusPanel,
     });
   }
-  function openMenu(anchor: HTMLElement, clip?: Clip) {
+  function closePreview() {
+    cancelPendingDetailOpen();
+    const previous = preview?.focus;
+    const hadDetailFocus =
+      document.activeElement instanceof Node &&
+      !!detailPanelRef.current?.contains(document.activeElement);
+    setPreview(null);
+    if (aiOpenRef.current) {
+      closeAi();
+      return;
+    }
+    setRightPanelOpen(false);
+    if (isNarrow || hadDetailFocus || preview?.focusPanel) {
+      requestAnimationFrame(() => {
+        (previous?.getClientRects().length ? previous : list.current)?.focus({
+          preventScroll: true,
+        });
+      });
+    }
+  }
+  function closeRightPanel() {
+    cancelPendingDetailOpen();
+    if (aiOpenRef.current) {
+      closeAi();
+      return;
+    }
+    closePreview();
+  }
+  function toggleRightPanel() {
+    clearViPrefix();
+    clearPendingTarget();
+    cancelPendingDetailOpen();
+    if (rightPanelOpenRef.current) {
+      closeRightPanel();
+      return;
+    }
+    if (isNarrow) setCollectionsOpen(false);
+    setRightTab('detail');
+    setRightPanelOpen(true);
+    if (selected) {
+      setPreview({ id: selected.id, focus: list.current, focusPanel: false });
+    }
+  }
+  function switchRightTab(tab: RightPanelTab) {
+    clearViPrefix();
+    clearPendingTarget();
+    if (tab === 'ai') {
+      if (!aiSettings?.enabled) return;
+      if (isNarrow) setCollectionsOpen(false);
+      setRightTab('ai');
+      setRightPanelOpen(true);
+      aiOpenRef.current = true;
+      setAiOpen(true);
+      return;
+    }
+    setRightTab('detail');
+    setRightPanelOpen(true);
+    if (selected && (!preview || preview.id !== selected.id)) {
+      setPreview({ id: selected.id, focus: null, focusPanel: false });
+    }
+  }
+  function openMenu(anchor: HTMLElement, clip?: Clip, point?: { x: number; y: number }) {
+    cancelPendingDetailOpen();
     if (clip && !ready) return;
-    if (menu?.anchor === anchor) {
+    if (!point && menu?.anchor === anchor) {
       setMenu(null);
       return;
     }
     if (clip && !selectedClips.some((item) => item.id === clip.id)) selectClip(clip.id);
-    setMenu({ anchor, clipId: clip?.id });
+    setMenu({ anchor, point, clipId: clip?.id });
   }
   function menuAction(action: () => void) {
     setMenu(null);
@@ -1683,15 +1833,20 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       return;
     }
     setAttachmentRequest(menuAiAttachment.clips);
-    if (!aiOpenRef.current) toggleAi();
+    if (!aiOpenRef.current || rightTabRef.current !== 'ai' || !rightPanelOpenRef.current) {
+      switchRightTab('ai');
+    }
   }
   function closeAi() {
     clearViPrefix();
     clearPendingTarget();
+    cancelPendingDetailOpen();
     aiOpenRef.current = false;
     setAiOpen(false);
+    setRightPanelOpen(false);
+    setRightTab('detail');
     setAttachmentRequest(null);
-    if (aiSearch) setPreview(null);
+    setPreview(null);
     setAiPreview(null);
     requestAnimationFrame(() => {
       if (searchVisible && !viMode) search.current?.focus({ preventScroll: true });
@@ -1699,25 +1854,25 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     });
   }
   function toggleAi() {
+    if (!aiSettings?.enabled) return;
     clearViPrefix();
     clearPendingTarget();
-    if (aiOpenRef.current) {
+    cancelPendingDetailOpen();
+    if (rightPanelOpenRef.current && rightTabRef.current === 'ai' && aiOpenRef.current) {
       closeAi();
       return;
     }
-    setPreview(null);
+    if (isNarrow) setCollectionsOpen(false);
     setMenu(null);
+    setRightTab('ai');
+    setRightPanelOpen(true);
     aiOpenRef.current = true;
     setAiOpen(true);
   }
   function switchFromAiToSearch() {
     clearViPrefix();
     clearPendingTarget();
-    setPreview(null);
-    aiOpenRef.current = false;
-    setAiOpen(false);
-    setAttachmentRequest(null);
-    setAiPreview(null);
+    if (aiOpenRef.current) closeAi();
     if (searchVisible) {
       requestAnimationFrame(() => search.current?.focus({ preventScroll: true }));
       return;
@@ -1750,13 +1905,16 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     }
   }
   function toggleSearch() {
-    if (aiOpenRef.current) {
+    if (hideSearchForAi) {
       switchFromAiToSearch();
       return;
     }
     clearViPrefix();
     clearPendingTarget();
-    setPreview(null);
+    if (isNarrow && !searchVisible) {
+      setCollectionsOpen(false);
+      if (rightPanelOpenRef.current) closeRightPanel();
+    }
     if (searchVisible) {
       explicitSearchFocusRef.current = false;
       setQuery('');
@@ -1766,13 +1924,12 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     setSearchOverride(!searchVisible);
   }
   function openOrFocusSearch() {
-    if (aiOpenRef.current) {
+    if (hideSearchForAi) {
       switchFromAiToSearch();
       return;
     }
     clearViPrefix();
     clearPendingTarget();
-    setPreview(null);
     if (searchVisible) {
       search.current?.focus({ preventScroll: true });
       return;
@@ -1782,16 +1939,19 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   }
 
   useEffect(() => {
-    setSearchOverride(null);
+    if (prevShowSearchDefault.current !== appearance.showSearchByDefault) {
+      prevShowSearchDefault.current = appearance.showSearchByDefault;
+      setSearchOverride(null);
+    }
   }, [appearance.showSearchByDefault]);
   useEffect(() => {
     if (!searchVisible) setQuery('');
     if (
       settingsWindow ||
       modalRef.current ||
-      previewRef.current ||
       menuRef.current ||
-      aiOpenRef.current
+      (isNarrow && (rightPanelOpenRef.current || collectionsOpen)) ||
+      (aiOpenRef.current && rightTabRef.current === 'ai' && !explicitSearchFocusRef.current)
     )
       return;
     if (searchVisible) {
@@ -1812,15 +1972,87 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     }
     list.current?.focus({ preventScroll: true });
   }, [searchVisible, settingsWindow, desktopReady, viMode]);
-  const openQuickPasteEditor = useEffectEvent((clip: ClipVersion) => {
-    if (modalRef.current) {
+  const [pendingQuick, setPendingQuick] = useState<QuickPasteOpen | null>(null);
+  const onQuickRequest = useEffectEvent((request: QuickPasteOpen) => {
+    if (modalRef.current || batchLock.current) {
       setToast({ message: t('quick_paste_unavailable') });
       return;
     }
+    cancelPendingDetailOpen();
+    clearPendingTarget();
+    setMenu(null);
     setPreview(null);
-    setEditingClip(clip);
-    openModal('edit');
-    modalFocus.current = list.current;
+    setPendingQuick(null);
+    if (request.intent === 'edit') {
+      setEditingClip(request.clip);
+      openModal('edit');
+      modalFocus.current = list.current;
+      return;
+    }
+    clearFilters();
+    setAiPreview(null);
+    setCollectionsOpen(false);
+    clearSelection();
+    if (request.intent === 'actions' && isNarrow && rightPanelOpenRef.current) closeRightPanel();
+    setPendingQuick(request);
+  });
+  // A slot's order can differ from the main list, particularly after searching.
+  // Never dispatch an action solely by position or on a replacement revision.
+  useEffect(() => {
+    if (!pendingQuick) return;
+    const { clip, intent, position } = pendingQuick;
+    const fail = () => {
+      setPendingQuick(null);
+      setToast({ message: t('quick_paste_unavailable') });
+    };
+    if (
+      modal ||
+      menu ||
+      result.error ||
+      live.moreError ||
+      position === null ||
+      view !== 'all' ||
+      type !== 'all' ||
+      query ||
+      batchBusy
+    ) {
+      fail();
+      return;
+    }
+    if (!ready || result.pending) return;
+    const index = positions.get(clip.id) ?? position;
+    if (index >= total) {
+      fail();
+      return;
+    }
+    const target = itemsByPosition.get(index);
+    if (target && (target.id !== clip.id || target.revision !== clip.expectedRevision)) {
+      fail();
+      return;
+    }
+    viewport.current?.scrollToIndex(index);
+    if (!target) return;
+    setPendingQuick(null);
+    selectClip(target.id);
+    if (intent === 'detail') {
+      openPreview(target);
+    } else if (intent === 'ai') {
+      const attachment = evaluateAttachableClips([target], 'all', true);
+      if (!aiSettings?.enabled || !attachment.ok) {
+        fail();
+        return;
+      }
+      setAttachmentRequest(attachment.clips);
+      switchRightTab('ai');
+    } else if (intent === 'actions') {
+      requestAnimationFrame(() => {
+        const trigger = findRowMain(index, target.id)
+          ?.closest('.clip-row')
+          ?.querySelector<HTMLElement>('.row-more');
+        if (trigger && !modalRef.current) openMenu(trigger, target);
+        else fail();
+      });
+    }
   });
   useEffect(() => {
     if (!appearance.native || settingsWindow) return;
@@ -1830,9 +2062,11 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       void takePendingQuickPasteEdit().then(
         (pending) => {
           if (disposed || !pending) return;
-          openQuickPasteEditor(pending);
+          onQuickRequest(pending);
         },
-        () => {},
+        () => {
+          if (!disposed) setToast({ message: t('quick_paste_unavailable') });
+        },
       );
     };
     void onQuickPasteEditRequested(consumePendingEdit).then(
@@ -1941,7 +2175,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       blocked: !!(
         modal ||
         menu ||
-        preview ||
+        narrowOverlayOpen ||
         aiTrashActive ||
         settingsWindow ||
         live.mutating ||
@@ -1963,6 +2197,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     clearPendingTarget();
     if (!hasExpectedFocus) return;
     setSelectedId(resolution.clip.id);
+    if (rightPanelOpenRef.current && rightTabRef.current === 'detail') {
+      setPreview({ id: resolution.clip.id, focus: null, focusPanel: false });
+    }
     anchorIndex.current = resolution.index;
     replaceSelection([{ clip: resolution.clip, index: resolution.index }]);
     viewport.current?.scrollToIndex(resolution.index);
@@ -1975,7 +2212,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     ready,
     modal,
     menu,
-    preview,
+    narrowOverlayOpen,
     aiTrashActive,
     settingsWindow,
     live.mutating,
@@ -1992,7 +2229,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       live.moreError ||
       modal ||
       menu ||
-      preview ||
+      narrowOverlayOpen ||
       aiTrashActive ||
       settingsWindow ||
       (document.activeElement !== list.current && document.activeElement !== document.body)
@@ -2023,7 +2260,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       wanted.scope !== selectionScope ||
       modal ||
       menu ||
-      preview ||
+      narrowOverlayOpen ||
       aiTrashActive ||
       settingsWindow
     ) {
@@ -2047,7 +2284,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     return () => clearTimeout(timer);
   }, [toast]);
   useEffect(() => {
-    if (preview && !previewClip && !result.pending) closePreview();
+    if (preview && !result.items.some((clip) => clip.id === preview.id) && !result.pending) {
+      setPreview(null);
+    }
     if ((menu?.clipId && (!ready || !menuClip)) || (menu?.collectionId && !menuCollection))
       setMenu(null);
   });
@@ -2082,6 +2321,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         );
       const target = event.target;
       const inAiPanel = target instanceof Node && !!aiPanelRef.current?.contains(target);
+      const inDetailPanel = target instanceof Node && !!detailPanelRef.current?.contains(target);
       const inAiEditable =
         inAiPanel &&
         (target instanceof HTMLTextAreaElement ||
@@ -2128,12 +2368,18 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         }
         clearViPrefix();
         clearPendingTarget();
-        if (preview) {
+        if (inDetailPanel) {
           event.preventDefault();
-          closePreview();
-        } else if (aiOpenRef.current && (inAiPanel || aiTrashActive)) {
+          closeRightPanel();
+        } else if (aiVisible && (inAiPanel || aiTrashActive)) {
           event.preventDefault();
           closeAi();
+        } else if (isNarrow && sidebarVisible) {
+          event.preventDefault();
+          setCollectionsOpen(false);
+        } else if (isNarrow && rightPanelOpenRef.current) {
+          event.preventDefault();
+          closeRightPanel();
         } else if (
           viMode &&
           event.target === search.current &&
@@ -2152,9 +2398,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         ) {
           event.preventDefault();
           clearSelection();
-        } else if (aiOpenRef.current) {
+        } else if (rightPanelOpenRef.current) {
           event.preventDefault();
-          closeAi();
+          closeRightPanel();
         } else if (searchVisible) {
           event.preventDefault();
           toggleSearch();
@@ -2167,7 +2413,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       const inList = isViHistoryFocusTarget(target, list.current);
       const mappedAction =
         historyKeymap &&
-        !preview &&
+        !inDetailPanel &&
+        !narrowOverlayOpen &&
         inList &&
         !event.ctrlKey &&
         !event.metaKey &&
@@ -2184,7 +2431,13 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         if (!event.repeat) toggleSearch();
         return;
       }
-      if (inAiPanel || preview || aiTrashActive || !(target instanceof HTMLElement)) {
+      if (
+        inAiPanel ||
+        inDetailPanel ||
+        narrowOverlayOpen ||
+        aiTrashActive ||
+        !(target instanceof HTMLElement)
+      ) {
         clearViPrefix();
         return;
       }
@@ -2535,9 +2788,27 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               ? t('capturing_click_to_pause')
               : t('paused_click_to_capture_future_copies');
 
+  const captureShortLabel = !appearance.native
+    ? t('browser_preview_badge')
+    : !live.status
+      ? t('connecting_to_capture_service')
+      : live.mutating
+        ? t('saving')
+        : !live.status.available
+          ? t('capture_service_unavailable')
+          : live.status.policy.enabled
+            ? t('monitoring_on')
+            : t('monitoring_off');
+
+  const currentViewLabel = aiSearch
+    ? t('ai_local_results')
+    : currentCollection
+      ? currentCollection.name
+      : t(viewTitles[view as View] ?? 'all_history');
+
   const searchBox = (
     <div className={`search-box ${result.error ? 'has-error' : ''}`}>
-      <Icon name="search" size={18} />
+      <Icon name="search" size={16} />
       <label className="sr-only" htmlFor="history-search">
         {t('search_history')}
       </label>
@@ -2552,7 +2823,22 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         aria-invalid={!!result.error}
         aria-describedby={result.error ? 'search-error' : undefined}
       />
+      {query && (
+        <button
+          type="button"
+          className="search-clear-btn"
+          aria-label={t('clear_search')}
+          title={t('clear_search')}
+          onClick={() => {
+            setQuery('');
+            search.current?.focus({ preventScroll: true });
+          }}
+        >
+          <Icon name="close" size={12} />
+        </button>
+      )}
       <button
+        type="button"
         className={`regex-toggle ${regex ? 'active' : ''}`}
         aria-label={t('regular_expression_search')}
         aria-pressed={regex}
@@ -2569,28 +2855,187 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     onToggleMaximized: () => void windowAction(desktop.toggleMaximized),
   };
 
+  // With custom decorations the toolbar lives outside the main content.
+  const contentGuard = {
+    inert: modal || settingsWindow ? true : undefined,
+    onPointerDownCapture: cancelPendingDetailOpen,
+    onKeyDownCapture: cancelPendingDetailOpen,
+  };
+  const toolbar = (
+    <header
+      className={customChrome ? 'uc-header' : 'uc-header uc-header--standalone'}
+      {...(customChrome ? contentGuard : undefined)}
+    >
+      {!appearance.native && (
+        <div className="uc-brand">
+          <img
+            className="window-titlebar-icon"
+            src={appIcon}
+            width={20}
+            height={20}
+            alt=""
+            draggable={false}
+          />
+          <span className="uc-brand-name">UClip</span>
+        </div>
+      )}
+      <div className="uc-header-left-tools">
+        <button
+          type="button"
+          className={`uc-capture-btn ${live.status?.policy.enabled && live.status.available ? 'active' : ''} ${live.status && !live.status.available ? 'unavailable' : ''}`}
+          disabled={
+            !appearance.native ||
+            !live.status ||
+            live.mutating ||
+            (!waylandClipboardRestricted && !live.status.available && !live.status.policy.enabled)
+          }
+          aria-pressed={appearance.native ? !!live.status?.policy.enabled : undefined}
+          aria-label={`${live.savingDeletions ? t('saving_history_changes') : showSearchProgress ? t('searching_2') : t('0_records', { 0: recordCount })} · ${captureLabel}`}
+          title={captureLabel}
+          onClick={() => void saveCapture(!live.status?.policy.enabled)}
+        >
+          <span className="uc-pulse-dot" aria-hidden="true" />
+          <span className="uc-capture-label">{captureShortLabel}</span>
+        </button>
+        <button
+          type="button"
+          className="uc-icon-btn"
+          aria-label={t('collections_sidebar')}
+          title={t('collections_sidebar')}
+          aria-expanded={sidebarVisible}
+          aria-controls={sidebarVisible ? 'collection-sidebar' : undefined}
+          onClick={toggleLeftSidebar}
+        >
+          <Icon name="panel-left" size={15} />
+        </button>
+      </div>
+      {customChrome && <div className="window-titlebar-spacer" title={t('drag_window')} />}
+      <div className="uc-header-controls">
+        <div className="uc-header-group">
+          <button
+            type="button"
+            className={`uc-icon-btn search-toggle ${filtersActive || (hideSearchForAi && searchVisible && !!searchQuery) ? 'has-filters' : ''}`}
+            aria-label={searchToggleLabel}
+            aria-controls="history-search-panel"
+            aria-expanded={searchVisible && !hideSearchForAi}
+            title={`${searchToggleLabel} (${formatKey(activeKeys.search, modifier)})`}
+            onClick={toggleSearch}
+          >
+            <Icon name="search" size={15} />
+          </button>
+          {aiSettings?.enabled && (
+            <button
+              type="button"
+              className={`uc-icon-btn uc-ai-entry-btn ai-toggle ${aiTabActive ? 'is-active' : ''}`}
+              data-testid="footer-ai"
+              aria-label={t('ai_toggle')}
+              aria-controls="right-inspector-panel"
+              aria-expanded={aiTabActive}
+              title={t('ai_assistant')}
+              onClick={toggleAi}
+            >
+              <Icon name="sparkles" size={14} />
+              <span>AI</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className={`uc-icon-btn ${detailTabActive ? 'is-active' : ''}`}
+            aria-label={t('toggle_inspector_panel')}
+            title={t('inspector_panel')}
+            aria-controls="right-inspector-panel"
+            aria-expanded={rightPanelOpen}
+            onClick={toggleRightPanel}
+          >
+            <Icon name="panel-right" size={15} />
+          </button>
+        </div>
+
+        <span className="uc-header-sep" aria-hidden="true" />
+
+        <div className="uc-header-group">
+          <button
+            type="button"
+            className="uc-icon-btn"
+            aria-label={appearance.dark ? t('switch_to_light_theme') : t('switch_to_dark_theme')}
+            title={appearance.dark ? t('switch_to_light_theme') : t('switch_to_dark_theme')}
+            disabled={
+              appearance.loading || appearance.saving || (appearance.native && !appearance.snapshot)
+            }
+            onClick={() => void chooseTheme(appearance.dark ? 'light' : 'dark')}
+          >
+            <Icon name={appearance.dark ? 'moon' : 'sun'} size={15} />
+          </button>
+          {appearance.native && (
+            <button
+              type="button"
+              className="uc-icon-btn uc-pin-window-btn"
+              aria-label={t('keep_window_visible')}
+              title={
+                waylandWindowFixed
+                  ? t('wayland_window_behavior_fixed')
+                  : desktop.status?.preferences.autoHide
+                    ? t('hide_on_blur_click_to_keep_visible')
+                    : t('window_fixed_click_to_hide_on_blur')
+              }
+              aria-pressed={keepWindowVisible}
+              disabled={!desktop.status || desktop.busy || waylandWindowFixed}
+              onClick={() => void saveDesktop({ autoHide: !desktop.status?.preferences.autoHide })}
+            >
+              <Icon name="pin" size={15} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="uc-icon-btn"
+            aria-label={t('settings')}
+            title={t('settings_0', { 0: formatKey(activeKeys.settings, modifier) })}
+            data-testid="footer-settings"
+            onClick={() => openModal('settings')}
+          >
+            <Icon name="settings" size={15} />
+          </button>
+          <button
+            type="button"
+            className="uc-icon-btn app-more"
+            aria-label={t('more_options')}
+            title={t('more_options')}
+            aria-haspopup="menu"
+            aria-expanded={!!menu && !menu.clipId && !menu.collectionId}
+            onClick={(event) => openMenu(event.currentTarget)}
+          >
+            <Icon name="more" size={15} />
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+
   return (
     <>
       {customChrome && (
-        <WindowTitlebar {...titlebar} onClose={() => void windowAction(desktop.close)} />
+        <WindowTitlebar {...titlebar} onClose={() => void windowAction(desktop.close)}>
+          {toolbar}
+        </WindowTitlebar>
       )}
       {os === 'windows' && (
         <WindowResizeHandles os={os} onError={(message) => setToast({ message })} />
       )}
-      <div
-        className="app-shell"
-        hidden={settingsWindow}
-        inert={modal || settingsWindow ? true : undefined}
-        data-testid="app-ready"
-      >
-        <header className="topbar" id="history-search-panel" hidden={!searchVisible || aiOpen}>
+      <div className="app-shell" hidden={settingsWindow} {...contentGuard} data-testid="app-ready">
+        {!customChrome && toolbar}
+
+        <div
+          className="topbar uc-search-bar"
+          id="history-search-panel"
+          hidden={!searchVisible || hideSearchForAi}
+        >
           {searchBox}
-          {searchVisible && !aiOpen && (
+          {searchVisible && !hideSearchForAi && (
             <div className="filter-bar">
               <div className="scope-control">
                 <Icon
                   name={view === 'trash' ? 'trash' : view === 'pinned' ? 'pin' : 'history'}
-                  size={15}
+                  size={14}
                 />
                 <FilterMenu
                   label={t('history_scope')}
@@ -2616,9 +3061,19 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                 />
                 <Icon name="chevron" size={12} />
               </div>
+              <button
+                type="button"
+                className="uc-icon-btn uc-search-close-btn"
+                aria-label={t('close_search')}
+                title={t('close_search')}
+                onClick={toggleSearch}
+              >
+                <Icon name="close" size={14} />
+              </button>
             </div>
           )}
-        </header>
+        </div>
+
         {(statusError || waylandClipboardRestricted) && (
           <div className="service-error" role="alert" data-testid="service-error">
             <Icon name="info" size={16} />
@@ -2653,87 +3108,181 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
           </div>
         )}
         <main
-          className={`content-workspace ${sidebarVisible ? 'workspace-with-collections' : ''} ${aiVisible ? 'workspace-with-ai' : ''}`}
+          className={`content-workspace ${sidebarVisible ? 'workspace-with-collections' : ''} ${aiVisible ? 'workspace-with-ai' : ''} ${rightPanelOpen ? 'workspace-with-right' : ''}`}
+          data-left={sidebarVisible ? 'open' : 'closed'}
+          data-right={rightPanelOpen ? 'open' : 'closed'}
+          data-right-tab={rightTab}
+          data-overlay={narrowOverlayOpen || undefined}
         >
+          {narrowOverlayOpen && (
+            <div
+              className="uc-panel-scrim"
+              aria-hidden="true"
+              onClick={() => {
+                setCollectionsOpen(false);
+                if (rightPanelOpen) closeRightPanel();
+              }}
+            />
+          )}
           {sidebarVisible && (
             <nav
               id="collection-sidebar"
               aria-label={t('collections_sidebar')}
               className="collection-sidebar"
             >
-              <div className="collection-sidebar-heading">
-                <span>{t('collections')}</span>
+              <div className="uc-rail-top">
+                <span className="uc-rail-top-title">{t('navigation_and_filters')}</span>
                 <button
-                  className="icon-button collection-sidebar-action"
                   type="button"
-                  aria-label={t('new_collection')}
-                  title={t('new_collection')}
-                  disabled={live.mutating}
-                  onClick={() => openCollectionEditor(null)}
+                  className="uc-panel-close-btn"
+                  aria-label={t('close_sidebar')}
+                  title={t('close_sidebar')}
+                  onClick={() => setCollectionsOpen(false)}
                 >
-                  <Icon name="plus" size={16} />
+                  <Icon name="close" size={14} />
                 </button>
               </div>
-              <div className="collection-sidebar-items">
-                {scopeOptions.map(({ value, label, collection, count }) => (
-                  <div className="collection-sidebar-row" key={value}>
-                    <button
-                      className="collection-sidebar-link"
-                      type="button"
-                      aria-current={view === value ? 'page' : undefined}
-                      title={label}
-                      onClick={() => setView(value as AppView)}
-                    >
-                      <Icon
-                        name={
-                          value === 'all'
-                            ? 'history'
-                            : value === 'trash'
-                              ? 'trash'
-                              : value === 'pinned'
-                                ? 'pin'
-                                : 'folder'
-                        }
-                        size={15}
-                      />
-                      <span className="collection-sidebar-name">{label}</span>
-                      {collection && (
-                        <>
-                          <span className="collection-sidebar-count" aria-hidden="true">
-                            {count?.toLocaleString(getLocale()) ?? '…'}
-                          </span>
-                          {count !== undefined && (
-                            <span className="sr-only">{t('0_records', { 0: count })}</span>
-                          )}
-                        </>
-                      )}
-                    </button>
-                    {collection && (
-                      <button
-                        className="icon-button collection-sidebar-action"
-                        type="button"
-                        aria-label={t('collection_options_0', { 0: label })}
-                        title={t('collection_options_0', { 0: label })}
-                        aria-haspopup="menu"
-                        aria-expanded={menu?.collectionId === collection.id}
-                        disabled={live.mutating}
-                        onClick={(event) =>
-                          setMenu(
-                            menu?.anchor === event.currentTarget
-                              ? null
-                              : { anchor: event.currentTarget, collectionId: collection.id },
-                          )
-                        }
-                      >
-                        <Icon name="more" size={16} />
-                      </button>
-                    )}
-                  </div>
+              <div className="uc-rail-section">
+                {(['all', 'pinned', 'trash'] as const).map((viewId) => (
+                  <button
+                    key={viewId}
+                    className="collection-sidebar-link"
+                    type="button"
+                    aria-current={view === viewId ? 'page' : undefined}
+                    onClick={() => {
+                      setView(viewId);
+                      if (isNarrow) setCollectionsOpen(false);
+                    }}
+                  >
+                    <Icon
+                      name={viewId === 'all' ? 'history' : viewId === 'trash' ? 'trash' : 'pin'}
+                      size={15}
+                    />
+                    <span className="collection-sidebar-name">{t(viewTitles[viewId])}</span>
+                  </button>
                 ))}
+              </div>
+              <div className="uc-rail-section">
+                <div className="collection-sidebar-heading">
+                  <span>{t('content_type')}</span>
+                </div>
+                <div className="uc-type-grid">
+                  <button
+                    type="button"
+                    className={`uc-type-chip is-full ${type === 'all' ? 'is-active' : ''}`}
+                    aria-pressed={type === 'all'}
+                    onClick={() => {
+                      setType('all');
+                      if (isNarrow) setCollectionsOpen(false);
+                    }}
+                  >
+                    <span>{t('all_types')}</span>
+                  </button>
+                  {(Object.entries(typeNames) as [ClipType, string][]).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`uc-type-chip ${type === key ? 'is-active' : ''}`}
+                      disabled={appearance.native && key === 'link'}
+                      aria-pressed={type === key}
+                      onClick={() => {
+                        setType(key);
+                        if (isNarrow) setCollectionsOpen(false);
+                      }}
+                    >
+                      <Icon name={key} size={13} />
+                      <span>{t(label)}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="uc-rail-section uc-rail-section--collections">
+                <div className="collection-sidebar-heading">
+                  <span>{t('collections')}</span>
+                  {appearance.native && (
+                    <button
+                      className="icon-button collection-sidebar-action"
+                      type="button"
+                      aria-label={t('new_collection')}
+                      title={t('new_collection')}
+                      disabled={live.mutating}
+                      onClick={() => openCollectionEditor(null)}
+                    >
+                      <Icon name="plus" size={14} />
+                    </button>
+                  )}
+                </div>
+                <div className="collection-sidebar-items">
+                  {appearance.native
+                    ? live.collections.map((collection) => {
+                        const value = `collection:${collection.id}`;
+                        const count = collectionCounts?.[collection.id];
+                        return (
+                          <div className="collection-sidebar-row" key={collection.id}>
+                            <button
+                              className="collection-sidebar-link"
+                              type="button"
+                              aria-current={view === value ? 'page' : undefined}
+                              title={collection.name}
+                              onClick={() => {
+                                setView(value as AppView);
+                                if (isNarrow) setCollectionsOpen(false);
+                              }}
+                            >
+                              <Icon name="folder" size={14} />
+                              <span className="collection-sidebar-name">{collection.name}</span>
+                              <span className="collection-sidebar-count" aria-hidden="true">
+                                {count?.toLocaleString(getLocale()) ?? '…'}
+                              </span>
+                              {count !== undefined && (
+                                <span className="sr-only">{t('0_records', { 0: count })}</span>
+                              )}
+                            </button>
+                            <button
+                              className="icon-button collection-sidebar-action"
+                              type="button"
+                              aria-label={t('collection_options_0', { 0: collection.name })}
+                              title={t('collection_options_0', { 0: collection.name })}
+                              aria-haspopup="menu"
+                              aria-expanded={menu?.collectionId === collection.id}
+                              disabled={live.mutating}
+                              onClick={(event) =>
+                                setMenu(
+                                  menu?.anchor === event.currentTarget
+                                    ? null
+                                    : { anchor: event.currentTarget, collectionId: collection.id },
+                                )
+                              }
+                            >
+                              <Icon name="more" size={15} />
+                            </button>
+                          </div>
+                        );
+                      })
+                    : (Object.entries(collectionNames) as [Collection, string][]).map(
+                        ([key, label]) => (
+                          <div className="collection-sidebar-row" key={key}>
+                            <button
+                              className="collection-sidebar-link"
+                              type="button"
+                              aria-current={view === key ? 'page' : undefined}
+                              title={t(label)}
+                              onClick={() => {
+                                setView(key);
+                                if (isNarrow) setCollectionsOpen(false);
+                              }}
+                            >
+                              <Icon name="folder" size={14} />
+                              <span className="collection-sidebar-name">{t(label)}</span>
+                            </button>
+                          </div>
+                        ),
+                      )}
+                </div>
               </div>
             </nav>
           )}
-          {sidebarVisible && (
+          {sidebarVisible && !isNarrow && (
             <PanelResizer
               panel="collection-sidebar"
               side="left"
@@ -2746,7 +3295,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
           )}
           <section
             className="history-panel"
-            hidden={!!previewClip || aiTrashActive}
+            inert={narrowOverlayOpen}
+            hidden={aiTrashActive}
+            data-multi-select={selectedClips.length > 1 ? 'true' : undefined}
             data-testid={aiSearch ? 'ai-search-results' : undefined}
             aria-label={t(aiSearch ? 'ai_local_results' : 'clipboard_history')}
             onClick={(event) => {
@@ -2756,12 +3307,65 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               list.current?.focus({ preventScroll: true });
             }}
           >
-            <span
-              className={selectedClips.length > 1 ? 'history-selection-count' : 'sr-only'}
-              aria-live="polite"
-            >
-              {t('selected_count', { 0: selectedClips.length })}
-            </span>
+            <div className="uc-stream-bar">
+              <div className="uc-stream-title-wrap">
+                <span className="uc-stream-title">{currentViewLabel}</span>
+                <span className="uc-stream-meta" aria-live="polite">
+                  {showSearchProgress ? '…' : t('0_records', { 0: recordCount })}
+                </span>
+                {type !== 'all' && !aiSearch && (
+                  <button
+                    type="button"
+                    className="uc-active-filter-chip"
+                    onClick={() => setType('all')}
+                  >
+                    <span>{t(typeNames[type])}</span>
+                    <Icon name="close" size={11} />
+                  </button>
+                )}
+                {selectedClips.length > 1 ? (
+                  <span className="history-selection-count" aria-live="polite">
+                    <span>{t('selected_count', { 0: selectedClips.length })}</span>
+                    <button
+                      type="button"
+                      className="uc-selection-clear"
+                      aria-label={t('clear_selection')}
+                      title={t('clear_selection')}
+                      onClick={clearSelection}
+                    >
+                      <Icon name="close" size={11} />
+                    </button>
+                  </span>
+                ) : (
+                  <span className="sr-only" aria-live="polite">
+                    {t('selected_count', { 0: selectedClips.length })}
+                  </span>
+                )}
+              </div>
+              <div className="uc-stream-tools">
+                {appearance.native && view === 'trash' && total > 0 && (
+                  <button
+                    type="button"
+                    className="uc-danger-pill"
+                    disabled={!historyReady || batchBusy || live.mutating || !live.revision}
+                    onClick={() => confirmTrashPurge()}
+                  >
+                    <Icon name="trash" size={12} />
+                    <span>{t('empty_trash')}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`uc-stream-view-btn ${grid ? 'is-active' : ''}`}
+                  aria-label={grid ? t('switch_to_list_view') : t('switch_to_grid_view')}
+                  title={grid ? t('switch_to_list_view') : t('switch_to_grid_view')}
+                  aria-pressed={grid}
+                  onClick={() => setGrid(!grid)}
+                >
+                  <Icon name={grid ? 'list' : 'grid'} size={14} />
+                </button>
+              </div>
+            </div>
             {aiSearch && (
               <AiHistoryHeader
                 result={aiSearch}
@@ -2801,7 +3405,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               ])}
               grid={grid}
               pending={searching}
-              hidden={!!previewClip || aiTrashActive}
+              hidden={aiTrashActive}
               total={total}
               revision={live.viewportRevision}
               items={itemsByPosition}
@@ -2810,6 +3414,16 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               renderRow={(clip, index) => {
                 const sourceIcon = metadata.icon(clip);
                 const lineCount = metadata.lines(clip);
+                const hostName = clip.sourceHost?.trim() || t('unknown_host');
+                const badgeKind = clip.language ? 'code' : clip.type;
+                const badgeIcon = clip.language ? 'code' : clip.type;
+                const badgeLabel = clip.language ?? t(typeNames[clip.type]);
+                const clipCollectionLabel = clip.collectionId
+                  ? (live.collections.find((item) => item.id === clip.collectionId)?.name ??
+                    t('collection_unavailable'))
+                  : !appearance.native && clip.collection
+                    ? t(collectionNames[clip.collection])
+                    : undefined;
                 return (
                   <article
                     key={clip.id}
@@ -2817,10 +3431,34 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                     data-history-index={index}
                     data-clip-type={clip.type}
                     data-clip-revision={clip.revision}
-                    className={`clip-row ${selectedIds.has(clip.id) ? 'selected' : ''} ${index % 2 ? 'striped' : ''}`}
+                    data-deleted={clip.deleted ? 'true' : undefined}
+                    className={`clip-row ${selectedIds.has(clip.id) ? 'selected' : ''} ${menu?.clipId === clip.id ? 'is-menu-open' : ''}`}
                     onContextMenu={(event) => {
                       event.preventDefault();
-                      openMenu(event.currentTarget.querySelector<HTMLElement>('.row-more')!, clip);
+                      const anchor =
+                        event.currentTarget.querySelector<HTMLElement>('.row-more') ??
+                        event.currentTarget;
+                      const hasPointer = event.clientX !== 0 || event.clientY !== 0;
+                      openMenu(
+                        anchor,
+                        clip,
+                        hasPointer ? { x: event.clientX, y: event.clientY } : undefined,
+                      );
+                    }}
+                    onKeyDown={(event) => {
+                      if (
+                        (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) &&
+                        !event.ctrlKey &&
+                        !event.metaKey &&
+                        !event.altKey
+                      ) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        const anchor =
+                          event.currentTarget.querySelector<HTMLElement>('.row-more') ??
+                          event.currentTarget;
+                        openMenu(anchor, clip);
+                      }
                     }}
                   >
                     <button
@@ -2842,6 +3480,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                                 ? (clip.size ?? '')
                                 : clip.title),
                         }),
+                        hostName,
                         clip.originalPosition &&
                           t('original_item_number', { 0: clip.originalPosition }),
                       ]
@@ -2851,10 +3490,26 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                         clearPendingTarget();
                         setSelectedId(clip.id);
                       }}
-                      onClick={(event) =>
-                        selectClip(clip.id, event.shiftKey, event.ctrlKey || event.metaKey)
-                      }
+                      onClick={(event) => {
+                        const isMultiAction = event.shiftKey || event.ctrlKey || event.metaKey;
+                        selectClip(clip.id, event.shiftKey, event.ctrlKey || event.metaKey);
+                        // Selecting history while composing must not hide the AI conversation.
+                        if (aiTabActive || isMultiAction || event.detail >= 2) {
+                          cancelPendingDetailOpen();
+                          return;
+                        }
+                        if (isNarrow && !rightPanelOpen) {
+                          cancelPendingDetailOpen();
+                          detailOpenTimerRef.current = window.setTimeout(() => {
+                            detailOpenTimerRef.current = null;
+                            openPreview(clip, { focusPanel: false });
+                          }, 220);
+                        } else {
+                          openPreview(clip, { focusPanel: false });
+                        }
+                      }}
                       onDoubleClick={(event) => {
+                        cancelPendingDetailOpen();
                         if (
                           (!appearance.native || !clip.deleted) &&
                           !event.ctrlKey &&
@@ -2864,74 +3519,106 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                           void copyClip(clip, { paste: true, fallbackToCopy: true });
                       }}
                     >
-                      {rowPreferences.display.rowNumbers && (
-                        <span
-                          className="row-leading"
-                          style={{ minInlineSize: `${Math.max(2, String(total).length)}ch` }}
-                          aria-hidden="true"
-                        >
-                          <span className="row-numbers">
-                            <span className="row-position">{index + 1}</span>
-                            {clip.originalPosition !== undefined && (
+                      <span className="row-type-col" aria-hidden="true">
+                        {rowPreferences.display.rowNumbers && (
+                          <span
+                            className="row-leading"
+                            style={{ minInlineSize: `${Math.max(2, String(total).length)}ch` }}
+                          >
+                            <span className="row-numbers">
+                              <span className="row-position">{index + 1}</span>
+                              {clip.originalPosition !== undefined && (
+                                <span
+                                  className="original-position"
+                                  title={t('original_item_number', { 0: clip.originalPosition })}
+                                >
+                                  #{clip.originalPosition}
+                                </span>
+                              )}
+                            </span>
+                          </span>
+                        )}
+                        <span className={`row-type-badge row-type-badge--${badgeKind}`}>
+                          <Icon name={badgeIcon} size={12} />
+                          <span className="row-type-label">{badgeLabel}</span>
+                        </span>
+                      </span>
+
+                      <span className="row-content">
+                        <span className="row-body-line">
+                          {clip.type === 'image' &&
+                            (clip.image ? (
+                              <img
+                                className="row-thumbnail"
+                                src={clip.image}
+                                width={54}
+                                height={38}
+                                loading="lazy"
+                                decoding="async"
+                                alt=""
+                              />
+                            ) : (
                               <span
-                                className="original-position"
-                                title={t('original_item_number', { 0: clip.originalPosition })}
+                                className="row-thumbnail row-thumbnail-placeholder"
+                                aria-hidden="true"
                               >
-                                #{clip.originalPosition}
+                                <Icon name="image" size={18} />
                               </span>
+                            ))}
+                          <span
+                            className={`clip-excerpt ${clip.matchPreview ? 'clip-excerpt--matched' : ''} ${clip.language ? 'clip-excerpt--code' : ''} ${clip.type === 'link' ? 'clip-excerpt--link' : ''}`}
+                          >
+                            {clip.matchPreview ? (
+                              <Highlighted text={clip.matchPreview} ranges={clip.matchRanges} />
+                            ) : clip.type === 'image' ? (
+                              clip.size || clip.title || t('image')
+                            ) : appearance.native ? (
+                              <Highlighted
+                                text={clip.type === 'file' ? clip.title : clip.content}
+                                ranges={clip.matchRanges}
+                              />
+                            ) : clip.type === 'file' ? (
+                              clip.title
+                            ) : (
+                              clip.content.replace(/\n\s*\n/g, '\n')
                             )}
                           </span>
                         </span>
-                      )}
-                      <span
-                        className={`row-type-badge row-type-badge--${clip.type}`}
-                        aria-hidden="true"
-                      >
-                        <Icon name={clip.type} size={13} />
-                      </span>
-                      {clip.type === 'image' &&
-                        (clip.image ? (
-                          <img
-                            className="row-thumbnail"
-                            src={clip.image}
-                            width={72}
-                            height={40}
-                            loading="lazy"
-                            decoding="async"
-                            alt=""
-                          />
-                        ) : (
-                          <span
-                            className="row-thumbnail row-thumbnail-placeholder"
-                            aria-hidden="true"
-                          >
-                            <Icon name="image" size={24} />
+                        {(lineCount !== undefined ||
+                          clipCollectionLabel ||
+                          clip.note ||
+                          clip.pinned) && (
+                          <span className="row-tags-line">
+                            {lineCount !== undefined && (
+                              <span className="row-line-count">
+                                {lineCount === 1
+                                  ? t('single_text_line')
+                                  : t('text_line_count', { 0: lineCount })}
+                              </span>
+                            )}
+                            {clipCollectionLabel && (
+                              <span className="clip-collection" title={clipCollectionLabel}>
+                                {clipCollectionLabel}
+                              </span>
+                            )}
+                            {clip.note && (
+                              <span className="clip-note-badge" title={clip.note}>
+                                <Icon name="note" size={11} />
+                                <span>{clip.note.replace(/\s+/g, ' ')}</span>
+                              </span>
+                            )}
+                            {clip.pinned && (
+                              <span className="row-pinned-indicator">
+                                <Icon name="pin" size={11} />
+                                <span className="sr-only">{t('pinned')}</span>
+                              </span>
+                            )}
                           </span>
-                        ))}
-                      <span className="row-content">
-                        <span
-                          className={
-                            clip.matchPreview
-                              ? 'clip-excerpt clip-excerpt--matched'
-                              : 'clip-excerpt'
-                          }
-                        >
-                          {clip.matchPreview ? (
-                            <Highlighted text={clip.matchPreview} ranges={clip.matchRanges} />
-                          ) : clip.type === 'image' ? (
-                            clip.size
-                          ) : appearance.native ? (
-                            <Highlighted
-                              text={clip.type === 'file' ? clip.title : clip.content}
-                              ranges={clip.matchRanges}
-                            />
-                          ) : clip.type === 'file' ? (
-                            clip.title
-                          ) : (
-                            clip.content.replace(/\n\s*\n/g, '\n')
-                          )}
-                        </span>
-                        <span className="clip-row-meta">
+                        )}
+                      </span>
+
+                      <span className="clip-row-meta">
+                        <span className="row-meta-primary">
                           {sourceIcon && (
                             <img
                               className="row-source-icon"
@@ -2944,39 +3631,14 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                           <span className="row-source-name" title={clip.source}>
                             {clip.source}
                           </span>
-                          <span>·</span>
-                          <span>{clip.time}</span>
-                          {lineCount !== undefined && (
-                            <span className="row-line-count">
-                              {lineCount === 1
-                                ? t('single_text_line')
-                                : t('text_line_count', { 0: lineCount })}
-                            </span>
-                          )}
-                          {clip.collectionId && (
-                            <>
-                              <span>·</span>
-                              <span className="clip-collection">
-                                {live.collections.find((item) => item.id === clip.collectionId)
-                                  ?.name ?? t('collection_unavailable')}
-                              </span>
-                            </>
-                          )}
-                          {clip.note && (
-                            <>
-                              <span>·</span>
-                              <span className="clip-note-badge" title={clip.note}>
-                                <Icon name="note" size={11} />
-                                <span>{clip.note.replace(/\s+/g, ' ')}</span>
-                              </span>
-                            </>
-                          )}
-                          {clip.pinned && (
-                            <>
-                              <Icon name="pin" size={12} />
-                              <span className="sr-only">{t('pinned')}</span>
-                            </>
-                          )}
+                          <span className="row-meta-sep" aria-hidden="true">
+                            ·
+                          </span>
+                          <span className="row-time">{clip.time}</span>
+                        </span>
+                        <span className="row-meta-host" title={hostName}>
+                          <Icon name="monitor" size={11} className="source-host-icon" />
+                          <span className="source-host-name">{hostName}</span>
                         </span>
                       </span>
                     </button>
@@ -2992,19 +3654,20 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                           run={runItemPlugin}
                         />
                       )}
-                    <div className="row-actions">
-                      <button
-                        className="icon-button row-more"
-                        aria-label={t('more_actions_0', {
-                          0: clip.title || clip.content.slice(0, 20),
-                        })}
-                        aria-haspopup="menu"
-                        aria-expanded={menu?.clipId === clip.id}
-                        onClick={(event) => openMenu(event.currentTarget, clip)}
-                      >
-                        <Icon name="more" size={17} />
-                      </button>
-                    </div>
+                    <ClipRowActions
+                      pinned={clip.pinned}
+                      deleted={clip.deleted}
+                      expanded={menu?.clipId === clip.id}
+                      label={t('more_actions_0', {
+                        0: clip.title || clip.content.slice(0, 20),
+                      })}
+                      disabled={!ready || batchBusy || live.mutating}
+                      singleDisabled={selectedClips.length > 1}
+                      onCopy={() => void copyClip(clip)}
+                      onPin={() => void togglePin(clip)}
+                      onDelete={() => removeClip(clip)}
+                      onMore={(anchor) => openMenu(anchor, clip)}
+                    />
                   </article>
                 );
               }}
@@ -3074,26 +3737,112 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               </div>
             )}
           </section>
-          {previewClip && (
-            <ClipPreview
-              clip={previewClip}
-              onBack={closePreview}
-              onCopy={() => void copyClip(previewClip)}
-              onPin={() => void togglePin(previewClip)}
-              onNote={() => openNoteEditor(previewClip)}
-              pinDisabled={!ready || live.mutating}
-              noteDisabled={!ready || live.mutating}
-              collectionName={
-                previewClip.collectionId
-                  ? (live.collections.find((item) => item.id === previewClip.collectionId)?.name ??
-                    t('collection_unavailable'))
-                  : undefined
+          {rightPanelOpen && !narrowOverlayOpen && (
+            <AiPanelResizer
+              reservedWidth={
+                sidebarVisible
+                  ? resolveCollectionSidebarWidth(collectionWidth, window.innerWidth)
+                  : 0
               }
-              error={appearance.native ? t(live.detailError) : undefined}
-              remoteFile={remoteFile}
-              onMore={(anchor) => openMenu(anchor, previewClip)}
             />
           )}
+          {rightPanelOpen && (
+            <div className="right-inspector-topbar" id="right-inspector-panel">
+              <div
+                className="uc-tablist"
+                role="tablist"
+                aria-label={t('inspector_views')}
+                onKeyDown={(event) => {
+                  if (!aiSettings?.enabled) return;
+                  if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const next = rightTab === 'detail' ? 'ai' : 'detail';
+                    switchRightTab(next);
+                    event.currentTarget
+                      .querySelectorAll<HTMLButtonElement>('[role="tab"]')
+                      [next === 'ai' ? 1 : 0]?.focus();
+                  }
+                }}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  className="uc-tab-btn"
+                  aria-selected={rightTab === 'detail'}
+                  tabIndex={rightTab === 'detail' ? 0 : -1}
+                  onClick={() => switchRightTab('detail')}
+                >
+                  <Icon name="detail" size={13} />
+                  <span>{t('detail_tab')}</span>
+                </button>
+                {aiSettings?.enabled && (
+                  <button
+                    type="button"
+                    role="tab"
+                    className="uc-tab-btn"
+                    aria-selected={rightTab === 'ai'}
+                    tabIndex={rightTab === 'ai' ? 0 : -1}
+                    onClick={() => switchRightTab('ai')}
+                  >
+                    <Icon name="sparkles" size={13} />
+                    <span>{t('ai_assistant')}</span>
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                className="uc-panel-close-btn"
+                aria-label={t('close_inspector_panel')}
+                title={`${t('close_inspector_panel')} (Esc)`}
+                onClick={closeRightPanel}
+              >
+                <Icon name="close" size={15} />
+              </button>
+            </div>
+          )}
+          {detailTabActive &&
+            (previewClip ? (
+              <ClipPreview
+                embedded
+                panelRef={detailPanelRef}
+                autoFocus={!!preview?.focusPanel}
+                deletedPreviewUnavailable={previewDeletedUnavailable}
+                clip={previewClip}
+                onBack={closeRightPanel}
+                onCopy={() => void copyClip(previewClip)}
+                onPin={() => void togglePin(previewClip)}
+                onNote={() => openNoteEditor(previewClip)}
+                onEdit={canEditClip(previewClip) ? () => openClipEditor(previewClip) : undefined}
+                onDelete={!previewClip.deleted ? () => removeClip(previewClip) : undefined}
+                pinDisabled={!ready || live.mutating}
+                noteDisabled={!ready || live.mutating}
+                editDisabled={!canEditClip(previewClip)}
+                deleteDisabled={!ready || live.mutating || batchBusy}
+                collectionName={
+                  previewClip.collectionId
+                    ? (live.collections.find((item) => item.id === previewClip.collectionId)
+                        ?.name ?? t('collection_unavailable'))
+                    : undefined
+                }
+                error={
+                  appearance.native && !previewDeletedUnavailable ? t(live.detailError) : undefined
+                }
+                remoteFile={!menuClip || menuClip.id === previewClip.id ? remoteFile : undefined}
+                onMore={(anchor) => openMenu(anchor, previewClip)}
+              />
+            ) : (
+              <section
+                ref={detailPanelRef}
+                className="detail-panel detail-panel--embedded detail-panel--empty"
+                aria-label={t('content_preview')}
+              >
+                <div className="empty-state">
+                  <Icon name="detail" size={24} />
+                  <strong>{t('select_record_to_preview')}</strong>
+                </div>
+              </section>
+            ))}
           {aiVisible && aiSettings && (
             <Suspense fallback={null}>
               <AiAssistantBar
@@ -3117,7 +3866,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   }
                   setAiPreview(next);
                 }}
-                onClose={closeAi}
                 onOpenSettings={openAiSettings}
                 onSaveResult={saveAiResult}
                 onNotify={(message) => setToast({ message })}
@@ -3127,7 +3875,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
           {ready &&
             !modal &&
             !menu &&
-            !preview &&
+            !narrowOverlayOpen &&
             !aiTrashActive &&
             !settingsWindow &&
             (!appearance.native || view !== 'trash') && (
@@ -3140,363 +3888,258 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               />
             )}
         </main>
-        <footer className="statusbar" aria-label={t('bottom_toolbar')}>
-          <button
-            className={`capture-toggle ${live.status?.policy.enabled && live.status.available ? 'active' : ''} ${live.status && !live.status.available ? 'unavailable' : ''}`}
-            disabled={
-              !appearance.native ||
-              !live.status ||
-              live.mutating ||
-              (!waylandClipboardRestricted && !live.status.available && !live.status.policy.enabled)
-            }
-            aria-pressed={appearance.native ? !!live.status?.policy.enabled : undefined}
-            aria-label={`${live.savingDeletions ? t('saving_history_changes') : showSearchProgress ? t('searching_2') : t('0_records', { 0: recordCount })} · ${captureLabel}`}
-            title={captureLabel}
-            onClick={() => void saveCapture(!live.status?.policy.enabled)}
-          >
-            <span className="capture-dot" aria-hidden="true" />
-            <Icon name="copy" size={15} />
-            <span aria-live="polite">{showSearchProgress ? '…' : recordCount}</span>
-          </button>
-          <div className="footer-tools">
-            {appearance.native && (
-              <button
-                className="icon-button"
-                type="button"
-                aria-label={t('collections_sidebar')}
-                title={t('collections_sidebar')}
-                aria-expanded={sidebarVisible}
-                aria-controls={sidebarVisible ? 'collection-sidebar' : undefined}
-                onClick={() => {
-                  setPreview(null);
-                  if (aiOpenRef.current) {
-                    closeAi();
-                    setCollectionsOpen(true);
-                    return;
-                  }
-                  setCollectionsOpen(!collectionsOpen);
-                }}
-              >
-                <Icon name="folder" size={16} />
-              </button>
+        <footer className="statusbar uc-statusbar" aria-label={t('bottom_toolbar')}>
+          <div className="uc-status-left">
+            <span className="uc-status-summary" aria-live="polite">
+              {live.savingDeletions
+                ? t('saving_history_changes')
+                : showSearchProgress
+                  ? t('searching_2')
+                  : t('0_records', { 0: recordCount })}
+            </span>
+            <span className="uc-shortcuts" aria-hidden="true">
+              <span className="uc-shortcut-item">
+                <kbd>{formatKey(activeKeys.search, modifier)}</kbd>
+                <span>{t('shortcut_hint_search')}</span>
+              </span>
+              <span className="uc-shortcut-item">
+                <kbd>↑</kbd>
+                <kbd>↓</kbd>
+                <span>{t('shortcut_hint_move')}</span>
+              </span>
+              <span className="uc-shortcut-item">
+                <kbd>{formatKey(activeKeys.copy, modifier)}</kbd>
+                <span>{t('copy')}</span>
+              </span>
+              <span className="uc-shortcut-item">
+                <kbd>{formatKey(activeKeys.preview, modifier)}</kbd>
+                <span>{t('detail_tab')}</span>
+              </span>
+              <span className="uc-shortcut-item">
+                <kbd>{formatKey(activeKeys.dismiss, modifier)}</kbd>
+                <span>{t('close')}</span>
+              </span>
+            </span>
+          </div>
+          <div className="uc-status-right">
+            {viMode && <span className="uc-status-pill">VI</span>}
+            {!appearance.native && (
+              <span className="uc-status-badge">{t('browser_preview_badge')}</span>
             )}
-            <button
-              type="button"
-              className={`icon-button search-toggle ${filtersActive || (aiOpen && searchVisible && !!searchQuery) ? 'has-filters' : ''}`}
-              aria-label={searchToggleLabel}
-              aria-controls="history-search-panel"
-              aria-expanded={searchVisible && !aiOpen}
-              title={`${searchToggleLabel} (${formatKey(activeKeys.search, modifier)})`}
-              onClick={toggleSearch}
-            >
-              <Icon name="search" size={16} />
-            </button>
-            {aiSettings?.enabled && (
-              <button
-                type="button"
-                className="icon-button ai-toggle"
-                data-testid="footer-ai"
-                aria-label={t('ai_toggle')}
-                aria-controls="ai-assistant-panel"
-                aria-expanded={aiOpen}
-                title={t('ai_assistant')}
-                onClick={toggleAi}
-              >
-                <Icon name="robot" size={16} />
-              </button>
-            )}
-            <button
-              className="icon-button"
-              aria-label={t('settings')}
-              title={t('settings_0', { 0: formatKey(activeKeys.settings, modifier) })}
-              data-testid="footer-settings"
-              onClick={() => openModal('settings')}
-            >
-              <Icon name="settings" size={17} />
-            </button>
-            <button
-              className="icon-button"
-              aria-label={appearance.dark ? t('switch_to_light_theme') : t('switch_to_dark_theme')}
-              title={appearance.dark ? t('switch_to_light_theme') : t('switch_to_dark_theme')}
-              disabled={
-                appearance.loading ||
-                appearance.saving ||
-                (appearance.native && !appearance.snapshot)
-              }
-              onClick={() => void chooseTheme(appearance.dark ? 'light' : 'dark')}
-            >
-              <Icon name={appearance.dark ? 'moon' : 'sun'} size={17} />
-            </button>
-            <button
-              className="icon-button"
-              aria-label={t('keep_window_visible')}
-              title={
-                waylandWindowFixed
-                  ? t('wayland_window_behavior_fixed')
-                  : appearance.native
-                    ? desktop.status?.preferences.autoHide
-                      ? t('hide_on_blur_click_to_keep_visible')
-                      : t('window_fixed_click_to_hide_on_blur')
-                    : t('window_pinning_requires_the_desktop_app')
-              }
-              aria-pressed={keepWindowVisible}
-              disabled={!appearance.native || !desktop.status || desktop.busy || waylandWindowFixed}
-              onClick={() => void saveDesktop({ autoHide: !desktop.status?.preferences.autoHide })}
-            >
-              <Icon name="pin" size={17} />
-            </button>
-            <button
-              className="icon-button app-more"
-              aria-label={t('more_options')}
-              aria-haspopup="menu"
-              aria-expanded={!!menu && !menu.clipId && !menu.collectionId}
-              onClick={(event) => openMenu(event.currentTarget)}
-            >
-              <Icon name="more" size={20} />
-            </button>
           </div>
         </footer>
       </div>
       {menu && (!menu.collectionId || menuCollection) && (
-        <ActionMenu anchor={menu.anchor} onClose={() => setMenu(null)}>
+        <ActionMenu anchor={menu.anchor} point={menu.point} onClose={() => setMenu(null)}>
           {menuCollection ? (
             collectionActions(menuCollection)
           ) : menuClip ? (
             <>
-              {selectedClips.length <= 1 && (!appearance.native || !menuClip.deleted) && (
-                <button role="menuitem" onClick={() => menuAction(() => openPreview(menuClip))}>
-                  <Icon name="text" size={15} />
-                  {t('view_full_content')}
-                </button>
-              )}
-              {showMenuAddToAi && menuAiAttachment && (
-                <button
-                  role="menuitem"
-                  data-testid="add-to-ai"
-                  disabled={!ready || batchBusy}
-                  title={
-                    !menuAiAttachment.ok
-                      ? describeAttachmentRejection(menuAiAttachment.reason, t)
-                      : undefined
-                  }
-                  onClick={() => menuAction(addClipToAi)}
-                >
-                  <Icon name="robot" size={15} />
-                  {selectedClips.length > 1 && selectedIds.has(menuClip.id)
-                    ? t('ai_add_selected_to_chat', { 0: selectedClips.length })
-                    : t('ai_add_to_chat')}
-                </button>
-              )}
-              {selectedClips.length <= 1 && (
-                <>
-                  {appearance.native &&
-                    !menuClip.deleted &&
-                    menuClip.type === 'text' &&
-                    menuClip.revision && (
-                      <button
-                        role="menuitem"
-                        data-testid="translate-item"
-                        disabled={!ready || live.mutating}
-                        onClick={() =>
-                          showTransform({
-                            kind: 'item',
-                            clip: { id: menuClip.id, expectedRevision: menuClip.revision! },
-                            excerpt: menuClip.content || menuClip.title,
-                          })
-                        }
-                      >
-                        <Icon name="translate" size={15} />
-                        {t('translate_item')}
-                      </button>
-                    )}
-                  {appearance.native && !menuClip.deleted && menuClip.type === 'image' && (
-                    <button
-                      data-testid="pin-image"
-                      role="menuitem"
-                      disabled={!ready}
-                      onClick={() =>
-                        menuAction(() => void windowAction(() => desktop.pinImage(menuClip.id)))
-                      }
-                    >
-                      <Icon name="pin" size={15} />
-                      {t('pin_image_to_desktop')}
-                    </button>
-                  )}
-                  {remoteFile && (
-                    <RemoteFileButton
-                      state={remoteFile}
-                      disabled={!ready}
-                      menuAction={menuAction}
-                    />
-                  )}
-                  {appearance.native && !menuClip.deleted && menuClip.type !== 'image' && (
-                    <button
-                      role="menuitem"
-                      data-testid="edit-clip"
-                      disabled={!canEditClip(menuClip)}
-                      onClick={() => openClipEditor(menuClip)}
-                    >
-                      <Icon name="text" size={15} />
-                      {t('edit_record')}
-                    </button>
-                  )}
-                  {!menuClip.deleted && (
-                    <button
-                      role="menuitem"
-                      data-testid="edit-note"
-                      disabled={!ready || live.mutating}
-                      onClick={() => openNoteEditor(menuClip)}
-                    >
-                      <Icon name="note" size={15} />
-                      {t(menuClip.note ? 'edit_note' : 'add_note')}
-                    </button>
-                  )}
-                  <button
-                    role="menuitem"
-                    data-testid="toggle-pin"
-                    disabled={!ready || live.mutating || menuClip.deleted}
-                    onClick={() => menuAction(() => void togglePin(menuClip))}
-                  >
-                    <Icon name="pin" size={15} />
-                    {menuClip.pinned ? t('unpin') : t('pin')}
-                  </button>
-                  {appearance.native && !menuClip.deleted && menuClipPluginActions.length > 0 && (
-                    <>
-                      <div className="menu-separator" />
-                      {menuClipPluginActions.map(({ plugin, action, isPrimary }) => {
-                        if (hasTransformChoice(plugin, menuClip.type)) {
-                          if (!isPrimary) return null;
-                          return (
-                            <button
-                              key={plugin.manifest.id}
-                              role="menuitem"
-                              data-testid={`transform-${plugin.manifest.id}`}
-                              disabled={!ready || live.mutating || !menuClip.revision}
-                              onClick={() => runItemPlugin(menuClip, plugin, action)}
-                            >
-                              <Icon name="puzzle" size={15} />
-                              <span>
-                                {localizedPluginLabel(plugin.manifest.name, appearance.locale)}…
-                              </span>
-                              <span className="menu-shortcut">{t('transform_choice')}</span>
-                            </button>
-                          );
-                        }
-                        const directCopy = isDirectCopyPlugin(plugin);
-                        const pluginName = localizedPluginLabel(
-                          plugin.manifest.name,
-                          appearance.locale,
-                        );
-                        return (
-                          <button
-                            key={`${plugin.manifest.id}:${action.id}`}
-                            role="menuitem"
-                            data-testid={`clip-plugin-action-${plugin.manifest.id}-${action.id}`}
-                            disabled={!ready || live.mutating}
-                            title={
-                              directCopy
-                                ? t('plugin_menu_copy_title_0', { 0: pluginName })
-                                : pluginName
-                            }
-                            onClick={() => runItemPlugin(menuClip, plugin, action)}
-                          >
-                            <Icon name="puzzle" size={15} />
-                            <span>{pluginActionLabel(plugin, action, appearance.locale)}</span>
-                            {isPrimary && plugin.itemShortcut ? (
-                              <span className="menu-shortcut">
-                                {directCopy
-                                  ? t('plugin_menu_copy_shortcut_0', {
-                                      0: formatKey(plugin.itemShortcut, modifier),
-                                    })
-                                  : formatKey(plugin.itemShortcut, modifier)}
-                              </span>
-                            ) : directCopy ? (
-                              <span className="menu-shortcut">{t('plugin_menu_copy_hint')}</span>
-                            ) : null}
-                          </button>
-                        );
-                      })}
-                    </>
-                  )}
-                  {!appearance.native && !menuClip.deleted && (
-                    <>
-                      <div className="menu-separator" />
-                      <p className="menu-label">{t('move_to_collection_2')}</p>
-                      {(Object.keys(collectionNames) as Collection[]).map((key) => (
-                        <button
-                          role="menuitem"
-                          key={key}
-                          onClick={() =>
-                            menuAction(() => {
-                              changeClip(menuClip.id, { collection: key });
-                              setToast({
-                                message: t('sample_moved_to_0', { 0: t(collectionNames[key]) }),
-                              });
-                            })
-                          }
-                        >
-                          <Icon name="folder" size={15} />
-                          {t(collectionNames[key])}
-                          {menuClip.collection === key && <Icon name="check" size={14} />}
-                        </button>
-                      ))}
-                    </>
-                  )}
-                </>
-              )}
-              {appearance.native && !menuClip.deleted && (
-                <>
-                  <button
-                    role="menuitem"
-                    disabled={!ready || batchBusy || live.mutating}
-                    data-testid="move-to-collection"
-                    onClick={() => openTransfer(menuClip, 'move')}
-                  >
-                    <Icon name="folder" size={15} />
-                    {t(
-                      selectedClips.length > 1
-                        ? 'move_selected_to_collection'
-                        : 'move_to_collection',
-                    )}
-                  </button>
-                  <button
-                    role="menuitem"
-                    disabled={!ready || batchBusy || live.mutating || !live.collections.length}
-                    data-testid="copy-to-collection"
-                    onClick={() => openTransfer(menuClip, 'copy')}
-                  >
-                    <Icon name="copy" size={15} />
-                    {t(
-                      selectedClips.length > 1
-                        ? 'copy_selected_to_collection'
-                        : 'copy_to_collection',
-                    )}
-                  </button>
-                </>
-              )}
-              {(selectedClips.length <= 1 ||
-                showMenuAddToAi ||
-                (appearance.native && !menuClip.deleted)) && <div className="menu-separator" />}
-              <button
-                role="menuitem"
-                className={menuClip.deleted ? '' : 'destructive'}
-                data-testid="delete-history-item"
+              <ClipMenuActions
+                pinned={menuClip.pinned}
+                deleted={menuClip.deleted}
+                count={selectedClips.length}
                 disabled={!ready || batchBusy || live.mutating}
-                onClick={() =>
+                onCopy={() =>
+                  menuAction(() => {
+                    if (selectedClips.length > 1 && selectedIds.has(menuClip.id))
+                      void copySelected();
+                    else void copyClip(menuClip);
+                  })
+                }
+                onPin={() => menuAction(() => void togglePin(menuClip))}
+                onDetail={() => menuAction(() => openPreview(menuClip))}
+                onAi={showMenuAddToAi ? () => menuAction(addClipToAi) : undefined}
+                aiTitle={
+                  menuAiAttachment && !menuAiAttachment.ok
+                    ? describeAttachmentRejection(menuAiAttachment.reason, t)
+                    : undefined
+                }
+                onDelete={() =>
                   menuAction(() =>
                     selectedClips.length > 1 ? void removeSelected() : removeClip(menuClip),
                   )
                 }
               >
-                <Icon name={menuClip.deleted ? 'restore' : 'trash'} size={15} />
-                {menuClip.deleted
-                  ? t('restore')
-                  : selectedClips.length > 1
-                    ? t('delete_selected')
-                    : appearance.native
-                      ? t('delete')
-                      : t('move_to_trash')}
-              </button>
+                {selectedClips.length <= 1 && (
+                  <>
+                    {appearance.native &&
+                      !menuClip.deleted &&
+                      menuClip.type === 'text' &&
+                      menuClip.revision && (
+                        <button
+                          role="menuitem"
+                          data-testid="translate-item"
+                          disabled={!ready || live.mutating}
+                          onClick={() =>
+                            showTransform({
+                              kind: 'item',
+                              clip: { id: menuClip.id, expectedRevision: menuClip.revision! },
+                              excerpt: menuClip.content || menuClip.title,
+                            })
+                          }
+                        >
+                          <Icon name="translate" size={15} />
+                          {t('translate_item')}
+                        </button>
+                      )}
+                    {appearance.native && !menuClip.deleted && menuClip.type === 'image' && (
+                      <button
+                        data-testid="pin-image"
+                        role="menuitem"
+                        disabled={!ready}
+                        onClick={() =>
+                          menuAction(() => void windowAction(() => desktop.pinImage(menuClip.id)))
+                        }
+                      >
+                        <Icon name="pin" size={15} />
+                        {t('pin_image_to_desktop')}
+                      </button>
+                    )}
+                    {remoteFile && (
+                      <RemoteFileButton
+                        state={remoteFile}
+                        disabled={!ready}
+                        menuAction={menuAction}
+                      />
+                    )}
+                    {appearance.native && !menuClip.deleted && menuClip.type !== 'image' && (
+                      <button
+                        role="menuitem"
+                        data-testid="edit-clip"
+                        disabled={!canEditClip(menuClip)}
+                        onClick={() => openClipEditor(menuClip)}
+                      >
+                        <Icon name="text" size={15} />
+                        {t('edit_record')}
+                      </button>
+                    )}
+                    {!menuClip.deleted && (
+                      <button
+                        role="menuitem"
+                        data-testid="edit-note"
+                        disabled={!ready || live.mutating}
+                        onClick={() => openNoteEditor(menuClip)}
+                      >
+                        <Icon name="note" size={15} />
+                        {t(menuClip.note ? 'edit_note' : 'add_note')}
+                      </button>
+                    )}
+                    {appearance.native && !menuClip.deleted && menuClipPluginActions.length > 0 && (
+                      <>
+                        <div className="menu-separator" />
+                        {menuClipPluginActions.map(({ plugin, action, isPrimary }) => {
+                          if (hasTransformChoice(plugin, menuClip.type)) {
+                            if (!isPrimary) return null;
+                            return (
+                              <button
+                                key={plugin.manifest.id}
+                                role="menuitem"
+                                data-testid={`transform-${plugin.manifest.id}`}
+                                disabled={!ready || live.mutating || !menuClip.revision}
+                                onClick={() => runItemPlugin(menuClip, plugin, action)}
+                              >
+                                <Icon name="puzzle" size={15} />
+                                <span>
+                                  {localizedPluginLabel(plugin.manifest.name, appearance.locale)}…
+                                </span>
+                                <span className="menu-shortcut">{t('transform_choice')}</span>
+                              </button>
+                            );
+                          }
+                          const directCopy = isDirectCopyPlugin(plugin);
+                          const pluginName = localizedPluginLabel(
+                            plugin.manifest.name,
+                            appearance.locale,
+                          );
+                          return (
+                            <button
+                              key={`${plugin.manifest.id}:${action.id}`}
+                              role="menuitem"
+                              data-testid={`clip-plugin-action-${plugin.manifest.id}-${action.id}`}
+                              disabled={!ready || live.mutating}
+                              title={
+                                directCopy
+                                  ? t('plugin_menu_copy_title_0', { 0: pluginName })
+                                  : pluginName
+                              }
+                              onClick={() => runItemPlugin(menuClip, plugin, action)}
+                            >
+                              <Icon name="puzzle" size={15} />
+                              <span>{pluginActionLabel(plugin, action, appearance.locale)}</span>
+                              {isPrimary && plugin.itemShortcut ? (
+                                <span className="menu-shortcut">
+                                  {directCopy
+                                    ? t('plugin_menu_copy_shortcut_0', {
+                                        0: formatKey(plugin.itemShortcut, modifier),
+                                      })
+                                    : formatKey(plugin.itemShortcut, modifier)}
+                                </span>
+                              ) : directCopy ? (
+                                <span className="menu-shortcut">{t('plugin_menu_copy_hint')}</span>
+                              ) : null}
+                            </button>
+                          );
+                        })}
+                      </>
+                    )}
+                    {!appearance.native && !menuClip.deleted && (
+                      <>
+                        <div className="menu-separator" />
+                        <p className="menu-label">{t('move_to_collection_2')}</p>
+                        {(Object.keys(collectionNames) as Collection[]).map((key) => (
+                          <button
+                            role="menuitem"
+                            key={key}
+                            onClick={() =>
+                              menuAction(() => {
+                                changeClip(menuClip.id, { collection: key });
+                                setToast({
+                                  message: t('sample_moved_to_0', { 0: t(collectionNames[key]) }),
+                                });
+                              })
+                            }
+                          >
+                            <Icon name="folder" size={15} />
+                            {t(collectionNames[key])}
+                            {menuClip.collection === key && <Icon name="check" size={14} />}
+                          </button>
+                        ))}
+                      </>
+                    )}
+                  </>
+                )}
+                {appearance.native && !menuClip.deleted && (
+                  <>
+                    <button
+                      role="menuitem"
+                      disabled={!ready || batchBusy || live.mutating}
+                      data-testid="move-to-collection"
+                      onClick={() => openTransfer(menuClip, 'move')}
+                    >
+                      <Icon name="folder" size={15} />
+                      {t(
+                        selectedClips.length > 1
+                          ? 'move_selected_to_collection'
+                          : 'move_to_collection',
+                      )}
+                    </button>
+                    <button
+                      role="menuitem"
+                      disabled={!ready || batchBusy || live.mutating || !live.collections.length}
+                      data-testid="copy-to-collection"
+                      onClick={() => openTransfer(menuClip, 'copy')}
+                    >
+                      <Icon name="copy" size={15} />
+                      {t(
+                        selectedClips.length > 1
+                          ? 'copy_selected_to_collection'
+                          : 'copy_to_collection',
+                      )}
+                    </button>
+                  </>
+                )}
+              </ClipMenuActions>
               {appearance.native && menuClip.deleted && (
                 <button
                   role="menuitem"
@@ -4083,7 +4726,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   [
                     ['capture', t('capture'), 'history'],
                     ...(appearance.native ? ([['sync', t('sync_settings'), 'sync']] as const) : []),
-                    ...(appearance.native ? ([['ai', t('ai_settings'), 'robot']] as const) : []),
+                    ...(appearance.native ? ([['ai', t('ai_settings'), 'sparkles']] as const) : []),
                     ...(appearance.native
                       ? ([['plugins', t('plugin_market'), 'puzzle']] as const)
                       : []),
@@ -4322,60 +4965,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                 hidden={settingsWindow && settingsPage !== 'appearance'}
               >
                 <h3>{t('appearance')}</h3>
-                {appearance.native && canUseNativeTitlebar && (
-                  <>
-                    <div className="settings-card">
-                      <label className="setting-row">
-                        {t('use_system_title_bar')}
-                        <input
-                          type="checkbox"
-                          aria-label={t('use_system_title_bar')}
-                          checked={desktop.status?.preferences.nativeTitlebar ?? false}
-                          disabled={!desktop.status || desktop.busy}
-                          onChange={(event) =>
-                            void saveDesktop({ nativeTitlebar: event.target.checked })
-                          }
-                        />
-                      </label>
-                    </div>
-                    <p className="settings-feedback">{t('main_window_titlebar_hint')}</p>
-                  </>
-                )}
-                {settingsWindow && hardwareAcceleration && (
-                  <>
-                    <div className="settings-card">
-                      <label className="setting-row">
-                        {t('hardware_acceleration')}
-                        <input
-                          id="hardware-acceleration"
-                          type="checkbox"
-                          aria-describedby="hardware-acceleration-hint"
-                          checked={hardwareAcceleration.enabled}
-                          disabled={desktop.busy}
-                          onChange={(event) => {
-                            const enabled = event.currentTarget.checked;
-                            void windowAction(() => desktop.saveHardwareAcceleration(enabled));
-                          }}
-                        />
-                      </label>
-                    </div>
-                    <p id="hardware-acceleration-hint" className="settings-feedback" role="status">
-                      {t(
-                        hardwareAcceleration.enabled === hardwareAcceleration.enabledAtStartup
-                          ? 'hardware_acceleration_hint'
-                          : 'hardware_acceleration_restart',
-                      )}
-                    </p>
-                  </>
-                )}
-                {settingsWindow && appearance.snapshot?.platform.os === 'macos' && (
-                  <div className="settings-card">
-                    <div className="setting-row">
-                      <span>{t('hardware_acceleration')}</span>
-                      <span>{t('hardware_acceleration_system_managed')}</span>
-                    </div>
-                  </div>
-                )}
                 <div className="settings-card">
                   <label className="setting-row" htmlFor="language">
                     {t('language')}
@@ -4430,6 +5019,44 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                       }
                     />
                   </label>
+                  {appearance.native && canUseNativeTitlebar && (
+                    <label className="setting-row">
+                      {t('use_system_title_bar')}
+                      <input
+                        type="checkbox"
+                        aria-label={t('use_system_title_bar')}
+                        checked={desktop.status?.preferences.nativeTitlebar ?? false}
+                        disabled={!desktop.status || desktop.busy}
+                        onChange={(event) =>
+                          void saveDesktop({ nativeTitlebar: event.target.checked })
+                        }
+                      />
+                    </label>
+                  )}
+                  {settingsWindow && hardwareAcceleration && (
+                    <label className="setting-row">
+                      {t('hardware_acceleration')}
+                      <input
+                        id="hardware-acceleration"
+                        type="checkbox"
+                        aria-describedby="hardware-acceleration-hint"
+                        checked={hardwareAcceleration.enabled}
+                        disabled={desktop.busy}
+                        onChange={(event) => {
+                          const enabled = event.currentTarget.checked;
+                          void windowAction(() => desktop.saveHardwareAcceleration(enabled));
+                        }}
+                      />
+                    </label>
+                  )}
+                  {settingsWindow && appearance.snapshot?.platform.os === 'macos' && (
+                    <div className="setting-row">
+                      <span>{t('hardware_acceleration')}</span>
+                      <span className="setting-row-value">
+                        {t('hardware_acceleration_system_managed')}
+                      </span>
+                    </div>
+                  )}
                 </div>
                 <p className="settings-feedback" role="status">
                   {appearance.saving
@@ -4439,6 +5066,18 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                         ? t('language_and_appearance_preferences_are_saved_on_this_device')
                         : t('the_browser_remembers_language_and_appearance_preferences'))}
                 </p>
+                {appearance.native && canUseNativeTitlebar && (
+                  <p className="settings-feedback">{t('main_window_titlebar_hint')}</p>
+                )}
+                {settingsWindow && hardwareAcceleration && (
+                  <p id="hardware-acceleration-hint" className="settings-feedback" role="status">
+                    {t(
+                      hardwareAcceleration.enabled === hardwareAcceleration.enabledAtStartup
+                        ? 'hardware_acceleration_hint'
+                        : 'hardware_acceleration_restart',
+                    )}
+                  </p>
+                )}
                 <HistoryDisplaySettings
                   preferences={rowPreferences}
                   plugins={pluginsState.plugins}

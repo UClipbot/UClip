@@ -33,9 +33,13 @@ export type UpdateQuickPastePreferences = { shortcut: string | null, includePinn
 
 export type QuickPasteSettings = { preferences: QuickPastePreferences, available: boolean, error: AppError | null, };
 
-export type QuickPasteItem = { kind: ClipKind, text: string, fileCount: number | null, thumbnail: string | null, originalPosition: number | null, };
+export type QuickPasteItem = { manual: boolean, pinned: boolean, sourceHost: string | null, sourceApp: string | null, capturedAt: string, kind: ClipKind, text: string, fileCount: number | null, thumbnail: string | null, originalPosition: number | null, };
 
-export type QuickPasteSnapshot = { token: string, items: Array<QuickPasteItem>, loading: boolean, copyOnly: boolean, feedbackOnly: boolean, finalKey: string | null, mainShortcut: string, mainCode: string, quickCode: string, mainModifiers: number, quickModifiers: number, viMode: boolean, error: AppError | null, result: CopyResult | null, };
+export type QuickPasteIntent = "edit" | "detail" | "ai" | "actions";
+
+export type QuickPasteOpen = { clip: ClipVersion, intent: QuickPasteIntent, position: number | null, };
+
+export type QuickPasteSnapshot = { aiEnabled: boolean, token: string, items: Array<QuickPasteItem>, loading: boolean, copyOnly: boolean, feedbackOnly: boolean, finalKey: string | null, mainShortcut: string, mainCode: string, quickCode: string, mainModifiers: number, quickModifiers: number, viMode: boolean, error: AppError | null, result: CopyResult | null, };
 
 export type ChangeClipDeletion = { id: string, expectedRevision: string, deleted: boolean, };
 
@@ -91,7 +95,7 @@ export type UpdateCapturePolicy = { enabled: boolean, excludePattern: string, ma
 
 export type HistoryQuery = { query: string, regex: boolean, kind: ClipKind | null, pinnedOnly: boolean, collectionId: string | null, offset: number, expectedRevision: string | null, };
 
-export type HistoryItem = { manual: boolean, sourceApp: string | null, note: string | null, pinned: boolean, collectionId: string | null, id: string, kind: ClipKind, preview: string, capturedAt: string, lastUsedAt: string | null, width: number | null, height: number | null, fileCount: number, revision: string,
+export type HistoryItem = { sourceHost: string | null, manual: boolean, sourceApp: string | null, note: string | null, pinned: boolean, collectionId: string | null, id: string, kind: ClipKind, preview: string, capturedAt: string, lastUsedAt: string | null, width: number | null, height: number | null, fileCount: number, revision: string,
 /**
  * Context around a search match in the content or note.
  */

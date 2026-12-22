@@ -44,7 +44,13 @@ export type IconName =
   | 'send'
   | 'stop'
   | 'puzzle'
-  | 'eye';
+  | 'eye'
+  | 'panel-left'
+  | 'panel-right'
+  | 'sparkles'
+  | 'detail'
+  | 'code'
+  | 'edit';
 const paths: Record<IconName, React.ReactNode> = {
   translate: <path d="M2 5h12M8 2v3m3 0C10 11 6 15 3 16m2-8c1 3 3 5 6 7m1 6 5-12 5 12m-8-4h6" />,
   minimize: <path d="M5 12h14" />,
@@ -233,6 +239,39 @@ const paths: Record<IconName, React.ReactNode> = {
       <circle cx="12" cy="12" r="2.75" />
     </>
   ),
+  'panel-left': (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="M9 4v16" />
+      <path d="M5.5 9h1.2M5.5 12h1.2" />
+    </>
+  ),
+  'panel-right': (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="M15 4v16" />
+      <path d="M17.3 9h1.2M17.3 12h1.2" />
+    </>
+  ),
+  sparkles: (
+    <>
+      <path d="M12 3l2 5.4L19.4 10.4 14 12.4 12 17.8l-2-5.4-5.4-2L10 8.4 12 3z" />
+      <path d="M18.5 15.8l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7.7-1.8z" />
+    </>
+  ),
+  detail: (
+    <>
+      <rect x="4" y="3" width="16" height="18" rx="2" />
+      <path d="M8 8h8M8 12h8M8 16h5" />
+    </>
+  ),
+  code: <path d="m8 8-4 4 4 4m8-8 4 4-4 4m-5 2 2-12" />,
+  edit: (
+    <>
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+    </>
+  ),
 };
 export function Icon({
   name,
@@ -263,25 +302,16 @@ export function Icon({
     </svg>
   );
 }
-export function BrandMark() {
+export function BrandMark({ size = 17 }: { size?: number }) {
   return (
-    <svg viewBox="0 0 32 32" width="30" height="30" fill="none" aria-hidden="true">
-      <rect x="1" y="1" width="30" height="30" rx="8" fill="currentColor" opacity=".14" />
+    <svg viewBox="0 0 24 24" width={size} height={size} fill="none" aria-hidden="true">
       <path
-        d="M23.1 17.6V11a4.75 4.75 0 0 0-9.5 0v6.1a2.62 2.62 0 1 0 5.25 0v-4.2"
-        stroke="currentColor"
-        strokeWidth="2.6"
+        d="M7.5 4.5V14.2C7.5 16.85 9.65 19 12.3 19C14.95 19 17.1 16.85 17.1 14.2V6.8C17.1 5.25 15.85 4 14.3 4C12.75 4 11.5 5.25 11.5 6.8V13.8"
+        stroke="#F1F4F8"
+        strokeWidth="2.1"
         strokeLinecap="round"
-        strokeLinejoin="round"
-        opacity=".65"
       />
-      <path
-        d="M8.9 9.1v8.5a7.1 7.1 0 0 0 14.2 0V14"
-        stroke="currentColor"
-        strokeWidth="2.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
+      <circle cx="11.5" cy="14" r="2.2" fill="#E8AD40" />
     </svg>
   );
 }

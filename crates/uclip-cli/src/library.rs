@@ -37,7 +37,7 @@ impl Location {
     }
 
     pub async fn open(&self, create: bool) -> Result<CoreService, AppError> {
-        CoreService::open(self.database(create)?).await
+        CoreService::open_with_host(self.database(create)?, uclip_runtime::source_host()).await
     }
 
     pub fn database(&self, create: bool) -> Result<PathBuf, AppError> {

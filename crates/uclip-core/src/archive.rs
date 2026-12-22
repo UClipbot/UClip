@@ -39,6 +39,8 @@ pub struct ArchiveClip {
     pub last_used_at: Option<i64>,
     pub source_app: Option<String>,
     #[serde(default)]
+    pub source_host: Option<String>,
+    #[serde(default)]
     pub manual: bool,
     #[serde(default)]
     pub pinned: bool,
@@ -191,7 +193,7 @@ pub fn export_history(
     let mut clips = tx.prepare_cached(
         "SELECT c.kind,c.text,coalesce(b.data,c.data),c.width,c.height,
              (SELECT id FROM collections WHERE id=c.collection),
-             c.captured_at,c.last_used_at,c.source_app,c.origin='manual',c.pinned,c.deleted,c.note
+             c.captured_at,c.last_used_at,c.source_app,c.origin='manual',c.pinned,c.deleted,c.note,c.source_host
          FROM clips c LEFT JOIN clip_blobs b ON b.id=c.id WHERE c.id=?1",
     )?;
     let mut rows = ids.query([])?;
@@ -236,6 +238,7 @@ pub fn export_history(
                 pinned: entry.get(10)?,
                 deleted: entry.get(11)?,
                 note: entry.get(12)?,
+                source_host: entry.get(13)?,
             },
             payload,
         ))?;
@@ -472,12 +475,12 @@ fn insert_clip(
     };
     tx.execute(
         "INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,origin,pinned,deleted,collection,
-         captured_at,last_used_at,sequence,revision,source_app,note)
+         captured_at,last_used_at,sequence,revision,source_app,note,source_host)
          VALUES(?1,?2,?3,X'',?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,
-            (SELECT revision+1 FROM history_meta WHERE singleton=1),0,?14,?15)",
+            (SELECT revision+1 FROM history_meta WHERE singleton=1),0,?14,?15,?16)",
         params![id, kind, text.as_ref(), width, height, count, payload.fingerprint(),
             if clip.manual { "manual" } else { "capture" }, clip.pinned, clip.deleted, collection,
-            clip.captured_at, clip.last_used_at, source_app, note],
+            clip.captured_at, clip.last_used_at, source_app, note, clip.source_host.as_deref().filter(|h| crate::history::valid_host(h))],
     )?;
     crate::history::set_clip_blob(tx, id, data)?;
     changed(tx, revision)?;

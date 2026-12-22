@@ -4,10 +4,10 @@
 def run(invoke, execute, click, wait, capture):
     for index in range(24):
         assert invoke('create_text', {'text': f'滚动稳定性合成记录 {index}', 'collectionId': None})['ok']
-    wait(lambda: execute('return !!document.querySelector(\'[data-history-index="10"]\') && document.querySelector(".history-scroll").getAttribute("aria-busy")==="false" && document.querySelector(".capture-toggle [aria-live=polite]").textContent==="27"'), 'initial window with all 27 records in the scroll extent')
+    wait(lambda: execute('return !!document.querySelector(\'[data-history-index="10"]\') && document.querySelector(".history-scroll").getAttribute("aria-busy")==="false" && document.querySelector(".uc-stream-meta").textContent==="27 条记录"'), 'initial window with all 27 records in the scroll extent')
     height = execute('return document.querySelector(".history-scroll").scrollHeight')
-    assert execute('return document.querySelector(".history-space").getBoundingClientRect().height') == 27 * 56
-    assert execute('return [...document.querySelectorAll(".clip-row")].every(e=>e.getBoundingClientRect().height===56)')
+    assert execute('return document.querySelector(".history-space").getBoundingClientRect().height') == 27 * 75 - 7
+    assert execute('return [...document.querySelectorAll(".clip-row")].every(e=>e.getBoundingClientRect().height===68)')
     execute('''
       const viewport=document.querySelector('.history-scroll'), row=viewport.querySelectorAll('[data-clip-id]')[10];
       viewport.scrollTop+=row.getBoundingClientRect().top-viewport.getBoundingClientRect().top-18;
@@ -22,17 +22,19 @@ def run(invoke, execute, click, wait, capture):
     def aligned():
         return execute('''const f=window.__scrollFixture,v=document.querySelector('.history-scroll'),r=[...v.querySelectorAll('[data-clip-id]')].find(e=>e.dataset.clipId===f.id);return !!r && Math.abs(r.getBoundingClientRect().top-v.getBoundingClientRect().top-f.offset)<=1''')
 
+    wait(lambda: execute('return document.querySelector(".detail-panel")?.clientHeight > 100'), 'click opens visible details')
+    click('.uc-panel-close-btn')
     added = invoke('create_text', {'text': '顶部插入的合成记录', 'collectionId': None})
     assert added['ok']
-    wait(lambda: execute('return document.querySelector(".capture-toggle [aria-live=polite]").textContent==="28" && document.querySelector(".history-scroll").getAttribute("aria-busy")==="false"'), 'background insertion reached main UI')
-    assert execute('return document.querySelector(".history-scroll").scrollHeight') == height + 56
+    wait(lambda: execute('return document.querySelector(".uc-stream-meta").textContent==="28 条记录" && document.querySelector(".history-scroll").getAttribute("aria-busy")==="false"'), 'background insertion reached main UI')
+    assert execute('return document.querySelector(".history-scroll").scrollHeight') == height + 75
     assert aligned(), 'prepending a record moved the record being read'
     assert execute('return document.querySelector(".clip-row.selected").dataset.clipId===window.__scrollFixture.id'), 'background insertion changed selection'
 
     # Resize an offscreen row as a delayed media layout would, without capture privileges.
     execute('document.querySelector(".clip-row").style.height="140px";return true')
     wait(aligned, 'late row expansion preserves viewport')
-    assert execute('return document.querySelector(".history-scroll").scrollHeight') == height + 56
+    assert execute('return document.querySelector(".history-scroll").scrollHeight') == height + 75
     execute('document.querySelector(".clip-row").style.height="";return true')
     wait(aligned, 'late row collapse preserves viewport')
 
@@ -42,8 +44,8 @@ def run(invoke, execute, click, wait, capture):
       const items = document.querySelectorAll('.action-menu [role=menuitem]');
       [...items].find(item => item.textContent.trim() === '查看完整内容').click();
     """)
-    wait(lambda: execute('return document.querySelector(".history-panel").hidden'), 'preview opened')
-    click('[aria-label="返回历史列表"]')
+    wait(lambda: execute('return !!document.querySelector(".detail-panel")?.clientHeight'), 'preview opened')
+    click('.uc-panel-close-btn')
     wait(aligned, 'preview return preserves viewport')
 
     # Opening preview in the same task as a programmatic scroll must save the
@@ -54,17 +56,18 @@ def run(invoke, execute, click, wait, capture):
       window.__scrollFixture={id:r.dataset.clipId,offset:r.getBoundingClientRect().top-v.getBoundingClientRect().top};
       v.dispatchEvent(new KeyboardEvent('keydown',{key:' ',code:'Space',bubbles:true,cancelable:true}));return true;
     ''')
-    wait(lambda: execute('return document.querySelector(".history-panel").hidden'), 'preview opened before scroll event')
-    click('[aria-label="返回历史列表"]')
+    wait(lambda: execute('return !!document.querySelector(".detail-panel")?.clientHeight'), 'preview opened before scroll event')
+    click('.uc-panel-close-btn')
     wait(aligned, 'pre-hide snapshot survives preview without a scroll event')
 
+    click('.search-toggle')
     click('[aria-label="内容类型"]')
     click('.action-menu button[value="image"]')
     wait(lambda: execute('return document.querySelectorAll(".clip-row").length===0 && document.querySelector(".history-scroll").getAttribute("aria-busy")==="false"'), 'explicit filter completed')
     assert execute('return document.querySelector(".history-scroll").scrollTop===0')
     click('[aria-label="内容类型"]')
     click('.action-menu button[value="all"]')
-    wait(lambda: execute('return document.querySelector(".row-position")?.textContent==="1" && document.querySelector(".capture-toggle [aria-live=polite]").textContent==="28"'), 'filter cleared')
+    wait(lambda: execute('return document.querySelector(".row-position")?.textContent==="1" && document.querySelector(".uc-stream-meta").textContent==="28 条记录"'), 'filter cleared')
     assert execute('return document.querySelector(".history-scroll").scrollTop===0')
 
     added = invoke('create_text', {'text': '顶部浏览时的新记录', 'collectionId': None})
@@ -72,4 +75,4 @@ def run(invoke, execute, click, wait, capture):
     wait(lambda: execute('return document.querySelector(".clip-row").dataset.clipId===arguments[0]', [added['value']]), 'top follows newest record')
     assert execute('return document.querySelector(".history-scroll").scrollTop===0')
     capture('stable-scroll-main')
-    print('PASS viewport: fixed 56px rows and initial extent, background prepend and selection, late expansion/collapse, preview return, filter reset and top-follow', flush=True)
+    print('PASS viewport: fixed 68px rows and initial extent, background prepend and selection, late expansion/collapse, preview return, filter reset and top-follow', flush=True)

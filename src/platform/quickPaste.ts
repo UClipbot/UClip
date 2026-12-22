@@ -1,7 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { formatHistoryDate, formatHistoryTime, formatTimestamp, type Values } from '../i18n';
 import type {
-  ClipVersion,
+  QuickPasteIntent,
+  QuickPasteOpen,
   CopyResult,
   ErrorCode,
   QuickPasteItem,
@@ -21,10 +23,22 @@ export const pinQuickPasteImage = (
   search?: number,
   keepOpen = false,
 ) => invoke<void>('pin_quick_paste_image', { token, slot, search, keepOpen });
-export const editQuickPaste = (token: string, slot: number, search?: number) =>
-  invoke<void>('edit_quick_paste', { token, slot, search });
+export const changeQuickPastePin = (
+  token: string,
+  slot: number,
+  pinned: boolean,
+  search?: number,
+) => invoke<QuickPasteSnapshot | null>('change_quick_paste_pin', { token, slot, pinned, search });
+export const trashQuickPasteItem = (token: string, slot: number, search?: number) =>
+  invoke<QuickPasteSnapshot | null>('trash_quick_paste_item', { token, slot, search });
+export const editQuickPaste = (
+  token: string,
+  slot: number,
+  search?: number,
+  intent: QuickPasteIntent = 'edit',
+) => invoke<void>('edit_quick_paste', { token, slot, search, intent });
 export const takePendingQuickPasteEdit = () =>
-  invoke<ClipVersion | null>('take_pending_quick_paste_edit');
+  invoke<QuickPasteOpen | null>('take_pending_quick_paste_edit');
 export const onQuickPasteEditRequested = (handler: () => void) =>
   getCurrentWebviewWindow().listen('quick-paste-edit-requested', handler);
 export const fitQuickPaste = (token: string, height: number) =>
@@ -98,6 +112,73 @@ export function quickPasteFinalKeyCollidesWithVi(
   viMode: boolean,
 ): boolean {
   return viMode && !!finalKey && VI_QUICK_PASTE_COLLIDING_CODES.has(finalKey);
+}
+
+export const QUICK_PANEL_ROW_SELECTOR = 'button[data-quick-slot]';
+
+export function quickPasteRowButtons(list: ParentNode | null): HTMLButtonElement[] {
+  return list ? Array.from(list.querySelectorAll<HTMLButtonElement>(QUICK_PANEL_ROW_SELECTOR)) : [];
+}
+
+export function isQuickPasteRowSelectButton(
+  target: EventTarget | null,
+  list: ParentNode | null,
+): target is HTMLButtonElement {
+  if (!target || typeof target !== 'object') return false;
+  const candidate = target as Partial<HTMLButtonElement>;
+  if (candidate.tagName !== 'BUTTON' || typeof candidate.hasAttribute !== 'function') return false;
+  if (!candidate.hasAttribute('data-quick-slot')) return false;
+  if (!list) return true;
+  return typeof (list as Node).contains === 'function' && (list as Node).contains(target as Node);
+}
+
+export function isQuickPasteListContext(
+  target: EventTarget | null,
+  main: HTMLElement | null,
+  list: HTMLElement | null,
+  body: HTMLElement | null,
+): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const element = target as Partial<HTMLElement>;
+  if (typeof element.matches === 'function' && element.matches('input, textarea, select')) {
+    return false;
+  }
+  if (element.isContentEditable) return false;
+  return (
+    target === main ||
+    target === body ||
+    target === list ||
+    isQuickPasteRowSelectButton(target, list)
+  );
+}
+
+export function formatQuickPasteTimestamp(
+  capturedAt: string | null | undefined,
+  now = new Date(),
+): { label: string; full: string } {
+  if (!capturedAt) return { label: '', full: '' };
+  const timestamp = Number(capturedAt);
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return { label: '', full: '' };
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return { label: '', full: '' };
+  const label =
+    date.toDateString() === now.toDateString()
+      ? formatHistoryTime(timestamp)
+      : formatHistoryDate(timestamp, now);
+  return { label, full: formatTimestamp(timestamp) };
+}
+
+export function quickPasteItemSummary(
+  item: Pick<QuickPasteItem, 'kind' | 'text' | 'fileCount'>,
+  translate: (key: string, values?: Values) => string,
+): string {
+  if (item.kind === 'files') {
+    return translate('0_file_references', { 0: item.fileCount ?? 0 });
+  }
+  if (item.kind === 'image') {
+    return item.text.trim() || translate('image');
+  }
+  return item.text;
 }
 
 /** Pure layout sum behind quickPasteWindowHeight: panel chrome, visible blocks and flex gaps. */

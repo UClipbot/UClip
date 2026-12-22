@@ -12,7 +12,6 @@ import { matchingAiCommands, parseAiCommand, type AiCommandName } from '../platf
 import { AiInputHistory } from '../platform/aiInputHistory';
 import { AiAttachmentCards } from './AiAttachmentCards';
 import { AiCommandMenu } from './AiCommandMenu';
-import { AiPanelResizer } from './AiPanelResizer';
 import { AiRecentSearches } from './AiRecentSearches';
 import {
   aiClient,
@@ -137,7 +136,6 @@ export interface AiAssistantBarProps {
   savingDisabled?: boolean;
   preview: AiPreview | null;
   onPreviewChange: (preview: AiPreview | null) => void;
-  onClose: () => void;
   onOpenSettings: () => void;
   onSaveResult: (text: string) => Promise<boolean>;
   onNotify: (message: string) => void;
@@ -153,7 +151,6 @@ export default function AiAssistantBar({
   savingDisabled = false,
   preview,
   onPreviewChange,
-  onClose,
   onOpenSettings,
   onSaveResult,
   onNotify,
@@ -811,15 +808,6 @@ export default function AiAssistantBar({
               <Icon name="settings" size={14} />
             </button>
           )}
-          <button
-            type="button"
-            className="icon-button ai-header-button"
-            aria-label={t('ai_close')}
-            title={`${t('ai_close')} (Esc)`}
-            onClick={onClose}
-          >
-            <Icon name="close" size={14} />
-          </button>
         </div>
       </div>
 
@@ -1121,7 +1109,6 @@ export default function AiAssistantBar({
           onTrashFailed={(message) => finishHistory(message, true)}
         />
       )}
-      <AiPanelResizer />
       {panel}
     </>
   );

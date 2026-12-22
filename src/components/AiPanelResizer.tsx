@@ -8,19 +8,21 @@ import {
 } from '../platform/aiPanelWidth';
 import { PanelResizer } from './PanelResizer';
 
-export function AiPanelResizer() {
+export function AiPanelResizer({ reservedWidth }: { reservedWidth: number }) {
   const [preferred, setPreferred] = useState(() => readStoredAiPanelWidth());
 
   return (
     <PanelResizer
       panel="ai-panel"
       side="right"
-      controls="ai-assistant-panel"
+      controls="right-inspector-panel"
       label={t('ai_panel_resize')}
       title={t('ai_panel_resize_hint')}
       preferred={preferred}
-      getBounds={aiPanelWidthBounds}
-      resolveWidth={resolveAiPanelWidth}
+      getBounds={(available) => aiPanelWidthBounds(available - reservedWidth)}
+      resolveWidth={(width, available, viewport) =>
+        resolveAiPanelWidth(width, available - reservedWidth, viewport)
+      }
       onChange={(next) => {
         setPreferred(next);
         writeStoredAiPanelWidth(next);

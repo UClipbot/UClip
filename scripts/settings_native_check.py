@@ -6,18 +6,22 @@ import time
 
 
 def run(invoke, invoke_current, execute, execute_main, click, close_settings, switch_window, wait, capture, env, directory):
-    wait(lambda: execute('return !!document.querySelector(".topbar:not([hidden]) #history-search")'), 'search shown by default')
-    assert execute('const search=document.querySelector(".search-box").getBoundingClientRect(), filters=document.querySelector(".filter-bar").getBoundingClientRect();return !document.querySelector(".window-titlebar input") && search.right <= filters.left && Math.abs(search.top-filters.top) <= 1 && !!document.querySelector(".statusbar .capture-toggle")')
+    wait(lambda: execute('return !!document.querySelector("#history-search-panel")?.hidden && !document.querySelector(".collection-sidebar, .detail-panel")'), 'panels collapsed by default')
+    click('.search-toggle')
+    wait(lambda: execute('return !!document.querySelector(".topbar:not([hidden]) #history-search")'), 'search opened')
+    assert execute('const search=document.querySelector(".search-box").getBoundingClientRect(), filters=document.querySelector(".filter-bar").getBoundingClientRect();return !document.querySelector(".window-titlebar input") && search.right <= filters.left && Math.abs((search.top+search.bottom)-(filters.top+filters.bottom)) <= 2 && !!document.querySelector(".uc-header .uc-capture-btn")')
     assert execute('return document.querySelector(".filter-bar").getBoundingClientRect().height <= 36')
 
-    # Search and filters must remain blocked while a main-window dialog is open.
+    # Block the main actions during a dialog, keeping window management available.
     click('[aria-label="更多选项"]')
     click('[data-testid="new-text"]')
     assert execute('return document.querySelector(".app-shell").inert && !!document.querySelector(".app-shell #history-search")')
+    assert execute('return !!document.querySelector(".uc-header .search-toggle").closest("[inert]") && !document.querySelector(".window-controls").closest("[inert]")')
     click('[aria-label="关闭面板"]')
     assert execute('return !document.querySelector(".app-shell").inert')
 
-    assert execute('return !document.querySelector(".filter-bar .app-more") && !document.querySelector(".listening-dot")')
+    assert execute('return !document.querySelector(".uc-header .app-more").closest("[inert]")')
+    click('.search-toggle')
     assert not invoke('set_hardware_acceleration', {'enabled': True})['ok'], 'main can only read the graphics setting'
     click('[data-testid="footer-settings"]')
     assert execute('return document.body.classList.contains("settings-window") && document.querySelector(".app-shell").hidden && document.querySelectorAll(".modal .window-titlebar button").length === 3')
@@ -51,7 +55,7 @@ def run(invoke, invoke_current, execute, execute_main, click, close_settings, sw
     for theme in ['light', 'dark']:
         click(f'#theme option[value="{theme}"]')
         wait(lambda: execute_main('return document.documentElement.dataset.theme === arguments[0]', [theme]), 'main theme refresh')
-    for shown in [False, True]:
+    for shown in [True, False]:
         wait(lambda: execute('return !document.querySelector("#show-search-by-default").disabled'), 'search setting ready')
         click('#show-search-by-default')
         wait(lambda: invoke('get_settings')['value']['showSearchByDefault'] == shown, 'saved search default')
@@ -90,10 +94,10 @@ def run(invoke, invoke_current, execute, execute_main, click, close_settings, sw
         click(selector)
         wait(lambda: execute('return document.documentElement.dataset.theme===arguments[0]', [theme]), 'footer theme applied')
     def pin(desired):
-        wait(lambda: execute('return !document.querySelector(".footer-tools [aria-label=固定窗口]").disabled'), 'footer pin ready')
-        click('.footer-tools [aria-label="固定窗口"]')
+        wait(lambda: execute('return !document.querySelector(".uc-header [aria-label=固定窗口]").disabled'), 'footer pin ready')
+        click('.uc-header [aria-label="固定窗口"]')
         wait(lambda: invoke('desktop_status')['value']['preferences']['autoHide'] == (not desired), 'footer pin preference saved')
-        wait(lambda: execute('return document.querySelector(".footer-tools [aria-label=固定窗口]").getAttribute("aria-pressed") === arguments[0]', [str(desired).lower()]), 'footer pin reflects committed state')
+        wait(lambda: execute('return document.querySelector(".uc-header [aria-label=固定窗口]").getAttribute("aria-pressed") === arguments[0]', [str(desired).lower()]), 'footer pin reflects committed state')
 
     receiver = subprocess.Popen(['/usr/bin/python3', 'scripts/paste-receiver.py', str(Path(directory, 'footer-receiver.json'))], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -132,11 +136,11 @@ def run(invoke, invoke_current, execute, execute_main, click, close_settings, sw
         with sqlite3.connect(database) as connection:
             connection.execute("CREATE TRIGGER fixture_footer_pin_failure BEFORE UPDATE ON desktop_preferences BEGIN SELECT RAISE(ABORT,'fixture'); END")
         try:
-            wait(lambda: execute('return !document.querySelector(".footer-tools [aria-label=固定窗口]").disabled'), 'pin failure fixture ready')
-            click('.footer-tools [aria-label="固定窗口"]')
+            wait(lambda: execute('return !document.querySelector(".uc-header [aria-label=固定窗口]").disabled'), 'pin failure fixture ready')
+            click('.uc-header [aria-label="固定窗口"]')
             wait(lambda: execute('return document.querySelector(".toast")?.textContent.includes("本地保存失败")'), 'unpin save failure feedback')
             assert invoke('desktop_status')['value']['preferences'] == before
-            wait(lambda: execute('const e=document.querySelector(".footer-tools [aria-label=固定窗口]");return !e.disabled && e.getAttribute("aria-pressed")==="true"'), 'failed unpin remains highlighted')
+            wait(lambda: execute('const e=document.querySelector(".uc-header [aria-label=固定窗口]");return !e.disabled && e.getAttribute("aria-pressed")==="true"'), 'failed unpin remains highlighted')
             assert '_NET_WM_STATE_ABOVE' in subprocess.check_output(['xprop', '-id', xid, '_NET_WM_STATE'], env=env, text=True)
         finally:
             with sqlite3.connect(database) as connection:
@@ -151,14 +155,14 @@ def run(invoke, invoke_current, execute, execute_main, click, close_settings, sw
 
     status = invoke('clipboard_status')['value']
     if status['available']:
-        wait(lambda: execute('return !document.querySelector(".capture-toggle").disabled'), 'listener ready')
+        wait(lambda: execute('return !document.querySelector(".uc-capture-btn").disabled'), 'listener ready')
         initially_enabled = status['policy']['enabled']
         for enabled in [not initially_enabled, initially_enabled]:
-            click('.capture-toggle')
+            click('.uc-capture-btn')
             wait(lambda: invoke('clipboard_status')['value']['policy']['enabled'] == enabled, 'listener policy commit')
-            wait(lambda: execute('return !document.querySelector(".capture-toggle").disabled'), 'listener mutation settled')
+            wait(lambda: execute('return !document.querySelector(".uc-capture-btn").disabled'), 'listener mutation settled')
     else:
-        assert execute('return document.querySelector(".capture-toggle").disabled')
+        assert execute('return document.querySelector(".uc-capture-btn").disabled')
         print('LIMIT: capture unavailable in this display; listener disabled state verified', flush=True)
     for text in ['明天 10:00 确认窗口交互\n完成主窗搜索与独立设置窗的体验。', 'npm run tauri:dev', 'https://example.com/design-notes']:
         assert invoke('create_text', {'text': text, 'collectionId': None})['ok']

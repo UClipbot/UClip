@@ -16,6 +16,7 @@ export interface Clip {
   content: string;
   source: string;
   sourceApp?: string;
+  sourceHost?: string;
   time: string;
   day: string;
   pinned: boolean;
@@ -44,6 +45,7 @@ export const initialClips: Clip[] = [
     type: 'text',
     title: '让灵感，随手可得。',
     source: '备忘录',
+    sourceHost: 'Studio-Mac',
     time: '10:42',
     day: 'today',
     pinned: true,
@@ -57,6 +59,7 @@ export const initialClips: Clip[] = [
     title: 'Linear — Plan and build products',
     content: 'https://linear.app/features',
     source: '浏览器',
+    sourceHost: 'Design-MBP',
     time: '10:38',
     day: 'today',
     pinned: false,
@@ -69,6 +72,7 @@ export const initialClips: Clip[] = [
     content: '一份关于山野、留白和慢节奏的视觉练习。',
     image: alpineStudy,
     source: '设计工具',
+    sourceHost: 'Work-iPhone',
     time: '10:26',
     day: 'today',
     pinned: false,
@@ -82,6 +86,7 @@ export const initialClips: Clip[] = [
     content:
       'function debounce<T extends (...args: never[]) => void>(\n  callback: T,\n  delay = 200,\n) {\n  let timer: ReturnType<typeof setTimeout>;\n\n  return (...args: Parameters<T>) => {\n    clearTimeout(timer);\n    timer = setTimeout(() => callback(...args), delay);\n  };\n}',
     source: '代码编辑器',
+    sourceHost: 'Studio-Mac',
     time: '10:12',
     day: 'today',
     pinned: true,
@@ -95,6 +100,7 @@ export const initialClips: Clip[] = [
     content:
       '周五 14:30 · 产品与设计评审\n\n— 确认第一版交互流程\n— 走查深色与浅色主题\n— 验证搜索和键盘操作\n— 整理下一轮反馈',
     source: '团队文档',
+    sourceHost: 'Design-MBP',
     time: '09:56',
     day: 'today',
     pinned: false,
@@ -106,6 +112,7 @@ export const initialClips: Clip[] = [
     title: 'brand-assets.zip',
     content: '/example/design/brand-assets.zip',
     source: '文件管理器',
+    sourceHost: 'Work-iPhone',
     time: '09:41',
     day: 'today',
     pinned: false,
@@ -119,6 +126,7 @@ export const initialClips: Clip[] = [
     content:
       '设计不是添加更多，而是留下恰好的东西。\n\n把信息放在触手可及的位置，把不需要的东西留在视线之外。',
     source: '阅读笔记',
+    sourceHost: 'Studio-Mac',
     time: '09:24',
     day: 'today',
     pinned: false,
@@ -130,6 +138,7 @@ export const initialClips: Clip[] = [
     title: 'The beauty of building small',
     content: 'https://github.com/collections/design-essentials',
     source: '浏览器',
+    sourceHost: 'Design-MBP',
     time: '18:32',
     day: 'yesterday',
     pinned: true,
@@ -141,6 +150,7 @@ export const initialClips: Clip[] = [
     title: '一抹山野的颜色',
     content: '#B5CDA3\n\nMoss / 苔序\n带一点温度的鼠尾草绿。',
     source: '设计工具',
+    sourceHost: 'Work-iPhone',
     time: '17:45',
     day: 'yesterday',
     pinned: false,
@@ -152,6 +162,7 @@ export const initialClips: Clip[] = [
     title: '明天的第一件小事',
     content: '先做好一件小事，再开始下一件。\n\n关掉不需要的标签页，留一点时间给自己。',
     source: '备忘录',
+    sourceHost: 'Studio-Mac',
     time: '16:08',
     day: 'yesterday',
     pinned: false,
@@ -163,6 +174,7 @@ export const initialClips: Clip[] = [
     title: 'Tauri — Create small, fast applications',
     content: 'https://v2.tauri.app/',
     source: '浏览器',
+    sourceHost: 'Design-MBP',
     time: '15:20',
     day: 'yesterday',
     pinned: false,
@@ -174,6 +186,7 @@ export const initialClips: Clip[] = [
     title: '交互方案_v2.fig',
     content: '/example/design/交互方案_v2.fig',
     source: '文件管理器',
+    sourceHost: 'Work-iPhone',
     time: '14:02',
     day: 'yesterday',
     pinned: false,
@@ -205,7 +218,7 @@ export function queryClips(
   if (oldest) scoped.reverse();
   const items = query
     ? scoped.flatMap((clip, index) => {
-        const text = `${clip.title}\n${clip.content}\n${clip.source}\n${clip.note ?? ''}`;
+        const text = `${clip.title}\n${clip.content}\n${clip.source}\n${clip.sourceHost ?? ''}\n${clip.note ?? ''}`;
         const matches = text.matchAll(expression);
         const first = matches.next().value;
         if (!first) return [];

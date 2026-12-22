@@ -56,7 +56,7 @@ pub struct HistoryFilter {
 struct HistoryWindowSpec {
     ids: Option<Arc<HashSet<String>>>,
     query: String,
-    // Ordinary search also matches generated image labels. Structured filters
+    // Ordinary search also matches host names and image labels. Structured filters
     // only operate on stored text, file paths and notes.
     field: Option<HistoryMatchField>,
     regex: bool,
@@ -218,6 +218,15 @@ pub fn pattern(value: &str, literal: bool) -> Result<Regex, AppError> {
     .build()
     .map_err(|_| AppError::new(ErrorCode::InvalidPattern))
 }
+pub(crate) fn valid_host(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name.trim() == name
+        && !name.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
 pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -429,11 +438,11 @@ impl Storage {
         let id = existing.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let previous_bytes = history_payload_bytes(&tx)?;
         let revision: i64 = tx.query_row(
-            "INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,captured_at,sequence,origin,collection,revision,source_app)
-             VALUES(?1,?2,?3,X'',?4,?5,?6,?7,?8,?9,?10,?11,0,?12)
-             ON CONFLICT(id) DO UPDATE SET captured_at=excluded.captured_at,sequence=excluded.sequence,revision=clips.revision+1,source_app=excluded.source_app
+            "INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,captured_at,sequence,origin,collection,revision,source_app,source_host)
+             VALUES(?1,?2,?3,X'',?4,?5,?6,?7,?8,?9,?10,?11,0,?12,?13)
+             ON CONFLICT(id) DO UPDATE SET captured_at=excluded.captured_at,sequence=excluded.sequence,revision=clips.revision+1,source_app=excluded.source_app,source_host=excluded.source_host
              RETURNING revision",
-            params![id, kind_name(kind), text, width, height, count, fingerprint, now(), sequence, if captured {"capture"} else {"manual"}, collection_id, source_app],
+            params![id, kind_name(kind), text, width, height, count, fingerprint, now(), sequence, if captured {"capture"} else {"manual"}, collection_id, source_app, self.source_host],
             |row| row.get(0),
         )?;
         if is_new {
@@ -796,7 +805,7 @@ impl Storage {
             Cow::Borrowed("text")
         };
         let mut statement = connection.prepare(&format!(
-            "SELECT id,kind,{text_column},captured_at,last_used_at,width,height,file_count,revision,origin,pinned,collection,source_app,note
+            "SELECT id,kind,{text_column},captured_at,last_used_at,width,height,file_count,revision,origin,pinned,collection,source_app,note,source_host
              FROM clips WHERE {filter} ORDER BY pinned DESC,{order} DESC,id {paging}"
         ))?;
         let mut rows = statement.query(params_from_iter(&values))?;
@@ -873,8 +882,12 @@ impl Storage {
             let searchable_note = note
                 .as_deref()
                 .filter(|_| spec.field != Some(HistoryMatchField::Content));
+            let source_host = row.get_ref(14)?.as_str().ok();
             if matcher.as_ref().is_some_and(|regex| {
-                !matches_content && !searchable_note.is_some_and(|note| regex.is_match(note))
+                !(matches_content
+                    || searchable_note.is_some_and(|note| regex.is_match(note))
+                    || (spec.field.is_none()
+                        && source_host.is_some_and(|host| regex.is_match(host))))
             }) {
                 continue;
             }
@@ -942,6 +955,7 @@ impl Storage {
                     kind,
                     manual: row.get::<_, String>(9)? == "manual",
                     source_app: row.get(12)?,
+                    source_host: source_host.map(str::to_owned),
                     note,
                     original_position: matcher.as_ref().map(|_| original_position),
                     pinned: row.get(10)?,
@@ -1017,7 +1031,7 @@ impl Storage {
             (Cow::Owned(format!("CASE WHEN kind='text' THEN substr(CAST(text AS BLOB),1,{HISTORY_PREVIEW_BYTES}) ELSE X'' END, file_count")), "LIMIT ?1")
         };
         let mut statement = snapshot.prepare(&format!(
-            "SELECT id, revision, kind, {projection} FROM clips
+            "SELECT id, revision, kind, {projection}, pinned, source_app, captured_at, source_host, origin FROM clips
              WHERE {filter} ORDER BY {order} DESC,id {paging}",
         ))?;
         let mut rows = if matcher.is_some() {
@@ -1060,6 +1074,10 @@ impl Storage {
                 };
                 if !matches_content
                     && !row
+                        .get_ref("source_host")?
+                        .as_str()
+                        .is_ok_and(|host| matcher.is_match(host))
+                    && !row
                         .get_ref(5)?
                         .as_str()
                         .is_ok_and(|note| matcher.is_match(note))
@@ -1071,6 +1089,14 @@ impl Storage {
                 id: row.get(0)?,
                 revision: row.get::<_, i64>(1)?.to_string(),
                 item: crate::QuickPasteItem {
+                    manual: row
+                        .get_ref("origin")?
+                        .as_str()
+                        .is_ok_and(|origin| origin == "manual"),
+                    pinned: row.get("pinned")?,
+                    source_app: row.get("source_app")?,
+                    source_host: row.get("source_host")?,
+                    captured_at: row.get::<_, i64>("captured_at")?.to_string(),
                     kind,
                     text: if kind == ClipKind::Text {
                         text.chars().take(HISTORY_PREVIEW_CHARS).collect()

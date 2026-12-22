@@ -29,6 +29,13 @@ def run(invoke, execute, click, close_settings, env, directory, capture, execute
         g = geometry()
         return execute_main('return [innerWidth,innerHeight]') == [g['WIDTH'], g['HEIGHT']]
 
+    def move_to(selector):
+        x, y = execute_main("""
+            const r = document.querySelector(arguments[0]).getBoundingClientRect();
+            return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)];
+        """, [selector])
+        output('xdotool', 'mousemove', '--window', window(), str(x), str(y))
+
     def decorations(native):
         text = output('xprop', '-id', window(), '_MOTIF_WM_HINTS')
         values = re.findall(r'0x[0-9a-f]+', text)
@@ -43,23 +50,54 @@ def run(invoke, execute, click, close_settings, env, directory, capture, execute
         click('[data-testid="open-settings"]')
         wait(lambda: execute('const e=document.querySelector(arguments[0]); return e && !e.disabled', ['[aria-label="使用系统原生标题栏"]']), 'titlebar setting ready')
 
+    def check_toolbar(custom):
+        assert execute_main("""
+            const header = document.querySelector('.uc-header');
+            if (!header || !!header.closest('.window-titlebar') !== arguments[0]) return false;
+            const buttons = [...document.querySelectorAll('.uc-header button, .window-controls button')];
+            const bounds = buttons.map(e => e.getBoundingClientRect()).sort((a,b) => a.left - b.left);
+            return document.querySelectorAll('.uc-header').length === 1 &&
+                document.querySelectorAll('.window-controls button').length === (arguments[0] ? 3 : 0) &&
+                ['.search-toggle','.uc-capture-btn','.uc-pin-window-btn','[data-testid=footer-settings]','.app-more']
+                    .every(s => header.querySelectorAll(s).length === 1) &&
+                document.querySelector('#history-search-panel').hidden &&
+                document.querySelector('.uc-stream-bar').getBoundingClientRect().top <= 46 &&
+                bounds.every((r,i) => r.top >= 0 && r.bottom <= 46 && r.width >= 22 &&
+                    r.height >= 22 && r.right <= innerWidth && r.left >= (bounds[i-1]?.right ?? 0));
+        """, [custom]), 'main actions and window controls must fit in one row'
+
     initial = action('desktop_status')
     assert initial['preferences']['closeToTray'] and not initial['preferences']['autoHide'], initial
     assert initial['autostartEnabled'] and not initial['preferences']['nativeTitlebar'], initial
     wait(lambda: execute_main('return !!document.querySelector(".window-titlebar")'), 'custom titlebar by default')
     wait(lambda: decorations(False), 'custom native window by default')
     wait(lambda: '_NET_WM_STATE_ABOVE' in output('xprop', '-id', window(), '_NET_WM_STATE'), 'topmost by default')
+    wait(lambda: execute_main('return !!document.querySelector(".uc-stream-bar")'), 'main toolbar ready')
+    check_toolbar(True)
+    original = geometry()
+    output('xdotool', 'windowsize', window(), '480', '390')
+    wait(lambda: execute_main('return innerWidth===480 && innerHeight===390'), 'minimum window size')
+    check_toolbar(True)
+    move_to('.uc-header .search-toggle')
+    for hidden in (False, True):
+        output('xdotool', 'click', '1')
+        wait(lambda: execute_main('return document.querySelector("#history-search-panel").hidden') == hidden,
+             'titlebar search button toggles search at minimum width')
+    output('xdotool', 'windowsize', window(), str(original['WIDTH']), str(original['HEIGHT']))
+    wait(lambda: execute_main('return innerWidth') == original['WIDTH'], 'restore initial width')
     settings()
     assert execute('const rows=Array.from(document.querySelectorAll(".setting-row")).filter(e=>["关闭窗口后常驻","固定窗口","登录时启动"].some(t=>e.textContent.includes(t)));return rows.length===3 && rows.every(e=>e.querySelector("input").checked)')
     click('[aria-label="使用系统原生标题栏"]')
     wait(lambda: action('desktop_status')['preferences']['nativeTitlebar'], 'native titlebar can be enabled')
     wait(lambda: decorations(True), 'native decorations can be enabled')
     wait(lambda: not execute_main('return !!document.querySelector(".window-titlebar")'), 'custom controls removed')
+    check_toolbar(False)
     wait(lambda: execute('return !document.querySelector(arguments[0]).disabled', ['[aria-label="使用系统原生标题栏"]']), 'native setting settled')
     click('[aria-label="使用系统原生标题栏"]')
     wait(lambda: not action('desktop_status')['preferences']['nativeTitlebar'], 'custom titlebar committed')
     wait(lambda: execute_main('return !!document.querySelector(".window-titlebar")'), 'custom controls rendered')
     wait(lambda: decorations(False), 'OS decorations removed')
+    check_toolbar(True)
     for theme in ('light', 'dark'):
         click(f'#theme option[value="{theme}"]')
         wait(lambda: execute('return document.documentElement.dataset.theme===arguments[0]', [theme]), theme + ' titlebar theme')
@@ -118,8 +156,11 @@ def run(invoke, execute, click, close_settings, env, directory, capture, execute
     finally:
         subprocess.run(['xdotool', 'mouseup', '1'], env=env, check=True)
     wait(lambda: position() != (x, y), 'custom titlebar moves the native window')
-    x, y = position()
-    subprocess.run(['xdotool', 'mousemove', str(x + 20), str(y + 17), 'click', '--repeat', '2', '--delay', '100', '1'], env=env, check=True)
+    # A click at the drag origin can be counted as the second click by WebKit.
+    move_to('.window-titlebar-spacer')
+    # Give the window manager time to start the native drag before releasing.
+    output('xdotool', 'mousedown', '1', 'sleep', '.06', 'mouseup', '1', 'sleep', '.09',
+           'mousedown', '1', 'sleep', '.06', 'mouseup', '1')
     wait(lambda: '_NET_WM_STATE_MAXIMIZED_VERT' in output('xprop', '-id', window(), '_NET_WM_STATE'), 'titlebar double-click maximizes')
     wait(layout, 'double-click maximized layout settled')
     click('[aria-label="最大化或还原窗口"]')

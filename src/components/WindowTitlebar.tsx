@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import appIcon from '../../assets/app-icon.svg';
 import { t } from '../i18n';
 import { Icon } from './Icon';
@@ -5,6 +6,7 @@ import { Icon } from './Icon';
 export function WindowTitlebar({
   title = 'UClip',
   titleId,
+  children,
   onDrag,
   onMinimize,
   onToggleMaximized,
@@ -12,6 +14,7 @@ export function WindowTitlebar({
 }: {
   title?: string;
   titleId?: string;
+  children?: ReactNode;
   onDrag: () => void;
   onMinimize?: () => void;
   onToggleMaximized: () => void;
@@ -19,10 +22,17 @@ export function WindowTitlebar({
 }) {
   return (
     <div
-      className="window-titlebar"
+      className={children ? 'window-titlebar window-titlebar--merged' : 'window-titlebar'}
       aria-label={t('window_title_bar')}
       onMouseDown={(event) => {
-        if (event.button !== 0 || (event.target as Element).closest('button')) return;
+        if (
+          event.button !== 0 ||
+          (event.target as Element).closest(
+            'button, a, input, select, textarea, [role="button"], [inert]',
+          )
+        ) {
+          return;
+        }
         event.preventDefault();
         if (event.detail === 2) onToggleMaximized();
         else onDrag();
@@ -39,13 +49,21 @@ export function WindowTitlebar({
         />
         {titleId ? <h2 id={titleId}>{title}</h2> : <span>{title}</span>}
       </div>
+      {children}
+      {children && <span className="window-titlebar-divider" aria-hidden="true" />}
       <div className="window-controls">
         {onMinimize && (
-          <button aria-label={t('minimize_window')} title={t('minimize')} onClick={onMinimize}>
+          <button
+            type="button"
+            aria-label={t('minimize_window')}
+            title={t('minimize')}
+            onClick={onMinimize}
+          >
             <Icon name="minimize" size={14} />
           </button>
         )}
         <button
+          type="button"
           aria-label={t('maximize_or_restore_window')}
           title={t('maximize_or_restore')}
           onClick={onToggleMaximized}
@@ -53,6 +71,7 @@ export function WindowTitlebar({
           <Icon name="maximize" size={14} />
         </button>
         <button
+          type="button"
           className="window-close"
           aria-label={t('close_window')}
           title={t('close')}
