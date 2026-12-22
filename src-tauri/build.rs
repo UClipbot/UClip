@@ -40,6 +40,7 @@ fn main() {
             "remote_file_status",
             "upload_remote_file",
             "download_remote_file",
+            "delete_remote_file",
             "export_sync_qr",
             "save_sync_qr",
             "read_sync_qr",

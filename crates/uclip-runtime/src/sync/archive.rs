@@ -61,7 +61,7 @@ impl Area {
     pub fn matches_lookup(self, name: &str) -> bool {
         match self {
             Self::Manifests => self.matches(name),
-            Self::Objects => self.matches(name) || name.ends_with(".ufile"),
+            Self::Objects => self.matches(name) || is_remote_file_object(name),
         }
     }
 
@@ -71,6 +71,13 @@ impl Area {
             Self::Objects => "objects",
         }
     }
+}
+
+/// Only the names derived by remote_file_object_name are valid snapshot targets.
+pub(super) fn is_remote_file_object(name: &str) -> bool {
+    name.strip_suffix(".ufile").is_some_and(|stem| {
+        stem.len() == 64 && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 pub(super) fn seal_object(key: &[u8; 32], name: &str, data: &[u8]) -> Result<Vec<u8>, AppError> {
@@ -230,6 +237,7 @@ pub(super) trait ArchiveStore {
             .collect()
     }
     fn remove_manifest(&mut self, name: &str) -> Result<(), AppError>;
+    fn remove_remote_file(&mut self, name: &str) -> Result<(), AppError>;
     fn manifest_backlog_limit(&self) -> Option<usize> {
         None
     }
@@ -1862,6 +1870,14 @@ mod tests {
         }
 
         fn remove_manifest(&mut self, name: &str) -> Result<(), AppError> {
+            self.entries.remove(name);
+            Ok(())
+        }
+
+        fn remove_remote_file(&mut self, name: &str) -> Result<(), AppError> {
+            if !is_remote_file_object(name) {
+                return Err(invalid());
+            }
             self.entries.remove(name);
             Ok(())
         }

@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useEffect, useReducer, useRef, useState } from 'react';
 import type {
+  ClipVersion,
   RemoteFileDownloadResult,
   RemoteFileStatus,
   RemoteFileUploadResult,
@@ -22,8 +23,17 @@ export type RemoteFilePanelState = Probe & {
   busy: boolean;
   pending: boolean;
   transfer: () => void;
+  requestDelete: () => void;
   recheck: () => void;
 };
+
+type DeleteDraft = {
+  clip: ClipVersion;
+  title: string;
+  error?: string;
+  retryable: boolean;
+};
+
 export function formatRemoteFileBytes(bytes: number): string {
   const units = ['B', 'KiB', 'MiB'];
   let value = Math.max(0, bytes);
@@ -73,57 +83,157 @@ export function mapRemoteFileDownloadError(error: unknown): string {
   }
 }
 
+export function mapRemoteFileDeleteError(error: unknown): string {
+  const safe = safeError(error);
+  switch (safe.code) {
+    case 'busy':
+      return 'remote_file_transfer_busy';
+    case 'restricted':
+      return 'remote_file_delete_unavailable';
+    default:
+      return safe.message;
+  }
+}
+
+export function isRemoteFileDeleteStaleError(error: unknown): boolean {
+  const { code } = safeError(error);
+  return (
+    code === 'conflict' || code === 'restricted' || code === 'not_found' || code === 'invalid_input'
+  );
+}
+
 export function useRemoteFileTransfer(
   clip: Clip | undefined,
   onToast: (toast: Toast) => void,
   setBusy: (busy: boolean) => void,
-): RemoteFilePanelState | undefined {
+  onDeleteConfirmOpen: () => void,
+  onDeleteConfirmClose: () => void,
+) {
   const id = clip?.native && !clip.deleted && clip.type === 'file' ? clip.id : undefined;
   const revision = clip?.revision;
   const key = id && revision ? id + ':' + revision : '';
   const [probe, setProbe] = useState<Probe>();
   const [retry, recheck] = useReducer((n) => n + 1, 0);
   const [pending, setPending] = useState('');
+  const [deleteDraft, setDeleteDraft] = useState<DeleteDraft>();
   const lock = useRef(false);
+  const probing = useRef<{ key: string } | null>(null);
+
+  // The menu closes when the dialog opens. Keep the captured version and
+  // invalidate the confirmation if the user switches server storage.
+  const watching = !!key || !!deleteDraft;
+  useEffect(() => {
+    if (!watching) return;
+    let active = true;
+    const subscription = listen('sync-changed', () => {
+      if (!active) return;
+      setDeleteDraft(
+        (draft) =>
+          draft && {
+            ...draft,
+            retryable: false,
+            error: 'data_has_changed_refresh_and_try_again',
+          },
+      );
+      recheck();
+    }).catch(() => undefined);
+    return () => {
+      active = false;
+      void subscription.then((unlisten) => unlisten?.());
+    };
+  }, [watching]);
 
   // The native check returns "unavailable" locally when server storage is off.
   // Probe only the open menu or preview, never every row of the history.
   useEffect(() => {
     setProbe(undefined);
     if (!key) return;
-    let active = true;
-    const subscription = listen('sync-changed', () => {
-      if (active) recheck();
-    }).catch(() => undefined);
+    const request = { key };
+    probing.current = request;
     // Avoid flashing a loading control for unconfigured and local-only records.
     const loading = setTimeout(() => {
-      if (active) setProbe({ key });
+      if (probing.current === request) setProbe({ key });
     }, 250);
     invoke<RemoteFileStatus>('remote_file_status', { clip: { id, expectedRevision: revision } })
       .then(
         (status) => {
-          if (active) setProbe({ key, status });
+          if (probing.current === request) setProbe({ key, status });
         },
         (error) => {
-          if (active) setProbe({ key, checkError: safeError(error).message });
+          if (probing.current === request) setProbe({ key, checkError: safeError(error).message });
         },
       )
       .finally(() => clearTimeout(loading));
     return () => {
-      active = false;
+      probing.current = null;
       clearTimeout(loading);
-      void subscription.then((unlisten) => unlisten?.());
     };
   }, [id, revision, key, retry]);
 
-  if (!key || probe?.key !== key || probe.status?.role === 'unavailable') return undefined;
+  function updateStatus(target: string, status: RemoteFileStatus) {
+    // A slow status check for this file must not undo the completed action.
+    if (probing.current?.key !== target) return;
+    probing.current = { key: target };
+    setProbe({ key: target, status });
+  }
+
+  function cancelDelete() {
+    if (lock.current) return;
+    setDeleteDraft(undefined);
+    onDeleteConfirmClose();
+  }
+
+  async function confirmDelete() {
+    if (!deleteDraft?.retryable || lock.current) return;
+    const { clip } = deleteDraft;
+    const target = clip.id + ':' + clip.expectedRevision;
+    lock.current = true;
+    setPending(target);
+    setBusy(true);
+    setDeleteDraft({ ...deleteDraft, error: undefined });
+    try {
+      await invoke<void>('delete_remote_file', { clip });
+      updateStatus(target, { role: 'source', uploaded: false });
+      setDeleteDraft(undefined);
+      onDeleteConfirmClose();
+      onToast({ message: t('remote_file_deleted') });
+    } catch (error) {
+      const stale = isRemoteFileDeleteStaleError(error);
+      setDeleteDraft(
+        (draft) =>
+          draft && {
+            ...draft,
+            error: mapRemoteFileDeleteError(error),
+            retryable: draft.retryable && !stale,
+          },
+      );
+      if (stale) recheck();
+    } finally {
+      lock.current = false;
+      setPending('');
+      setBusy(false);
+    }
+  }
+
+  const deleteConfirmation = deleteDraft && {
+    ...deleteDraft,
+    busy: !!pending,
+    confirm: confirmDelete,
+    cancel: cancelDelete,
+  };
+
+  if (!key || probe?.key !== key || probe.status?.role === 'unavailable') {
+    return { panel: undefined, deleteConfirmation };
+  }
+
   async function transfer() {
     const status = probe?.status;
-    if (!status || lock.current) return;
+    if (!status || lock.current || !id || !revision) return;
+    const upload = status.role === 'source';
+    if (upload && status.uploaded) return;
     lock.current = true;
     setPending(key);
     setBusy(true);
-    const upload = status.role === 'source';
     setProbe((current) =>
       current?.key === key ? { ...current, actionError: undefined } : current,
     );
@@ -135,9 +245,7 @@ export function useRemoteFileTransfer(
     try {
       if (upload) {
         const result = await invoke<RemoteFileUploadResult>('upload_remote_file', args);
-        setProbe((current) =>
-          current?.key === key ? { key, status: { role: 'source', uploaded: true } } : current,
-        );
+        updateStatus(key, { role: 'source', uploaded: true });
         onToast({
           message:
             result.state === 'already_uploaded'
@@ -165,9 +273,7 @@ export function useRemoteFileTransfer(
       if (code === 'conflict' || code === 'restricted') {
         recheck();
       } else if (!upload && code === 'missing_file') {
-        setProbe((current) =>
-          current?.key === key ? { key, status: { role: 'receiver', uploaded: false } } : current,
-        );
+        updateStatus(key, { role: 'receiver', uploaded: false });
       } else {
         setProbe((current) =>
           current?.key === key ? { ...current, actionError: message } : current,
@@ -179,5 +285,27 @@ export function useRemoteFileTransfer(
       setBusy(false);
     }
   }
-  return { ...probe, busy: !!pending, pending: pending === key, transfer, recheck };
+
+  function requestDelete() {
+    const status = probe?.status;
+    if (lock.current || !clip || !revision || status?.role !== 'source' || !status.uploaded) return;
+    setDeleteDraft({
+      clip: { id: clip.id, expectedRevision: revision },
+      title: clip.title,
+      retryable: true,
+    });
+    onDeleteConfirmOpen();
+  }
+
+  return {
+    panel: {
+      ...probe,
+      busy: !!pending,
+      pending: pending === key,
+      transfer,
+      requestDelete,
+      recheck,
+    },
+    deleteConfirmation,
+  };
 }

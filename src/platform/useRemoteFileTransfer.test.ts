@@ -1,7 +1,13 @@
 import { afterEach, expect, test } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { RemoteFileButton } from '../components/RemoteFileButton';
+import type { RemoteFileStatus } from '../generated/contracts';
 import { setLocale } from '../i18n';
 import {
   formatRemoteFileBytes,
+  isRemoteFileDeleteStaleError,
+  mapRemoteFileDeleteError,
   mapRemoteFileDownloadError,
   mapRemoteFileUploadError,
 } from './useRemoteFileTransfer';
@@ -38,6 +44,53 @@ test('download error mapping distinguishes missing upload, target collision, cor
   expect(mapRemoteFileDownloadError({ code: 'sync_authentication' })).toBe(
     'sync_authentication_failed',
   );
+});
+
+test('delete error mapping distinguishes busy, restricted, stale, and network errors', () => {
+  expect(mapRemoteFileDeleteError({ code: 'busy' })).toBe('remote_file_transfer_busy');
+  expect(mapRemoteFileDeleteError({ code: 'restricted' })).toBe('remote_file_delete_unavailable');
+  expect(mapRemoteFileDeleteError({ code: 'conflict' })).toBe(
+    'data_has_changed_refresh_and_try_again',
+  );
+  expect(mapRemoteFileDeleteError({ code: 'sync_connection' })).toBe('sync_connection_failed');
+  expect(mapRemoteFileDeleteError({ code: 'sync_authentication' })).toBe(
+    'sync_authentication_failed',
+  );
+  expect(isRemoteFileDeleteStaleError({ code: 'conflict' })).toBe(true);
+  expect(isRemoteFileDeleteStaleError({ code: 'restricted' })).toBe(true);
+  expect(isRemoteFileDeleteStaleError({ code: 'not_found' })).toBe(true);
+  expect(isRemoteFileDeleteStaleError({ code: 'sync_connection' })).toBe(false);
+  expect(isRemoteFileDeleteStaleError({ code: 'busy' })).toBe(false);
+});
+
+test('only an uploaded source offers deletion in the preview and More menu', () => {
+  setLocale('en');
+  const render = (status: RemoteFileStatus, menu = false, pending = false) =>
+    renderToStaticMarkup(
+      createElement(RemoteFileButton, {
+        state: {
+          key: 'file:7',
+          status,
+          busy: pending,
+          pending,
+          transfer: () => {},
+          requestDelete: () => {},
+          recheck: () => {},
+        },
+        menuAction: menu ? (action) => action() : undefined,
+      }),
+    );
+  const uploaded = { role: 'source', uploaded: true } as const;
+  for (const menu of [false, true]) {
+    const button = render(uploaded, menu);
+    expect(button).toContain(menu ? 'menu-remote-file-delete' : 'remote-file-delete');
+    expect(button).toContain('Delete from server');
+    expect(button).not.toContain('disabled');
+    expect(render(uploaded, menu, true)).toContain('disabled');
+    expect(render({ ...uploaded, uploaded: false }, menu)).toContain('Upload to server');
+    expect(render({ role: 'receiver', uploaded: true }, menu)).toContain('Download from server');
+    expect(render({ role: 'receiver', uploaded: false }, menu)).toContain('Check again');
+  }
 });
 
 test('formats remote file sizes cleanly', () => {

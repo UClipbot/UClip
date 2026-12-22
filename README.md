@@ -218,6 +218,7 @@ Keep history synchronized across devices without a central UClip account. LAN sy
    - Ordinary sync shares only file references. To upload, select a record containing regular files with distinct, portable names, up to **10 MiB** in total. Folders and symlinks are excluded.
    - Choose a save location for a single file or a destination folder for multiple files. A batch stops if any name already exists.
    - UClip encrypts file contents and names with the group key and stores each snapshot as an opaque `.ufile` object. Editing the originals, deleting the record, or emptying Trash leaves the server copy unchanged.
+   - On the source device, choose **Delete from server** in the preview or **More** menu and confirm. This removes all files in that upload. Your history, local files, and previous downloads stay intact. You can upload again from the same record.
 
 <details>
 <summary><strong>Sync protocol, conflict rules & safety backups</strong></summary>

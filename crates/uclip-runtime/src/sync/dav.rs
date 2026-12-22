@@ -18,8 +18,8 @@ use uuid::Uuid;
 
 use super::{
     archive::{
-        read_parallel, ArchiveFile, ArchiveStore, Area, FileRevision, ObjectRead, ObjectUpload,
-        PARALLEL_READS,
+        is_remote_file_object, read_parallel, ArchiveFile, ArchiveStore, Area, FileRevision,
+        ObjectRead, ObjectUpload, PARALLEL_READS,
     },
     transport::{invalid, limit, unavailable},
 };
@@ -319,6 +319,61 @@ fn read_response(response: Response, bound: usize) -> Result<Vec<u8>, AppError> 
     Ok(data)
 }
 
+// WebDAV DELETE is recursive for collections, even for a URL without a trailing slash.
+// A Depth: 0 lookup must confirm an ordinary resource before we issue it.
+fn file_etag_for_delete(xml: &[u8]) -> Result<Option<String>, AppError> {
+    let mut reader = Reader::from_reader(xml);
+    let mut file = false;
+    let mut resource_type = false;
+    let mut success = false;
+    let mut etag = None;
+    loop {
+        match reader.read_event().map_err(|_| invalid())? {
+            Event::Start(tag) if tag.local_name().as_ref() == b"resourcetype" => {
+                let value = reader
+                    .read_text(tag.name())
+                    .map_err(|_| invalid())?
+                    .decode()
+                    .map_err(|_| invalid())?;
+                if !value.trim().is_empty() {
+                    return Err(invalid());
+                }
+                resource_type = true;
+            }
+            Event::Empty(tag) if tag.local_name().as_ref() == b"resourcetype" => {
+                resource_type = true;
+            }
+            Event::Start(tag) if tag.local_name().as_ref() == b"status" => {
+                let status = reader
+                    .read_text(tag.name())
+                    .map_err(|_| invalid())?
+                    .decode()
+                    .map_err(|_| invalid())?;
+                success = status.split_whitespace().nth(1) == Some("200");
+            }
+            Event::Start(tag) if tag.local_name().as_ref() == b"getetag" => {
+                let text = reader
+                    .read_text(tag.name())
+                    .map_err(|_| invalid())?
+                    .decode()
+                    .map_err(|_| invalid())?;
+                let value = quick_xml::escape::unescape(text.trim()).map_err(|_| invalid())?;
+                if value.starts_with('"') && value.ends_with('"') {
+                    etag = Some(value.into_owned());
+                }
+            }
+            Event::End(tag) if tag.local_name().as_ref() == b"propstat" => {
+                file |= resource_type && success;
+                resource_type = false;
+                success = false;
+            }
+            Event::DocType(_) => return Err(invalid()),
+            Event::Eof => return file.then_some(etag).ok_or_else(invalid),
+            _ => {}
+        }
+    }
+}
+
 fn listing(xml: &[u8], area: Area) -> Result<Vec<ArchiveFile>, AppError> {
     #[derive(Default)]
     struct ResponseFile {
@@ -523,6 +578,34 @@ impl ArchiveStore for Dav {
         }
         Ok(())
     }
+
+    fn remove_remote_file(&mut self, name: &str) -> Result<(), AppError> {
+        if !is_remote_file_object(name) {
+            return Err(invalid());
+        }
+        let url = self.object(Area::Objects, name)?;
+        let response = self
+            .request("PROPFIND", url.clone())?
+            .header("Depth", "0")
+            .header("Content-Type", "application/xml; charset=utf-8")
+            .body(r#"<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/></d:prop></d:propfind>"#)
+            .send()
+            .map_err(|_| unavailable())?;
+        match response.status() {
+            StatusCode::NOT_FOUND => return Ok(()),
+            StatusCode::MULTI_STATUS => {}
+            status => return Err(status_error(status)),
+        }
+        let mut delete = self.request("DELETE", url)?;
+        if let Some(etag) = file_etag_for_delete(&read_response(response, 64 * 1024)?)? {
+            delete = delete.header("If-Match", etag);
+        }
+        match delete.send().map_err(|_| unavailable())?.status() {
+            StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(()),
+            StatusCode::PRECONDITION_FAILED => Err(AppError::new(ErrorCode::Conflict)),
+            status => Err(status_error(status)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -533,6 +616,29 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn delete_requires_positive_file_metadata_and_respects_etags() {
+        let props = |value: &str, status: u16| {
+            file_etag_for_delete(format!(r#"<d:propstat xmlns:d="DAV:"><d:prop>{value}</d:prop><d:status>HTTP/1.1 {status} Status</d:status></d:propstat>"#).as_bytes())
+        };
+        assert_eq!(
+            props(
+                "<d:resourcetype/><d:getetag>&quot;v1&quot;</d:getetag>",
+                200
+            )
+            .unwrap()
+            .as_deref(),
+            Some("\"v1\"")
+        );
+        assert_eq!(
+            props("<d:resourcetype></d:resourcetype>", 200).unwrap(),
+            None
+        );
+        assert!(props("<d:resourcetype><d:collection/></d:resourcetype>", 200).is_err());
+        assert!(props("<d:resourcetype/>", 403).is_err());
+        assert!(props("", 200).is_err());
+    }
 
     #[test]
     fn listing_keeps_object_revisions_associated_with_their_paths() {

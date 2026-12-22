@@ -608,6 +608,7 @@ fn drive_file_json(file: &MockDriveFile) -> Value {
     json!({
         "id": file.id,
         "name": file.name,
+        "mimeType": "application/octet-stream",
         "size": file.data.len().to_string(),
         "version": file.version.to_string(),
         "trashed": false,
@@ -1908,6 +1909,44 @@ pub(super) fn check_file_snapshot(connector: Arc<dyn CloudConnector>, remote: Sy
         sender.upload_remote_file(clip.clone()),
         Err(e) if e.code == ErrorCode::SyncConflict
     ));
+
+    // Only the current, authorized source can remove the shared snapshot.
+    assert!(matches!(
+        receiver.delete_remote_file(clip.clone()),
+        Err(e) if e.code == ErrorCode::Restricted
+    ));
+    let mut stale = clip.clone();
+    stale.expected_revision = "999999".into();
+    assert!(matches!(
+        sender.delete_remote_file(stale),
+        Err(e) if e.code == ErrorCode::Conflict
+    ));
+    let saved = target.path().join("already-downloaded.bin");
+    receiver
+        .download_remote_file(clip.clone())
+        .unwrap()
+        .save_single(&saved)
+        .unwrap();
+    sender.delete_remote_file(clip.clone()).unwrap();
+    sender.delete_remote_file(clip.clone()).unwrap();
+    assert_eq!(std::fs::read(&saved).unwrap(), data);
+    assert_eq!(std::fs::read(&path).unwrap(), b"changed after upload");
+    assert!(!sender.remote_file_status(clip.clone()).unwrap().uploaded);
+    assert!(!receiver.remote_file_status(clip.clone()).unwrap().uploaded);
+    assert!(matches!(
+        receiver.download_remote_file(clip.clone()),
+        Err(e) if e.code == ErrorCode::MissingFile
+    ));
+
+    // The record and grant survive. Deletion does not require the originals.
+    let uploaded = sender.upload_remote_file(clip.clone()).unwrap();
+    assert_eq!(uploaded.state, uclip_core::RemoteFileUploadState::Uploaded);
+    assert_eq!(uploaded.total_bytes, b"changed after upload".len() as u64);
+    std::fs::remove_file(&path).unwrap();
+    sender.delete_remote_file(clip.clone()).unwrap();
+    assert!(!receiver.remote_file_status(clip.clone()).unwrap().uploaded);
+    std::fs::write(&path, &data).unwrap();
+    sender.upload_remote_file(clip.clone()).unwrap();
     sender.stop();
     block(a.shutdown()).unwrap();
     std::fs::remove_file(path).unwrap();
@@ -1936,4 +1975,125 @@ pub(super) fn check_file_snapshot(connector: Arc<dyn CloudConnector>, remote: Sy
     ));
     receiver.stop();
     block(b.shutdown()).unwrap();
+}
+
+#[test]
+fn google_drive_remove_remote_file_clears_duplicates_and_cache() {
+    let state = Arc::new(Mutex::new(MockDriveState::new("test-token", "perm-del")));
+    let server = spawn_mock_google_drive(state.clone());
+    let http = CloudHttp::with_test_ca(None, TEST_CA_PEM).unwrap();
+    let mut store = GoogleDrive::connect_for_test(
+        http,
+        "test-token",
+        "ns-delete",
+        None,
+        server.base_url("/drive/v3/"),
+        server.base_url("/upload/drive/v3/"),
+        vec!["127.0.0.1".into()],
+        64 * 1024,
+        256 * 1024,
+    )
+    .unwrap();
+
+    let name = format!("{}.ufile", "a".repeat(64));
+    let name = name.as_str();
+    assert!(store
+        .create(Area::Objects, name, b"copy-one".to_vec())
+        .unwrap());
+    assert!(store
+        .create(Area::Objects, "keep-history.clip", b"history".to_vec())
+        .unwrap());
+    let moved_id = {
+        let mut st = state.lock().unwrap();
+        let file = st.files.iter_mut().find(|f| f.name == name).unwrap();
+        file.name = "moved".into();
+        file.id.clone()
+    };
+    // Only a fresh lookup can authorize deletion. The old ID is still cached.
+    store.remove_remote_file(name).unwrap();
+    assert!(state.lock().unwrap().files.iter().any(|f| f.id == moved_id));
+    assert!(store.create(Area::Objects, name, b"new".to_vec()).unwrap());
+    // Inject a second duplicate physical file with the same logical name on the server.
+    {
+        let mut st = state.lock().unwrap();
+        let mut dup = st.files.iter().find(|f| f.name == name).unwrap().clone();
+        dup.id = "dup-ufile-2".into();
+        st.files.push(dup);
+    }
+
+    // Reject non-.ufile names without touching history objects.
+    assert!(store.remove_remote_file("keep-history.clip").is_err());
+    assert!(store.remove_remote_file("../escape.ufile").is_err());
+
+    // Remove deletes both copies and evicts the cache so subsequent checks see it gone.
+    store.remove_remote_file(name).unwrap();
+    assert!(store.object_revision(name).unwrap().is_none());
+    assert!(store
+        .read_candidates(Area::Objects, name, 1024)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .object_revision("keep-history.clip")
+        .unwrap()
+        .is_some());
+    // Idempotent repeat and clean re-upload on the same store instance.
+    store.remove_remote_file(name).unwrap();
+    assert!(store
+        .create(Area::Objects, name, b"copy-three".to_vec())
+        .unwrap());
+}
+
+#[test]
+fn onedrive_remove_remote_file_evicts_cache_and_rejects_folders_or_other_objects() {
+    let state = Arc::new(Mutex::new(MockGraphState::new(
+        "test-token",
+        "drive-del",
+        "root-del",
+    )));
+    let server = spawn_mock_onedrive(state.clone());
+    let http = CloudHttp::with_test_ca(None, TEST_CA_PEM).unwrap();
+    let mut store = OneDrive::connect_for_test(
+        http,
+        "test-token",
+        "ns-od-delete",
+        None,
+        false,
+        false,
+        server.base_url("/v1.0/"),
+        vec!["127.0.0.1".into()],
+        256 * 1024,
+    )
+    .unwrap();
+
+    let name = format!("{}.ufile", "a".repeat(64));
+    let name = name.as_str();
+    assert!(store
+        .create(Area::Objects, name, b"payload".to_vec())
+        .unwrap());
+    assert!(store
+        .create(Area::Objects, "keep.clip", b"clip-data".to_vec())
+        .unwrap());
+    assert!(store.object_revision(name).unwrap().is_some());
+
+    assert!(store.remove_remote_file("keep.clip").is_err());
+    assert!(store.remove_remote_file("").is_err());
+
+    store.remove_remote_file(name).unwrap();
+    assert!(store.object_revision(name).unwrap().is_none());
+    assert!(store.read(Area::Objects, name, 1024).unwrap().is_none());
+    assert!(store.object_revision("keep.clip").unwrap().is_some());
+
+    // Idempotent when already missing.
+    store.remove_remote_file(name).unwrap();
+
+    // A folder replacing the file under its original name must survive.
+    assert!(store.create(Area::Objects, name, b"new".to_vec()).unwrap());
+    let id = {
+        let mut st = state.lock().unwrap();
+        let node = st.nodes.values_mut().find(|n| n.name == name).unwrap();
+        node.is_folder = true;
+        node.id.clone()
+    };
+    assert!(store.remove_remote_file(name).is_err());
+    assert!(state.lock().unwrap().nodes.contains_key(&id));
 }

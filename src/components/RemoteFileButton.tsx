@@ -11,7 +11,7 @@ export function RemoteFileButton({
   menuAction?: (action: () => void) => void;
   disabled?: boolean;
 }) {
-  const { status, busy, pending, recheck, transfer } = state;
+  const { status, busy, pending, recheck, transfer, requestDelete } = state;
   let icon: IconName = 'sync';
   let label: string;
   let action: (() => void) | undefined;
@@ -22,12 +22,17 @@ export function RemoteFileButton({
   } else if (!status) {
     label = t('checking_server_file');
   } else if (status.role === 'source') {
-    icon = status.uploaded ? 'check' : 'upload';
-    testId = 'remote-file-upload';
-    label = t(
-      pending ? 'uploading_to_server' : status.uploaded ? 'uploaded_to_server' : 'upload_to_server',
-    );
-    if (!status.uploaded) action = transfer;
+    if (status.uploaded) {
+      icon = 'trash';
+      testId = 'remote-file-delete';
+      label = t(pending ? 'deleting_from_server' : 'delete_from_server');
+      action = requestDelete;
+    } else {
+      icon = 'upload';
+      testId = 'remote-file-upload';
+      label = t(pending ? 'uploading_to_server' : 'upload_to_server');
+      action = transfer;
+    }
   } else if (status.uploaded) {
     icon = 'download';
     testId = 'remote-file-download';
@@ -37,10 +42,11 @@ export function RemoteFileButton({
     label = t('not_uploaded_to_server');
     action = recheck;
   }
+  const buttonClass = menuAction ? '' : 'secondary-button';
   return (
     <button
       type="button"
-      className={menuAction ? undefined : 'secondary-button'}
+      className={action === requestDelete ? `${buttonClass} destructive` : buttonClass}
       role={menuAction ? 'menuitem' : undefined}
       data-testid={menuAction && testId ? 'menu-' + testId : testId}
       disabled={disabled || busy || !action}

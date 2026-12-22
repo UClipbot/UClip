@@ -15,7 +15,8 @@ use uuid::Uuid;
 
 use super::{
     archive::{
-        read_parallel, ArchiveFile, ArchiveStore, Area, FileRevision, ObjectRead, PARALLEL_READS,
+        is_remote_file_object, read_parallel, ArchiveFile, ArchiveStore, Area, FileRevision,
+        ObjectRead, PARALLEL_READS,
     },
     transport::{invalid, limit, unavailable},
 };
@@ -320,5 +321,19 @@ impl ArchiveStore for Ssh {
     fn remove_manifest(&mut self, name: &str) -> Result<(), AppError> {
         let _ = self.channel.unlink(&self.path(Area::Manifests, name));
         Ok(())
+    }
+
+    fn remove_remote_file(&mut self, name: &str) -> Result<(), AppError> {
+        if !is_remote_file_object(name) {
+            return Err(invalid());
+        }
+        if self.object_revision(name)?.is_none() {
+            return Ok(());
+        }
+        match self.channel.unlink(&self.path(Area::Objects, name)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.code() == ssh2::ErrorCode::SFTP(2) => Ok(()),
+            Err(error) => Err(sftp_error(error)),
+        }
     }
 }

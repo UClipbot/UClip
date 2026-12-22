@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use super::{
     archive::{
-        ArchiveFile, ArchiveStore, Area, CandidateRead, FileRevision, ObjectRead, ObjectUpload,
-        PARALLEL_READS,
+        is_remote_file_object, ArchiveFile, ArchiveStore, Area, CandidateRead, FileRevision,
+        ObjectRead, ObjectUpload, PARALLEL_READS,
     },
     cloud_http::{
         archive_missing, auth_error, conflict_error, is_allowed_https_host, quota_exceeded,
@@ -84,6 +84,7 @@ struct FileListResponse {
 struct FileMetadata {
     id: Option<String>,
     name: Option<String>,
+    mime_type: Option<String>,
     size: Option<String>,
     version: Option<String>,
     trashed: Option<bool>,
@@ -258,6 +259,12 @@ impl GoogleDrive {
             ));
         }
 
+        let snapshot = logical_name.is_some_and(is_remote_file_object);
+        let fields = if snapshot {
+            "nextPageToken,incompleteSearch,files(id,name,mimeType,size,version,trashed,appProperties)"
+        } else {
+            "nextPageToken,incompleteSearch,files(id,name,size,version,trashed,appProperties)"
+        };
         let mut grouped: HashMap<String, Vec<DriveFile>> = HashMap::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
         let mut seen_tokens: HashSet<String> = HashSet::new();
@@ -269,10 +276,7 @@ impl GoogleDrive {
                 let mut pairs = url.query_pairs_mut();
                 pairs.append_pair("spaces", "appDataFolder");
                 pairs.append_pair("q", &q);
-                pairs.append_pair(
-                    "fields",
-                    "nextPageToken,incompleteSearch,files(id,name,size,version,trashed,appProperties)",
-                );
+                pairs.append_pair("fields", fields);
                 pairs.append_pair("pageSize", "1000");
                 if let Some(token) = &next_token {
                     pairs.append_pair("pageToken", token);
@@ -322,6 +326,14 @@ impl GoogleDrive {
                     if name != expected {
                         continue;
                     }
+                }
+                if snapshot
+                    && matches!(
+                        item.mime_type.as_deref(),
+                        None | Some("application/vnd.google-apps.folder")
+                    )
+                {
+                    return Err(invalid());
                 }
                 if !seen_ids.insert(id.clone()) {
                     continue;
@@ -948,6 +960,38 @@ impl ArchiveStore for GoogleDrive {
                         .timeout(CLEANUP_TIMEOUT),
                 );
             }
+        }
+        Ok(())
+    }
+
+    fn remove_remote_file(&mut self, name: &str) -> Result<(), AppError> {
+        if !is_remote_file_object(name) {
+            return Err(invalid());
+        }
+        // Only fresh, namespace-scoped results may authorize deletion by ID.
+        self.objects.lock().map_err(|_| unavailable())?.remove(name);
+        let files = self
+            .query_files(Area::Objects, Some(name))?
+            .remove(name)
+            .unwrap_or_default();
+        if files.len() > MAX_NAME_CANDIDATES {
+            return Err(limit());
+        }
+        for file in files {
+            let url = self
+                .api_base
+                .join(&format!("files/{}", encode_path_segment(&file.id)))
+                .map_err(|_| invalid())?;
+            let response = self
+                .http
+                .send(self.http.client().delete(url).bearer_auth(&self.token))?;
+            if response.status().is_success() || response.status() == StatusCode::NOT_FOUND {
+                continue;
+            }
+            record_retry_after(&self.retry_after_secs, response.headers());
+            let status = response.status();
+            let body = read_error_body(response);
+            return Err(map_drive_error(status, &body));
         }
         Ok(())
     }

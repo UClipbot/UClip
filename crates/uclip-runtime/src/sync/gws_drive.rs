@@ -17,8 +17,8 @@ use uclip_core::{AppError, ErrorCode};
 
 use super::{
     archive::{
-        ArchiveFile, ArchiveStore, Area, CandidateRead, FileRevision, ObjectRead, ObjectUpload,
-        PARALLEL_READS,
+        is_remote_file_object, ArchiveFile, ArchiveStore, Area, CandidateRead, FileRevision,
+        ObjectRead, ObjectUpload, PARALLEL_READS,
     },
     cloud_http::{
         archive_missing, auth_error, conflict_error, invalid_input, proxy_error, quota_exceeded,
@@ -825,17 +825,25 @@ impl GwsDrive {
         if meta.parent_id.as_deref() != Some(parent) {
             return Ok(());
         }
+        self.trash_by_id(id, CLEANUP_TIMEOUT).map_err(|_| {
+            if is_stopped(self.stop_ref(None)) {
+                unavailable()
+            } else {
+                AppError::new(ErrorCode::SyncManifestCleanup)
+            }
+        })
+    }
+
+    fn trash_by_id(&self, id: &str, timeout: Duration) -> Result<(), AppError> {
         let args = vec![
             "drive".into(),
             "trash_file".into(),
             "--fileId".into(),
             id.to_owned(),
         ];
-        match self.run_checked(&args, CLEANUP_TIMEOUT, None) {
-            Ok(_) => Ok(()),
+        match self.run_checked(&args, timeout, None) {
             Err(error) if error.code == ErrorCode::NotFound => Ok(()),
-            Err(_) if is_stopped(self.stop_ref(None)) => Err(unavailable()),
-            Err(_) => Err(AppError::new(ErrorCode::SyncManifestCleanup)),
+            result => result.map(|_| ()),
         }
     }
 
@@ -1509,6 +1517,52 @@ impl ArchiveStore for GwsDrive {
         for file in files.into_iter().filter(|file| file.parent_id == parent) {
             self.verify_write_target(Area::Manifests, None)?;
             self.trash_file(&file.id, parent)?;
+        }
+        Ok(())
+    }
+
+    fn remove_remote_file(&mut self, name: &str) -> Result<(), AppError> {
+        if is_stopped(self.stop_ref(None)) {
+            return Err(unavailable());
+        }
+        if !is_remote_file_object(name) {
+            return Err(invalid());
+        }
+        self.objects.lock().map_err(|_| unavailable())?.remove(name);
+        self.verify_account(None)?;
+        let parent = self
+            .folders
+            .objects
+            .write_id
+            .as_deref()
+            .ok_or_else(archive_missing)?;
+        let files = self
+            .query_files(Area::Objects, Some(name), None)?
+            .remove(name)
+            .unwrap_or_default();
+        if files.len() > MAX_NAME_CANDIDATES {
+            return Err(limit());
+        }
+        // Legacy sibling folders are read-only. Do not partially remove a shared snapshot.
+        if files.iter().any(|file| file.parent_id != parent) {
+            return Err(conflict_error());
+        }
+        for file in files {
+            self.verify_write_target(Area::Objects, None)?;
+            let Some(meta) = self.fetch_file_metadata(&file.id, None)? else {
+                continue;
+            };
+            if meta.trashed == Some(true) {
+                continue;
+            }
+            if meta.id.as_deref() != Some(file.id.as_str())
+                || matches!(meta.mime_type.as_deref(), None | Some(FOLDER_MIME))
+                || meta.parent_id.as_deref() != Some(parent)
+                || meta.title.as_deref() != Some(name)
+            {
+                return Err(conflict_error());
+            }
+            self.trash_by_id(&file.id, TRANSFER_TIMEOUT)?;
         }
         Ok(())
     }

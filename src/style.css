@@ -1528,6 +1528,7 @@ body.settings-window .modal > .settings-feedback {
   color: var(--muted);
   font-size: 13px;
   margin: -8px 0 18px;
+  overflow-wrap: anywhere;
 }
 .settings-section h3 {
   font-size: 13px;

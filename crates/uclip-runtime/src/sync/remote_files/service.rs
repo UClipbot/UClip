@@ -3,8 +3,8 @@ use super::super::{
     ArchiveStore, CloudProvider, StoredRemote, SyncService,
 };
 use super::{
-    check_uploaded, download_bundle, read_local_files, upload_bundle, DownloadedRemoteFiles,
-    RemoteFileTransferGuard,
+    check_uploaded, delete_bundle, download_bundle, read_local_files, upload_bundle,
+    DownloadedRemoteFiles, RemoteFileTransferGuard,
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -217,6 +217,30 @@ impl SyncService {
         };
         target.with_store(true, |store, encryption_key| {
             download_bundle(store, &target.key, encryption_key, &ticket, Some(guard))
+        })
+    }
+
+    pub fn delete_remote_file(&self, clip: ClipVersion) -> Result<(), AppError> {
+        let _guard = RemoteFileTransferGuard::acquire(&self.remote_file_transfer)?;
+        let target = self
+            .remote_file_target()?
+            .ok_or_else(|| AppError::new(ErrorCode::Restricted))?;
+        let source_ticket = || match block(self.core.inspect_remote_file(clip.clone()))? {
+            RemoteFileRecord::Source {
+                ticket: Some(ticket),
+                ..
+            } => Ok(ticket),
+            _ => Err(AppError::new(ErrorCode::Restricted)),
+        };
+        let original = source_ticket()?;
+        target.with_store(false, |store, _| {
+            // Connecting can take time. Revalidate the grant without creating a
+            // ticket or opening the originals, which may no longer exist.
+            let ticket = source_ticket()?;
+            if ticket != original {
+                return Err(AppError::new(ErrorCode::Conflict));
+            }
+            delete_bundle(store, &target.key, &ticket)
         })
     }
 }

@@ -931,7 +931,7 @@ fn gwscli_auth_status_primary_and_people_fallback() {
 fn gwscli_concurrent_duplicate_folders_converge_without_data_loss() {
     let runner = MockGwsRunner::new("alice@example.com");
     let ns = "uclip-v1-dupns";
-    let (bound_leaf, objects_b) = {
+    let (bound_leaf, objects_a, objects_b) = {
         let mut st = runner.state.lock().unwrap();
         let apps = st.add_folder("root", "Apps", "2026-12-01T00:00:00Z");
         // Simulate two devices racing to create `UClip`, `<ns>`, `manifests`, and `objects`!
@@ -941,7 +941,7 @@ fn gwscli_concurrent_duplicate_folders_converge_without_data_loss() {
         let ns_b = st.add_folder(&leaf_b, ns, "2026-12-02T00:00:02Z");
         let m_a = st.add_folder(&ns_a, "manifests", "2026-12-02T00:00:01Z");
         let m_b = st.add_folder(&ns_b, "manifests", "2026-12-02T00:00:02Z");
-        let _o_a = st.add_folder(&ns_a, "objects", "2026-12-02T00:00:01Z");
+        let objects_a = st.add_folder(&ns_a, "objects", "2026-12-02T00:00:01Z");
         let objects_b = st.add_folder(&ns_b, "objects", "2026-12-02T00:00:02Z");
         st.add_file(
             &m_a,
@@ -953,7 +953,7 @@ fn gwscli_concurrent_duplicate_folders_converge_without_data_loss() {
             "22222222-2222-2222-2222-222222222222-0000000000000001.idx",
             b"b".to_vec(),
         );
-        (leaf_b, objects_b)
+        (leaf_b, objects_a, objects_b)
     };
 
     let mut store = GwsDrive::connect_with_runner(
@@ -979,6 +979,22 @@ fn gwscli_concurrent_duplicate_folders_converge_without_data_loss() {
         store.target().folder_id.as_deref(),
         Some(bound_leaf.as_str())
     );
+    // The legacy sibling is readable, but only the selected archive is writable.
+    let name = format!("{}.ufile", "a".repeat(64));
+    {
+        let mut state = runner.state.lock().unwrap();
+        state.add_file(&objects_a, &name, vec![1]);
+        state.add_file(&objects_b, &name, vec![2]);
+    }
+    runner.clear_calls();
+    assert_eq!(
+        store.remove_remote_file(&name).unwrap_err().code,
+        ErrorCode::SyncConflict
+    );
+    assert!(runner
+        .calls()
+        .iter()
+        .all(|(args, _)| args[1] != "trash_file"));
     assert!(store
         .create(Area::Objects, "pinned-target.clip", b"ciphertext".to_vec())
         .unwrap());
@@ -1811,4 +1827,77 @@ fn gwscli_file_snapshot_survives_sender_shutdown() {
             tested_target: None,
         },
     );
+}
+
+#[test]
+fn gwscli_remove_remote_file_clears_duplicates_cache_and_propagates_errors() {
+    let runner = MockGwsRunner::new("alice@example.com");
+    let mut store = GwsDrive::connect_with_runner(
+        runner.clone(),
+        "Apps/UClip Delete",
+        None,
+        "ns-gws-del",
+        None,
+        None,
+        false,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let name = format!("{}.ufile", "a".repeat(64));
+    let name = name.as_str();
+    assert!(store
+        .create(Area::Objects, name, b"first-copy".to_vec())
+        .unwrap());
+    assert!(store
+        .create(Area::Objects, "keep.clip", b"clip-body".to_vec())
+        .unwrap());
+    assert!(store
+        .create(Area::Manifests, "m1.idx", b"manifest-body".to_vec())
+        .unwrap());
+
+    {
+        let mut state = runner.state.lock().unwrap();
+        let parent = state
+            .nodes
+            .values()
+            .find(|n| n.title == name)
+            .unwrap()
+            .parent_id
+            .clone();
+        state.add_file(&parent, name, b"second-copy".to_vec());
+    }
+
+    // Reject non-.ufile targets.
+    assert!(store.remove_remote_file("keep.clip").is_err());
+    assert!(store.remove_remote_file("m1.idx").is_err());
+
+    // Error propagation: auth error on trash must NOT be turned into SyncManifestCleanup,
+    // while remove_manifest keeps its SyncManifestCleanup semantics.
+    runner.state.lock().unwrap().faults.trash_error = Some("401 unauthorized token expired".into());
+    assert_eq!(
+        store.remove_remote_file(name).unwrap_err().code,
+        ErrorCode::SyncAuthentication
+    );
+    assert_eq!(
+        store.remove_manifest("m1.idx").unwrap_err().code,
+        ErrorCode::SyncManifestCleanup
+    );
+    runner.state.lock().unwrap().faults.trash_error = None;
+
+    // Now delete succeeds, removes BOTH duplicates, evicts cache, and keeps unrelated objects.
+    store.remove_remote_file(name).unwrap();
+    assert!(store.object_revision(name).unwrap().is_none());
+    assert!(store
+        .read_candidates(Area::Objects, name, 1024)
+        .unwrap()
+        .is_empty());
+    assert!(store.object_revision("keep.clip").unwrap().is_some());
+    // Idempotent repeat and clean re-upload on the same store instance.
+    store.remove_remote_file(name).unwrap();
+    assert!(store
+        .create(Area::Objects, name, b"reuploaded".to_vec())
+        .unwrap());
 }

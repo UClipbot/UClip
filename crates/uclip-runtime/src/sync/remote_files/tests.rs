@@ -1,6 +1,6 @@
 use super::*;
 use crate::sync::{
-    archive::{ArchiveFile, FileRevision},
+    archive::{is_remote_file_object, ArchiveFile, FileRevision},
     derive_archive_params,
 };
 use std::collections::HashMap;
@@ -36,6 +36,13 @@ impl ArchiveStore for Objects {
     }
     fn remove_manifest(&mut self, _: &str) -> Result<(), AppError> {
         unreachable!()
+    }
+    fn remove_remote_file(&mut self, name: &str) -> Result<(), AppError> {
+        if !is_remote_file_object(name) {
+            return Err(sync_data_invalid());
+        }
+        self.0.remove(name);
+        Ok(())
     }
 }
 
@@ -180,4 +187,45 @@ fn a_collision_does_not_overwrite_or_leave_a_partial_download() {
     assert_eq!(files.save_to_directory(dir.path()).unwrap().file_count, 2);
     assert_eq!(fs::read(first).unwrap(), b"new");
     assert!(fs::read(second).unwrap().is_empty());
+}
+
+#[test]
+fn delete_bundle_removes_only_target_ufile_and_is_idempotent() {
+    let mut store = Objects::default();
+    let group = [91; 32];
+    let ticket = FileTicket {
+        device: uuid::Uuid::new_v4().to_string(),
+        token: uuid::Uuid::new_v4().to_string(),
+    };
+    let target = remote_file_object_name(&group, &ticket).unwrap();
+    let unrelated = remote_file_object_name(&[92; 32], &ticket).unwrap();
+    for name in [
+        &target,
+        &unrelated,
+        "history.clip",
+        "pack.pack",
+        "manifest.idx",
+    ] {
+        store.0.insert(name.into(), vec![vec![1]]);
+    }
+    delete_bundle(&mut store, &group, &ticket).unwrap();
+    delete_bundle(&mut store, &group, &ticket).unwrap();
+    assert!(!store.0.contains_key(&target));
+    assert_eq!(store.0.len(), 4);
+    for bad in [
+        "",
+        ".ufile",
+        "short.ufile",
+        "entry.clip",
+        "bundle.pack",
+        "head.idx",
+        "../escape.ufile",
+        "sub/file.ufile",
+        "sub\\file.ufile",
+        "bad.name.ufile",
+        "objects/",
+    ] {
+        assert!(!is_remote_file_object(bad), "expected reject for {bad:?}");
+        assert!(store.remove_remote_file(bad).is_err());
+    }
 }

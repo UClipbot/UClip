@@ -448,5 +448,14 @@ fn download_bundle(
     })
 }
 
+fn delete_bundle(
+    store: &mut dyn ArchiveStore,
+    group_key: &[u8; 32],
+    ticket: &FileTicket,
+) -> Result<(), AppError> {
+    let object_name = remote_file_object_name(group_key, ticket)?;
+    store.remove_remote_file(&object_name)
+}
+
 #[cfg(test)]
 mod tests;

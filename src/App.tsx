@@ -143,6 +143,7 @@ type AppModal =
   | 'shortcuts'
   | 'deduplicate'
   | 'purge-trash'
+  | 'delete-remote-file'
   | 'collection'
   | 'transfer'
   | 'delete-collection'
@@ -763,10 +764,14 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const menuCollection = menu?.collectionId
     ? live.collections.find((collection) => collection.id === menu.collectionId)
     : undefined;
-  const remoteFile = useRemoteFileTransfer(
+  const { panel: remoteFile, deleteConfirmation: remoteFileDelete } = useRemoteFileTransfer(
     previewClip || (selectedClips.length <= 1 ? menuClip : undefined),
     setToast,
     setRemoteFileBusy,
+    () => openModal('delete-remote-file'),
+    () => {
+      if (modalRef.current === 'delete-remote-file') closeModal();
+    },
   );
   useEffect(() => {
     if (menu && !menu.anchor.isConnected) setMenu(null);
@@ -3996,6 +4001,45 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               onClick={() => void purgeTrash()}
             >
               {t(trashPurge.scope === 'all' ? 'empty_trash' : 'permanently_delete')}
+            </button>
+          </div>
+        </Modal>
+      )}
+      {modal === 'delete-remote-file' && remoteFileDelete && (
+        <Modal
+          title={t('delete_from_server')}
+          description={t('delete_server_file_confirmation', { 0: remoteFileDelete.title })}
+          onClose={() => {
+            if (!remoteFileDelete.busy) remoteFileDelete.cancel();
+          }}
+        >
+          {remoteFileDelete.error && (
+            <p role="alert" className="settings-feedback">
+              {t(remoteFileDelete.error)}
+            </p>
+          )}
+          <div className="form-actions">
+            <button
+              className="secondary-button"
+              data-autofocus
+              disabled={remoteFileDelete.busy}
+              onClick={remoteFileDelete.cancel}
+            >
+              {t('cancel')}
+            </button>
+            <button
+              className="primary-button"
+              data-testid="confirm-remote-file-delete"
+              disabled={remoteFileDelete.busy || !remoteFileDelete.retryable}
+              onClick={remoteFileDelete.confirm}
+            >
+              {t(
+                remoteFileDelete.busy
+                  ? 'deleting_from_server'
+                  : remoteFileDelete.error
+                    ? 'retry_delete_from_server'
+                    : 'delete_from_server',
+              )}
             </button>
           </div>
         </Modal>

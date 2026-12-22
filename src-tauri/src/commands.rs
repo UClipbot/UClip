@@ -149,6 +149,17 @@ pub async fn download_remote_file(
 }
 
 #[tauri::command]
+pub async fn delete_remote_file(
+    state: State<'_, AppState>,
+    clip: uclip_core::ClipVersion,
+) -> Result<(), AppError> {
+    let sync = state.sync.as_ref().map_err(Clone::clone)?.clone();
+    tauri::async_runtime::spawn_blocking(move || sync.delete_remote_file(clip))
+        .await
+        .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?
+}
+
+#[tauri::command]
 pub async fn open_data_directory(app: tauri::AppHandle) -> Result<(), AppError> {
     let directory = crate::paths::data_dir(&app)?;
     with_system_opener(app, move || platform::open_directory(&directory)).await

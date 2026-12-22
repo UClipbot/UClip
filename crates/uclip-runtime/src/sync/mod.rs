@@ -1499,6 +1499,13 @@ impl<S: ArchiveStore> ArchiveStore for ActiveStore<'_, S> {
         self.inner.remove_manifest(name)
     }
 
+    fn remove_remote_file(&mut self, name: &str) -> Result<(), AppError> {
+        self.active()?;
+        self.inner.remove_remote_file(name)?;
+        self.active()?;
+        Ok(())
+    }
+
     fn manifest_backlog_limit(&self) -> Option<usize> {
         self.inner.manifest_backlog_limit()
     }
@@ -2628,7 +2635,25 @@ mod tests {
         let b_device = block(b.replica_device()).unwrap();
         let stop = AtomicBool::new(false);
         archive_round(&a, make_store(), key, &a_device, &stop).unwrap();
+        let mut store = make_store();
+        let snapshot = format!("{}.ufile", "a".repeat(64));
+        assert!(store
+            .create(archive::Area::Objects, &snapshot, vec![1])
+            .unwrap());
+        assert!(store.object_revision(&snapshot).unwrap().is_some());
+        store.remove_remote_file(&snapshot).unwrap();
+        store.remove_remote_file(&snapshot).unwrap();
+        assert!(store.object_revision(&snapshot).unwrap().is_none());
         if let Some(objects) = fixture_objects {
+            let folder = objects.join(&snapshot);
+            fs::create_dir(&folder).unwrap();
+            let marker = folder.join("keep");
+            fs::write(&marker, b"keep").unwrap();
+            assert!(store.remove_remote_file(&snapshot).is_err());
+            assert!(marker.is_file());
+            fs::remove_file(marker).unwrap();
+            fs::remove_dir(folder).unwrap();
+
             let stamp = block(a.replica_inventory()).unwrap().remove(0);
             let object = objects.join(format!("{}.clip", stamp.key()));
             // Remove a synthetic object created by this test while leaving its manifest.

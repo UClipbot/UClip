@@ -16,7 +16,8 @@ use url::Url;
 
 use super::{
     archive::{
-        ArchiveFile, ArchiveStore, Area, FileRevision, ObjectRead, ObjectUpload, PARALLEL_READS,
+        is_remote_file_object, ArchiveFile, ArchiveStore, Area, FileRevision, ObjectRead,
+        ObjectUpload, PARALLEL_READS,
     },
     cloud_http::{
         archive_missing, auth_error, conflict_error, is_allowed_https_host, quota_exceeded,
@@ -350,10 +351,7 @@ impl OneDrive {
         Err(map_graph_error(status, &body))
     }
 
-    fn lookup_file(&self, area: Area, name: &str) -> Result<Option<OneDriveFile>, AppError> {
-        let Some(folder_id) = self.area_folder(area) else {
-            return Ok(None);
-        };
+    fn file_metadata(&self, folder_id: &str, name: &str) -> Result<Option<DriveItem>, AppError> {
         let mut url = self.item_by_path_url(folder_id, name)?;
         url.query_pairs_mut()
             .append_pair("$select", "id,name,size,eTag,file,folder,parentReference");
@@ -369,7 +367,16 @@ impl OneDrive {
             let body = read_error_body(response);
             return Err(map_graph_error(status, &body));
         }
-        let item: DriveItem = read_json(response, MAX_JSON_RESPONSE_BYTES)?;
+        read_json(response, MAX_JSON_RESPONSE_BYTES).map(Some)
+    }
+
+    fn lookup_file(&self, area: Area, name: &str) -> Result<Option<OneDriveFile>, AppError> {
+        let Some(folder_id) = self.area_folder(area) else {
+            return Ok(None);
+        };
+        let Some(item) = self.file_metadata(folder_id, name)? else {
+            return Ok(None);
+        };
         let file = verify_file_item(&item, Some(name))?;
         self.map_index(area)
             .lock()
@@ -819,6 +826,44 @@ impl ArchiveStore for OneDrive {
             }
         }
         Ok(())
+    }
+
+    fn remove_remote_file(&mut self, name: &str) -> Result<(), AppError> {
+        if !is_remote_file_object(name) {
+            return Err(invalid());
+        }
+        self.objects.lock().map_err(|_| unavailable())?.remove(name);
+        let Some(folder_id) = self.objects_folder.as_deref() else {
+            return Ok(());
+        };
+        let Some(item) = self.file_metadata(folder_id, name)? else {
+            return Ok(());
+        };
+        let parent = item.parent_reference.as_ref().ok_or_else(invalid)?;
+        if item.file.is_none()
+            || parent.id.as_deref() != Some(folder_id)
+            || parent
+                .drive_id
+                .as_deref()
+                .is_some_and(|drive| drive != self.target.drive_id)
+        {
+            return Err(invalid());
+        }
+        let file = verify_file_item(&item, Some(name))?;
+        let url = self.item_by_id_url(&file.id, "")?;
+        let mut request = self.http.client().delete(url).bearer_auth(&self.token);
+        if let Some(etag) = file.etag {
+            request = request.header("If-Match", etag);
+        }
+        let response = self.http.send(request)?;
+        match response.status() {
+            StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(()),
+            StatusCode::PRECONDITION_FAILED => Err(AppError::new(ErrorCode::Conflict)),
+            status => {
+                record_retry_after(&self.retry_after_secs, response.headers());
+                Err(map_graph_error(status, &read_error_body(response)))
+            }
+        }
     }
 }
 

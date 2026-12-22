@@ -191,6 +191,7 @@ pub fn run() {
             commands::remote_file_status,
             commands::upload_remote_file,
             commands::download_remote_file,
+            commands::delete_remote_file,
             sync_qr::export_sync_qr,
             sync_qr::save_sync_qr,
             sync_qr::read_sync_qr,
