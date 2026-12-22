@@ -8,9 +8,13 @@ import {
   useMemo,
   useRef,
   useState,
-  type CSSProperties,
   type FormEvent,
 } from 'react';
+import { PanelResizer } from './components/PanelResizer';
+import {
+  collectionSidebarWidthBounds,
+  resolveCollectionSidebarWidth,
+} from './platform/collectionSidebarWidth';
 import { WindowResizeGrip } from './components/WindowResizeGrip';
 import { WindowResizeHandles } from './components/WindowResizeHandles';
 import { GlobalShortcutSettings } from './components/GlobalShortcutSettings';
@@ -179,7 +183,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const [oldest, setOldest] = useState(false);
   const [grid, setGrid] = useState(false);
   const [collectionsOpen, setCollectionsOpen] = useState(false);
-  const [collectionWidth, setCollectionWidth] = useState(184);
+  const [collectionWidth, setCollectionWidth] = useState<number | null>(null);
   const [selectedId, setSelectedId] = useState('note-1');
   const [selection, setSelection] = useState<{
     scope: string;
@@ -1570,8 +1574,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         );
         return;
       }
-      setSelectedId(outcome.completed[0]!.id);
-      if (!aiSearch) {
+      if (transfer.mode === 'copy' || aiSearch) setSelectedId(outcome.completed[0]!.id);
+      if (transfer.mode === 'copy' && !aiSearch) {
         setView(transferTarget ? `collection:${transferTarget}` : 'all');
         setQuery('');
         setType('all');
@@ -2656,7 +2660,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               id="collection-sidebar"
               aria-label={t('collections_sidebar')}
               className="collection-sidebar"
-              style={{ '--collection-width': `${collectionWidth}px` } as CSSProperties}
             >
               <div className="collection-sidebar-heading">
                 <span>{t('collections')}</span>
@@ -2728,16 +2731,18 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   </div>
                 ))}
               </div>
-              <input
-                aria-label={t('collection_sidebar_width')}
-                title={t('collection_sidebar_width')}
-                type="range"
-                min={156}
-                max={280}
-                value={collectionWidth}
-                onChange={(event) => setCollectionWidth(Number(event.target.value))}
-              />
             </nav>
+          )}
+          {sidebarVisible && (
+            <PanelResizer
+              panel="collection-sidebar"
+              side="left"
+              label={t('collection_sidebar_width')}
+              preferred={collectionWidth}
+              getBounds={collectionSidebarWidthBounds}
+              resolveWidth={resolveCollectionSidebarWidth}
+              onChange={setCollectionWidth}
+            />
           )}
           <section
             className="history-panel"

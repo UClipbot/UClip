@@ -32,6 +32,30 @@ def category_ui(c, name):
     return value
 
 
+def resize_sidebar(c):
+    toggle = 'button[aria-label="分类侧栏"]'
+    divider = '[role="separator"][aria-controls="collection-sidebar"]'
+    c.click(toggle)
+    assert not c.execute('return !!document.querySelector("#collection-sidebar input[type=range]")')
+    x, y, width = c.execute('''
+        const nav = document.querySelector("#collection-sidebar").getBoundingClientRect();
+        const line = document.querySelector(arguments[0]);
+        const x = Math.round(nav.right), y = Math.round(nav.top + nav.height * 0.75);
+        return document.elementFromPoint(x, y) === line ? [x, y, nav.width] : null;
+    ''', [divider])
+    assert width == 184
+    c.key('mousemove', '--window', c.window('^UClip$'), str(x), str(y), 'mousedown', '1')
+    try:
+        c.key('mousemove_relative', '--', '-20', '0')
+        wait(lambda: c.execute('return document.querySelector("#collection-sidebar").offsetWidth === 164'), 'drag sidebar divider')
+    finally:
+        c.key('mouseup', '1')
+    c.click(toggle)
+    c.click(toggle)
+    assert c.execute('return document.querySelector("#collection-sidebar").offsetWidth === 164')
+    c.click(toggle)
+
+
 def transfer_form(c, clip_id, mode):
     expected=next(i['revision'] for i in page(c)['items'] if i['id']==clip_id)
     wait(lambda:c.execute('return document.querySelector(`[data-clip-id="${arguments[0]}"]`)?.dataset.clipRevision===arguments[1]',[clip_id,expected]),'current transfer source revision reaches native list')
@@ -41,7 +65,17 @@ def transfer_form(c, clip_id, mode):
     c.click('[data-testid="copy-to-collection"]' if mode=='copy' else '[data-testid="move-to-collection"]')
 
 
+def history_filters(c):
+    return c.execute("""
+        return [document.querySelector(".scope-control .filter-trigger").value,
+                document.querySelector(".type-control .filter-trigger").value,
+                document.querySelector("#history-search").value,
+                document.querySelector(".regex-toggle").getAttribute("aria-pressed")];
+    """)
+
+
 def transfer_ui(c, clip_id, mode, destination):
+    filters = history_filters(c)
     before={i['id'] for i in page(c,destination)['items']} if destination else set()
     transfer_form(c,clip_id,mode)
     select_value(c,'#transfer-collection',destination or '')
@@ -49,8 +83,10 @@ def transfer_ui(c, clip_id, mode, destination):
     wait(lambda:not c.execute('return !!document.querySelector("#transfer-collection")'), 'transfer commits and closes form')
     settled(c)
     if mode=='move':
+        assert history_filters(c) == filters
         assert any(i['id']==clip_id for i in page(c,destination)['items'])
         return clip_id
+    assert history_filters(c) == ['collection:' + destination, 'all', '', 'false']
     return next(i['id'] for i in page(c,destination)['items'] if i['id'] not in before)
 
 
@@ -58,6 +94,7 @@ def run(c,capture,close_settings):
     c.policy(enabled=False)
     assert not c.action('clipboard_status')['policy']['enabled']
     c.activate(c.window('^UClip$'))
+    resize_sidebar(c)
     a=category_ui(c,'工作 🦀');b=category_ui(c,'素材')
     c.category_a,c.category_b=a['id'],b['id']
     app_menu(c,'new-collection');paste(c,'#collection-name',a['name'])
@@ -85,9 +122,16 @@ def run(c,capture,close_settings):
     source=page(c,a['id'])['items'][0]
     assert source['collectionId']==a['id']
     settled(c,1)
+    select_value(c, '.type-control .filter-trigger', 'text')
+    c.click('.regex-toggle')
+    c.enter('#history-search', '分类内新建')
+    settled(c,1)
     transfer_ui(c,source['id'],'move',b['id'])
+    settled(c,0)
     assert page(c,a['id'])['total']==0
     assert page(c,b['id'])['items'][0]['capturedAt']==source['capturedAt']
+    scope(c,'collection:'+b['id'])
+    settled(c,1)
     copied=transfer_ui(c,source['id'],'copy',a['id'])
     assert copied!=source['id'] and page(c,b['id'])['total']==1
     assert c.action('clip_detail',id=copied,thumbnail=False)==dict(c.action('clip_detail',id=source['id'],thumbnail=False),id=copied)
@@ -100,6 +144,7 @@ def run(c,capture,close_settings):
     assert page(c,a['id'])['total']==1 and page(c,b['id'])['total']==1
     c.click('[aria-label="关闭面板"]');settled(c)
     transfer_ui(c,copied,'move',None)
+    settled(c,0)
     assert page(c,a['id'])['total']==0
 
     # Persistence failure must leave the user's draft and transaction revision untouched.
@@ -115,7 +160,7 @@ def run(c,capture,close_settings):
         c.click('[aria-label="关闭面板"]')
     finally:
         with sqlite3.connect(database) as db:db.execute('DROP TRIGGER fixture_category_failure')
-    print('PASS: native create/duplicate/rename/conflict, category-local text, move identity/copy identity, stale transfer and failed-save draft retention',flush=True)
+    print('PASS: sidebar resize, create/rename, move retains filters, copy opens target, stale transfer and failed-save draft retention',flush=True)
 
     c.type_copies=[]
     for kind,fields,payload in [('text',{'text':'外部分类文本'},'外部分类文本'),('image',c.image,c.image),('files',{'files':c.files},c.files)]:
@@ -124,6 +169,7 @@ def run(c,capture,close_settings):
         source=wait(lambda:next((i for i in page(c)['items'] if i['id'] not in before and i['kind']==kind),None),'external '+kind+' source')
         c.policy(enabled=False);scope(c,'all');settled(c)
         transfer_ui(c,source['id'],'move',b['id'])
+        scope(c,'collection:'+b['id'])
         new_id=transfer_ui(c,source['id'],'copy',a['id'])
         assert new_id!=source['id']
         assert c.action('copy_clip',id=new_id,paste=False)['copied'];c.received(kind,payload)
@@ -159,6 +205,7 @@ def run(c,capture,close_settings):
     wait(lambda:c.source.send({'op':'read','kind':'text'})['text']=='分页分类 fixture 00','global search Enter copies current valid result')
     c.enter('#history-search', '');scope(c,'collection:'+a['id']);settled(c,3)
     c.key('windowsize',c.window('^UClip$'),'480','650')
+    wait(lambda: c.execute('return innerWidth === 480'), 'window resized before using footer')
     for theme in ['light','dark']:
         c.click('[data-testid="footer-settings"]');c.click(f'#theme option[value="{theme}"]')
         wait(lambda:c.execute('return document.documentElement.dataset.theme===arguments[0]',[theme]),'collection theme')
