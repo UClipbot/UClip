@@ -1,7 +1,7 @@
 {
   "name": "uclip",
   "private": true,
-  "version": "0.8.2",
+  "version": "0.8.3",
   "type": "module",
   "engines": {
     "node": ">=22.22.0 <23"
