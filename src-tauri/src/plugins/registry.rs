@@ -13,6 +13,7 @@ use std::{
 use uclip_core::KeyChord;
 
 const CATALOG: &[u8] = include_bytes!("../../plugin-market/index.json");
+pub(crate) const TRANSLATE_PLUGIN_ID: &str = "app.uclip.translate";
 const MAX_STATE: usize = 16 * 1024 * 1024;
 pub(super) const MAX_MODULE: usize = 1024 * 1024;
 pub(super) const MAX_PACKAGES: usize = 32;
@@ -233,6 +234,7 @@ pub(crate) struct PluginInfo {
     item_shortcut: Option<KeyChord>,
     screen_shortcut: Option<String>,
     pub(super) screen_available: bool,
+    translation_available: bool,
 }
 
 impl PluginInfo {
@@ -253,6 +255,7 @@ impl PluginInfo {
             item_shortcut: None,
             screen_shortcut: None,
             screen_available: false,
+            translation_available: false,
         }
     }
 
@@ -321,6 +324,18 @@ impl Registry {
         })
     }
 
+    pub(super) fn active_translation_digest(&self) -> Option<String> {
+        let package = &self.installed.get(TRANSLATE_PLUGIN_ID)?.package;
+        let meta = &package.manifest;
+        let digest = package.digest();
+        (meta.api_version == 1
+            && meta.input == InputKind::Text
+            && meta.actions.first()?.id == "auto"
+            && meta.actions.iter().all(|a| a.output == OutputKind::Text)
+            && self.allows_transform(TRANSLATE_PLUGIN_ID, &digest, "auto"))
+        .then_some(digest)
+    }
+
     pub fn open(dir: &Path) -> Result<Self, Error> {
         let path = dir.join("plugins.json");
         let catalog: Catalog = serde_json::from_slice(CATALOG).map_err(|_| Error::Invalid)?;
@@ -367,6 +382,7 @@ impl Registry {
     }
 
     pub fn list(&self) -> Vec<PluginInfo> {
+        let active_translation = self.active_translation_digest();
         let mut ids: BTreeSet<_> = self.bundled.keys().chain(self.installed.keys()).collect();
         if let Some(market) = &self.market {
             ids.extend(market.offers.keys());
@@ -391,6 +407,8 @@ impl Registry {
                     PluginInfo::available(item.manifest.clone(), item.digest.clone(), false)
                 };
                 info.offer = offer;
+                info.translation_available = id == TRANSLATE_PLUGIN_ID
+                    && active_translation.as_deref() == Some(info.digest.as_str());
                 info
             })
             .collect()
@@ -544,6 +562,26 @@ impl Registry {
             .map_err(|_| Error::Storage)?;
         temp.persist(&self.path).map_err(|_| Error::Storage)?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn bundled_package_for_test(&self, id: &str) -> &Package {
+        &self.bundled[id]
+    }
+
+    #[cfg(test)]
+    pub(super) fn install_forged_for_test(&mut self, id: &str, package: Package) {
+        self.installed.insert(
+            id.to_owned(),
+            Installation {
+                package: Arc::new(package),
+                bundled: false,
+                release: None,
+                enabled: true,
+                item_shortcut: None,
+                screen_shortcut: None,
+            },
+        );
     }
 }
 
@@ -958,5 +996,99 @@ mod tests {
             panic!("expected decoded text")
         };
         assert!(decoded == source);
+    }
+
+    #[test]
+    fn translation_available_and_active_digest_require_verified_enabled_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::open(dir.path()).unwrap();
+        let id = TRANSLATE_PLUGIN_ID;
+        let digest = registry.bundled[id].digest();
+
+        let serialized_flag = |reg: &Registry, target: &str| {
+            let info = reg.list().into_iter().find(|p| p.id() == target).unwrap();
+            let json = serde_json::to_value(&info).unwrap();
+            json["translationAvailable"].as_bool().unwrap()
+        };
+
+        // Uninstalled by default: unavailable.
+        assert_eq!(registry.active_translation_digest(), None);
+        assert!(!serialized_flag(&registry, id));
+        assert!(!registry.allows_transform(id, &digest, "auto"));
+
+        // Installing another bundled plugin never sets translationAvailable.
+        let other = "app.uclip.table";
+        let other_digest = registry.bundled[other].digest();
+        registry
+            .change(other, &other_digest, Change::Install)
+            .unwrap();
+        assert!(!serialized_flag(&registry, other));
+        assert_eq!(registry.active_translation_digest(), None);
+
+        // Install official translate plugin -> available and serialized true.
+        registry.change(id, &digest, Change::Install).unwrap();
+        assert_eq!(
+            registry.active_translation_digest().as_deref(),
+            Some(digest.as_str())
+        );
+        assert!(serialized_flag(&registry, id));
+        assert!(!serialized_flag(&registry, other));
+        for action in ["auto", "zh", "en", "ja", "ko", "fr", "de", "es", "ru"] {
+            assert!(registry.allows_transform(id, &digest, action), "{action}");
+        }
+        assert!(!registry.allows_transform(id, &digest, "unknown"));
+        assert!(!registry.allows_transform(id, "wrong-digest", "auto"));
+
+        // Disable -> unavailable.
+        registry.change(id, &digest, Change::Disable).unwrap();
+        assert_eq!(registry.active_translation_digest(), None);
+        assert!(!serialized_flag(&registry, id));
+        assert!(!registry.allows_transform(id, &digest, "auto"));
+
+        // Re-enable -> available again.
+        registry.change(id, &digest, Change::Enable).unwrap();
+        assert_eq!(
+            registry.active_translation_digest().as_deref(),
+            Some(digest.as_str())
+        );
+        assert!(serialized_flag(&registry, id));
+
+        // Update mismatch (different version/digest from bundled) -> unavailable.
+        let mut altered = serde_json::to_value(&registry.bundled[id]).unwrap();
+        altered["manifest"]["version"] = "1.0.1".into();
+        let mismatched: Package = serde_json::from_value(altered).unwrap();
+        let mismatched_digest = mismatched.digest();
+        registry.installed.insert(
+            id.into(),
+            Installation {
+                package: Arc::new(mismatched),
+                bundled: true,
+                release: Some("v1.0.1".into()),
+                enabled: true,
+                item_shortcut: None,
+                screen_shortcut: None,
+            },
+        );
+        assert_eq!(registry.active_translation_digest(), None);
+        assert!(!serialized_flag(&registry, id));
+        assert!(!registry.allows_transform(id, &mismatched_digest, "auto"));
+
+        // Same-ID forged local import (bundled = false) -> unavailable.
+        let mut forged = serde_json::to_value(&registry.bundled[other]).unwrap();
+        forged["manifest"]["id"] = id.into();
+        forged["manifest"]["version"] = "0.1.0".into();
+        let forged_pkg: Package = serde_json::from_value(forged).unwrap();
+        let forged_digest = forged_pkg.digest();
+        registry.install_forged_for_test(id, forged_pkg);
+        assert_eq!(registry.active_translation_digest(), None);
+        assert!(!serialized_flag(&registry, id));
+        assert!(!registry.allows_transform(id, &forged_digest, "to-csv"));
+
+        // Uninstall -> unavailable.
+        registry
+            .change(id, &forged_digest, Change::Uninstall)
+            .unwrap();
+        assert_eq!(registry.active_translation_digest(), None);
+        assert!(!serialized_flag(&registry, id));
     }
 }

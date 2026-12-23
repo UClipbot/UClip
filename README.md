@@ -154,19 +154,11 @@ Choose a model that accepts images. Right-click an image, choose **Add to AI**, 
 
 Normal capture and search do not call a model. Check that you trust the configured service before sending prompts, attaching content or confirming an image scan.
 
-### Translation
-
-Enable a local CLI or API connection in **Settings → AI**. Translation is available in the desktop app without installing any plugins.
-
-- **Translate a record** from the menu on a single text item. Pick the target and click **Translate**. Automatic mode translates Chinese to English and other languages to Simplified Chinese.
-- **Translate a selection** by assigning a global shortcut or enabling the floating button under **Settings → Shortcuts → Global shortcuts**. Save the translation settings. Both gestures are optional and can coexist. Select text in another application, then press the shortcut or click Translate. Selecting alone sends nothing.
-- X11 uses PRIMARY. Wayland requires primary selection or an accessible text control and lacks floating button placement. Windows relies on UI Automation. macOS requires Accessibility permission. For applications that do not expose selections, copy the text and translate its history item.
-
-The requested text (up to 64 KiB) goes to your configured service. Preview the translation and click Copy to write it to the clipboard. Closing the dialog cancels a pending request.
-
 ### Plugin Market
 
 Open **Settings → Plugin Market** on the desktop to install, disable, or uninstall plugins. UClip includes an offline catalog and accepts local `.uclip-plugin` packages. Check the author, input scope, and actions before installing a package from a trusted source. Plugins run locally in a WebAssembly sandbox without network or history browsing access.
+
+Search for a plugin by name or action, or filter the list by installed plugins and available updates. Expand a row to review its permissions and actions. After installation, click the gear to configure the plugin. Changes are saved automatically.
 
 When you open Plugin Market, builds with a verification key check the [latest stable GitHub release](https://github.com/UClipbot/uclip-plugin-market/releases/latest) in the background. Select **Check GitHub** to refresh. The request carries no clipboard content. Choose a download button to install a new plugin or a newer version. Bundled and installed plugins remain available offline and after verification failures. Online updates cannot replace local imports.
 
@@ -181,7 +173,7 @@ Separately downloaded plugins run locally. Built-in AI actions require an exact 
 - **Case Converter** converts identifiers to camelCase, PascalCase, snake_case, kebab-case or CONSTANT_CASE.
 - **Text Extractor** finds emails, mainland Chinese mobile numbers, IPs, links or numbers in source order.
 
-For these eight tools choose local processing or AI in the menu on a text item. Local operations work offline. The AI option sends the complete text (up to 64 KiB) to your configured service for review before copying. For a TXT file, AI tidies the layout. Plugin shortcuts always run locally.
+For these eight tools choose local processing or AI in the menu on a text item. Local operations work offline. The AI option sends the complete text (up to 64 KiB) to your configured service for review before copying. For a TXT file, AI tidies the layout. Shortcuts for these eight tools run locally.
 
 - **Privacy Redactor** masks common phones, ID numbers, email addresses and credentials locally. Check the preview before copying it or sending it for AI review. Rules can miss sensitive information.
 - **Image Toolkit** compresses images to JPEG, halves dimensions to transparent PNG, converts to high-quality JPEG or makes a one-page PDF. JPEG and PDF flatten transparency onto white. Limit of 4,194,304 pixels and 16 MiB of PNG data. AI receives only dimensions, whether transparency is present and your stated goal. Confirm the suggested preset to generate the file locally.
@@ -192,6 +184,16 @@ For these eight tools choose local processing or AI in the menu on a text item. 
 You can copy QR results or save them as new records. URLs appear as plain text. Each plugin card lets you record or clear a shortcut for a single selected record in the main list. Image plugins also support a global screen shortcut. Shortcuts start unassigned. Disabling a plugin releases its shortcuts until you enable it again.
 
 The sibling project `../uclip-plugin-market` contains the plugin sources and build scripts. To refresh the catalog, run `npm run build && npm test` there and copy `market/index.json` to `src-tauri/plugin-market/index.json` here before rebuilding the desktop app. The app builds independently from the checked-in snapshot.
+
+#### Translate
+
+Install and enable **Translate** in **Settings → Plugin Market**. Configure and enable a local CLI or API connection in **Settings → AI**.
+
+- **Translate a record** by choosing **Translate** from a single text item's menu or using the in-app shortcut set on the plugin card. Pick a target and click **Translate**. Automatic mode translates Chinese to English and other languages to Simplified Chinese.
+- **Translate a selection** by assigning a global shortcut or enabling the floating button on the **Translate** card in Plugin Market. Changes are saved automatically. Both gestures start off and can coexist. Select text in another application, then press the shortcut or click Translate. Selecting alone sends nothing. Installing the plugin restores selection settings saved before the upgrade. Disabling it releases the shortcut and hides the button. Uninstalling clears the settings.
+- X11 uses PRIMARY. Wayland requires primary selection or an accessible text control and lacks floating button placement. Windows relies on UI Automation. macOS requires Accessibility permission. For applications that do not expose selections, copy the text and translate its history item.
+
+UClip sends the requested text (up to 64 KiB) to your configured service. The plugin supplies translation instructions and has no access to your AI key or selections in other apps. Preview the translation and click Copy to write it to the clipboard. Closing the dialog cancels a pending request.
 
 ## Encrypted Sync
 

@@ -217,7 +217,7 @@ fn is_current_generation(generation: u64) -> bool {
 }
 
 fn on_selection_detected(app: &AppHandle, stop: &Arc<AtomicBool>, anchor: Anchor) {
-    if stop.load(Ordering::Acquire) {
+    if stop.load(Ordering::Acquire) || super::active_digest(app).is_none() {
         return;
     }
     let Some(generation) = state()

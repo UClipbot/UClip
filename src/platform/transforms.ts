@@ -3,11 +3,14 @@ import { listen } from '@tauri-apps/api/event';
 import { getLocale } from '../i18n';
 import type { PluginInfo, PluginRunClip } from './plugins';
 
-export const targets = ['auto', 'zh', 'en', 'ja', 'ko', 'fr', 'de', 'es', 'ru'] as const;
-export type Target = (typeof targets)[number];
+export const TRANSLATE_PLUGIN_ID = 'app.uclip.translate';
+export type TranslateSelectionEvent = {
+  digest: string;
+  text: string | null;
+};
+
 export type TransformInput =
-  | { kind: 'selection'; text: string }
-  | { kind: 'item'; clip: PluginRunClip; excerpt: string }
+  | { kind: 'selection'; text: string; plugin: PluginInfo }
   | { kind: 'plugin'; clip: PluginRunClip; excerpt: string; plugin: PluginInfo };
 
 const imageActions = new Set(['compress', 'half', 'jpeg', 'pdf']);
@@ -48,7 +51,34 @@ const tools = new Map<string, ReadonlySet<string>>([
   ['app.uclip.config', new Set(['json', 'yaml', 'toml'])],
 ]);
 
+export function isOfficialTranslationCatalogPlugin(plugin: PluginInfo) {
+  const { manifest } = plugin;
+  return (
+    manifest.id === TRANSLATE_PLUGIN_ID &&
+    plugin.bundled &&
+    manifest.apiVersion === 1 &&
+    manifest.input === 'text' &&
+    manifest.actions[0]?.id === 'auto' &&
+    manifest.actions.every((action) => action.output === 'text') &&
+    (!plugin.installed || !plugin.enabled || plugin.translationAvailable === true)
+  );
+}
+
+export function isTranslationPlugin(plugin: PluginInfo) {
+  return plugin.installed && plugin.enabled && isOfficialTranslationCatalogPlugin(plugin);
+}
+
+export function findTranslationPlugin(
+  plugins: readonly PluginInfo[],
+  digest?: string,
+): PluginInfo | undefined {
+  return plugins.find(
+    (plugin) => isTranslationPlugin(plugin) && (digest === undefined || plugin.digest === digest),
+  );
+}
+
 export function hasTransformChoice(plugin: PluginInfo, type: string) {
+  if (type === 'text' && isTranslationPlugin(plugin)) return true;
   return (
     plugin.installed &&
     plugin.enabled &&
@@ -60,14 +90,20 @@ export function hasTransformChoice(plugin: PluginInfo, type: string) {
 
 export function transformSource(
   input: TransformInput,
-  target: Target,
   action: string,
   previewToken?: string,
   goal = '',
 ) {
-  if (input.kind === 'selection') return { kind: input.kind, text: input.text, target };
-  if (input.kind === 'item') return { kind: input.kind, clip: input.clip, target };
-  const { plugin, clip } = input;
+  const { plugin } = input;
+  const ref = { id: plugin.manifest.id, digest: plugin.digest, action };
+  if (input.kind === 'selection' || ref.id === TRANSLATE_PLUGIN_ID) {
+    if (!isTranslationPlugin(plugin) || !plugin.manifest.actions.some((a) => a.id === action))
+      throw 'changed';
+    return input.kind === 'selection'
+      ? { kind: input.kind, text: input.text, plugin: ref }
+      : { kind: input.kind, clip: input.clip, plugin: ref };
+  }
+  const { clip } = input;
   const image = plugin.manifest.id === 'app.uclip.image';
   const allowedActions = image ? imageActions : tools.get(plugin.manifest.id);
   if (
@@ -76,15 +112,14 @@ export function transformSource(
     !plugin.manifest.actions.some((a) => a.id === action)
   )
     throw 'changed';
-  const ref = { id: plugin.manifest.id, digest: plugin.digest, action };
   if (ref.id === 'app.uclip.jwt' || ref.id === 'app.uclip.hash')
-    return { kind: 'guide', plugin: ref, language: getLocale() };
-  if (image) return { kind: 'image', clip, plugin: ref, goal };
+    return { kind: 'guide' as const, plugin: ref, language: getLocale() };
+  if (image) return { kind: 'image' as const, clip, plugin: ref, goal };
   if (ref.id === 'app.uclip.redact') {
     if (!previewToken) throw 'changed';
-    return { kind: 'redacted', token: previewToken, plugin: ref };
+    return { kind: 'redacted' as const, token: previewToken, plugin: ref };
   }
-  return { kind: input.kind, clip, plugin: ref };
+  return { kind: 'plugin' as const, clip, plugin: ref };
 }
 
 export type TranslationSettings = {
@@ -93,12 +128,22 @@ export type TranslationSettings = {
   available: boolean;
   canFloat: boolean;
 };
+
 export const transformClient = {
   run: (requestId: string, revision: string, source: ReturnType<typeof transformSource>) =>
     invoke<string>('ai_transform', { request: { requestId, revision, source } }),
   copy: (requestId: string) => invoke<void>('copy_transform', { requestId }),
-  onSelection: (handler: (text: string | null) => void) =>
-    listen<string | null>('translate-selection', ({ payload }) => handler(payload)),
+  onSelection: (handler: (payload: TranslateSelectionEvent) => void) =>
+    listen<TranslateSelectionEvent>('translate-selection', ({ payload }) => {
+      if (
+        payload &&
+        typeof payload === 'object' &&
+        typeof payload.digest === 'string' &&
+        (payload.text === null || typeof payload.text === 'string')
+      ) {
+        handler(payload);
+      }
+    }),
   settings: () => invoke<TranslationSettings>('translation_settings'),
   save: (shortcut: string | null, floating: boolean) =>
     invoke<TranslationSettings>('update_translation_settings', { request: { shortcut, floating } }),

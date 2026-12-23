@@ -6,6 +6,7 @@ import { setLocale } from '../i18n';
 import { ClipMenuActions } from '../components/ClipMenuActions';
 import { ClipRowActions } from '../components/ClipRowActions';
 import { HistoryDisplaySettings } from '../components/HistoryDisplaySettings';
+import { HoverPluginButtons } from '../components/HoverPluginButtons';
 import {
   clipMenuActionsVisibility,
   inlineRowActions,
@@ -267,6 +268,63 @@ describe('inline row action preferences and menu deduplication', () => {
     expect(
       menuPluginActionsForClip([colorPlugin], [colorPlugin], textClip, { deduplicateHover: true }),
     ).toEqual([]);
+  });
+
+  test('official translate plugin merges into a single menu action and hover button while spoofed packages do not', () => {
+    const translatePlugin = makePlugin({
+      id: 'app.uclip.translate',
+      bundled: true,
+      translationAvailable: true,
+      manifest: {
+        apiVersion: 1,
+        id: 'app.uclip.translate',
+        author: 'UClip',
+        name: { en: 'Translate', zh: '翻译' },
+        version: '1.0.0',
+        description: { en: 'Translate', zh: '翻译' },
+        input: 'text',
+        actions: [
+          { id: 'auto', name: { en: 'Chinese ⇄ English', zh: '中英互译' }, output: 'text' },
+          { id: 'zh', name: { en: 'Simplified Chinese', zh: '简体中文' }, output: 'text' },
+          { id: 'en', name: { en: 'English', zh: '英语' }, output: 'text' },
+        ],
+      },
+    });
+    const spoofedTranslate: PluginInfo = {
+      ...translatePlugin,
+      translationAvailable: false,
+      bundled: false,
+    };
+
+    expect(
+      menuPluginActionsForClip([translatePlugin], [], textClip, { deduplicateHover: true }).map(
+        ({ plugin, action }) => `${plugin.manifest.id}:${action.id}`,
+      ),
+    ).toEqual(['app.uclip.translate:auto']);
+    expect(
+      menuPluginActionsForClip([translatePlugin], [translatePlugin], textClip, {
+        deduplicateHover: true,
+      }),
+    ).toEqual([]);
+
+    setLocale('en');
+    const hoverHtml = renderToStaticMarkup(
+      createElement(HoverPluginButtons, {
+        clip: textClip,
+        plugins: [translatePlugin],
+        locale: 'en',
+        run: () => {},
+      }),
+    );
+    expect(hoverHtml).toContain('data-testid="hover-plugin-app.uclip.translate"');
+    expect(hoverHtml).toContain('Translate…');
+
+    // A spoofed package is never collapsed as an official transform choice.
+    expect(
+      menuPluginActionsForClip([spoofedTranslate], [], textClip, { deduplicateHover: true }).map(
+        ({ action }) => action.id,
+      ),
+    ).toEqual(['auto', 'zh', 'en']);
   });
 
   test('ClipRowActions and ClipMenuActions render cleanly without empty containers or stray separators', () => {

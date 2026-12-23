@@ -497,7 +497,6 @@ impl AiService {
         &self,
         request_id: String,
         revision: &str,
-        prompt: &str,
         clarifications: &[Clarification],
         selection: Option<ModelOptions>,
     ) -> Result<(PreparedTarget, oneshot::Receiver<CancelReason>), AiError> {
@@ -510,12 +509,6 @@ impl AiService {
         }
         let target = state.config.target(state.api_key.clone(), selection)?;
         validate_request_id(&request_id)?;
-        if prompt.trim().is_empty() || prompt.contains('\0') {
-            return Err(AiError::Config);
-        }
-        if prompt.len() > MAX_PROMPT_BYTES {
-            return Err(AiError::Limit);
-        }
         validate_clarifications(clarifications)?;
 
         let mut active = lock_unpoisoned(&self.active);
@@ -536,7 +529,7 @@ impl AiService {
         &self,
         request_id: String,
         revision: String,
-        prompt: String,
+        prompt: impl std::future::Future<Output = Result<String, AiError>>,
         clarifications: Vec<Clarification>,
         selection: Option<ModelOptions>,
         run: impl FnOnce(PreparedTarget, String, Vec<Clarification>) -> F,
@@ -545,7 +538,7 @@ impl AiService {
         F: std::future::Future<Output = Result<T, AiError>>,
     {
         let (target, cancel_rx) =
-            self.reserve_generation(request_id, &revision, &prompt, &clarifications, selection)?;
+            self.reserve_generation(request_id, &revision, &clarifications, selection)?;
         let _guard = ActiveGuard {
             active: &self.active,
         };
@@ -556,7 +549,16 @@ impl AiService {
                 Ok(CancelReason::Changed) => Err(AiError::Changed),
                 _ => Err(AiError::Cancelled),
             },
-            response = run(target, prompt, clarifications) => response,
+            response = async {
+                let prompt = prompt.await?;
+                if prompt.trim().is_empty() || prompt.contains('\0') {
+                    return Err(AiError::Config);
+                }
+                if prompt.len() > MAX_PROMPT_BYTES {
+                    return Err(AiError::Limit);
+                }
+                run(target, prompt, clarifications).await
+            } => response,
         };
 
         if result.is_ok() {
@@ -636,7 +638,7 @@ impl AiService {
         self.run_reserved(
             request_id,
             revision,
-            prompt,
+            std::future::ready(Ok(prompt)),
             clarifications,
             selection,
             |target, prompt, clarifications| async move {
@@ -684,6 +686,24 @@ impl AiService {
         request_id: String,
         revision: String,
         prompt: String,
+        attachment: impl std::future::Future<Output = Result<String, AiError>>,
+    ) -> Result<String, AiError> {
+        self.transform_with_prompt(
+            request_id,
+            revision,
+            std::future::ready(Ok(prompt)),
+            attachment,
+        )
+        .await
+    }
+
+    /// Reserve the request before preparing a trusted instruction, so a cancellation
+    /// during Wasm execution cannot send the source text after the dialog closes.
+    pub async fn transform_with_prompt(
+        &self,
+        request_id: String,
+        revision: String,
+        prompt: impl std::future::Future<Output = Result<String, AiError>>,
         attachment: impl std::future::Future<Output = Result<String, AiError>>,
     ) -> Result<String, AiError> {
         self.run_reserved(

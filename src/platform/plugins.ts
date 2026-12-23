@@ -46,6 +46,7 @@ export type PluginInfo = {
   itemShortcut: KeyChord | null;
   screenShortcut: string | null;
   screenAvailable: boolean;
+  translationAvailable?: boolean;
 };
 
 export type PluginChangeOperation =
@@ -480,6 +481,7 @@ export function findScreenShortcutConflict(
     plugins: readonly PluginInfo[];
     mainShortcut?: string | null;
     quickPasteShortcut?: string | null;
+    translationShortcut?: string | null;
   },
 ): boolean {
   const normalized = formatGlobalShortcut(binding, os).toLowerCase();
@@ -487,6 +489,7 @@ export function findScreenShortcutConflict(
   const reserved = [
     options.mainShortcut,
     options.quickPasteShortcut,
+    options.translationShortcut,
     ...options.plugins
       .filter(
         (plugin) =>

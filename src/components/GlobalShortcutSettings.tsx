@@ -7,11 +7,10 @@ import {
   recordGlobalShortcut,
   setGlobalShortcutRecording,
 } from '../platform/globalShortcut';
-import { transformClient, type TranslationSettings } from '../platform/transforms';
 import type { useDesktop } from '../platform/useDesktop';
 import type { useQuickPastePreferences } from '../platform/useQuickPastePreferences';
 
-type Field = 'main' | 'quick' | 'translation';
+type Field = 'main' | 'quick';
 let nextRecordingToken = 0;
 
 export function GlobalShortcutSettings({
@@ -32,46 +31,6 @@ export function GlobalShortcutSettings({
   const [quickDraft, setQuickDraft] = useState<string | null>();
   const mainShortcut = mainDraft ?? mainBinding;
   const quickShortcut = quickDraft === undefined ? quickBinding : quickDraft;
-  const [translation, setTranslation] = useState<TranslationSettings>();
-  const [translationDraft, setTranslationDraft] = useState<string | null>();
-  const [floatingDraft, setFloatingDraft] = useState<boolean>();
-  const [translationBusy, setTranslationBusy] = useState(false);
-  const [translationError, setTranslationError] = useState('');
-  const selectionKey =
-    translationDraft === undefined ? (translation?.shortcut ?? null) : translationDraft;
-  const floating = floatingDraft ?? translation?.floating ?? false;
-  const translationEdited =
-    !!translation && (translation.shortcut !== selectionKey || translation.floating !== floating);
-  const translationChanged =
-    translationEdited || (!!translation && !!selectionKey && !translation.available);
-  useEffect(() => {
-    let live = true;
-    void transformClient
-      .settings()
-      .then((value) => {
-        if (live) setTranslation(value);
-      })
-      .catch((e) => {
-        if (live) setTranslationError(safeError(e).message);
-      });
-    return () => {
-      live = false;
-    };
-  }, []);
-  async function saveTranslation() {
-    if (!translation || !translationChanged || translationBusy || recording) return;
-    setTranslationBusy(true);
-    setTranslationError('');
-    try {
-      setTranslation(await transformClient.save(selectionKey, floating));
-      setTranslationDraft(undefined);
-      setFloatingDraft(undefined);
-    } catch (error) {
-      setTranslationError(safeError(error).message);
-    } finally {
-      setTranslationBusy(false);
-    }
-  }
   const [mainError, setMainError] = useState('');
   const [quickError, setQuickError] = useState('');
   const [captureError, setCaptureError] = useState<{ field: Field; message: string }>();
@@ -94,7 +53,6 @@ export function GlobalShortcutSettings({
   const acceptBinding = useCallback(
     (field: Field, binding: string) => {
       if (field === 'main') setMainDraft(binding);
-      else if (field === 'translation') setTranslationDraft(binding);
       else setQuickDraft(binding);
       stopRecording();
     },
@@ -135,8 +93,7 @@ export function GlobalShortcutSettings({
     active.current = { field, token };
     setRecording(field);
     setCaptureError(undefined);
-    if (field === 'translation') setTranslationError('');
-    else if (field === 'main') setMainError('');
+    if (field === 'main') setMainError('');
     else setQuickError('');
     void setGlobalShortcutRecording(token, true).catch((error) => {
       if (active.current?.token !== token) return;
@@ -214,7 +171,7 @@ export function GlobalShortcutSettings({
     );
   }
 
-  const busy = desktop.busy || quickPaste.busy || translationBusy;
+  const busy = desktop.busy || quickPaste.busy;
   const mainDisabled = !desktop.status || busy;
   const quickDisabled = !quickStatus || busy;
   const mainChanged =
@@ -333,71 +290,6 @@ export function GlobalShortcutSettings({
                     : quickStatus
                       ? 'quick_paste_shortcut_disabled'
                       : ''),
-            ),
-          )}
-        </p>
-      </form>
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          void saveTranslation();
-        }}
-      >
-        <div className="global-shortcut-field">
-          {recorder(
-            'translation',
-            'translation-shortcut',
-            'translation_shortcut',
-            selectionKey,
-            !translation || busy,
-          )}
-          <button
-            className="secondary-button"
-            type="button"
-            disabled={!selectionKey || !!recording || busy}
-            onClick={() => {
-              setTranslationDraft(null);
-              setTranslationError('');
-            }}
-          >
-            {t('clear_shortcut')}
-          </button>
-          <button
-            className="secondary-button"
-            data-testid="translation-save"
-            type="submit"
-            disabled={busy || !!recording || !translationChanged}
-          >
-            {t('translation_save')}
-          </button>
-        </div>
-        <label className="setting-row translation-floating">
-          <span>{t('translation_floating')}</span>
-          <input
-            type="checkbox"
-            data-testid="translation-floating"
-            disabled={!translation?.canFloat || busy || !!recording}
-            checked={!!translation?.canFloat && floating}
-            onChange={(event) => {
-              setFloatingDraft(event.target.checked);
-              setTranslationError('');
-            }}
-          />
-        </label>
-        <p className="translation-hint">{t('translation_gesture_hint')}</p>
-        {translation && !translation.canFloat && (
-          <p className="translation-hint">{t('translation_no_float')}</p>
-        )}
-        <p id="translation-shortcut-feedback" className="settings-feedback" role="status">
-          {t(
-            feedback(
-              'translation',
-              translationError ||
-                (translationEdited
-                  ? 'shortcut_changes_not_saved'
-                  : translation?.shortcut && !translation.available
-                    ? 'plugin_screen_shortcut_unavailable'
-                    : ''),
             ),
           )}
         </p>

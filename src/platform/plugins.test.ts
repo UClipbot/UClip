@@ -2,8 +2,11 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { PluginCopyOverlay, type PluginCopyBannerState } from '../components/PluginCopyOverlay';
+import PluginMarketView from '../components/PluginMarketView';
+import { GlobalShortcutSettings } from '../components/GlobalShortcutSettings';
 import type { Clip } from '../demo/clips';
 import { setLocale, translate } from '../i18n';
+import { chinese, english } from '../i18n/messages';
 import { hoverActionsForClip, parseHistoryDisplay } from './historyDisplay';
 import { DEFAULT_KEYS } from './keyboard';
 
@@ -434,6 +437,12 @@ describe('plugin shortcut validation and conflict detection', () => {
       }),
     ).toBe(true);
     expect(findScreenShortcutConflict('Control+Alt+S', 'linux', options)).toBe(false);
+    expect(
+      findScreenShortcutConflict('Control+Alt+T', 'linux', {
+        ...options,
+        translationShortcut: 'Ctrl+Alt+T',
+      }),
+    ).toBe(true);
   });
 });
 
@@ -1252,4 +1261,103 @@ test('history display preserves the default list and bounds stored hover selecti
     inlineMore: false,
     hoverPlugins: ['a', 'b', 'c'],
   });
+});
+
+test('global shortcut settings no longer render translation controls and obsolete translation keys are removed', () => {
+  setLocale('en');
+  const html = renderToStaticMarkup(
+    createElement(GlobalShortcutSettings, {
+      desktop: { status: null, busy: false, error: '' },
+      quickPaste: {
+        snapshot: null,
+        busy: false,
+        error: '',
+        save: async () => undefined,
+      } as unknown as Parameters<typeof GlobalShortcutSettings>[0]['quickPaste'],
+      os: 'linux',
+      saveMainShortcut: async () => undefined,
+    }),
+  );
+  expect(html).toContain('id="main-window-shortcut"');
+  expect(html).toContain('id="quick-paste-shortcut"');
+  expect(html).not.toContain('id="translation-shortcut"');
+  expect(html).not.toContain('data-testid="translation-save"');
+  expect(html).not.toContain('data-testid="translation-floating"');
+
+  for (const key of [
+    'plugin_permission_translate',
+    'plugin_item_shortcut_translate_hint',
+    'plugin_offline_notice',
+    'translation_shortcut',
+  ]) {
+    expect(translate('en', key)).not.toBe(key);
+    expect(translate('zh-CN', key)).not.toBe(key);
+  }
+  for (const removed of [
+    'translate_item',
+    'translation_auto',
+    'translation_zh',
+    'translation_en',
+    'translation_ja',
+    'translation_ko',
+    'translation_fr',
+    'translation_de',
+    'translation_es',
+    'translation_ru',
+  ]) {
+    expect(removed in english).toBe(false);
+    expect(removed in chinese).toBe(false);
+  }
+});
+
+test('market renders local and online plugins as collapsed, localized rows', () => {
+  const local = {
+    ...clipEncode,
+    bundled: false,
+    manifest: { ...clipEncode.manifest, id: 'local.demo' },
+  };
+  const remote = {
+    ...clipEncode,
+    installed: false,
+    enabled: false,
+    bundled: false,
+    offer: { manifest: clipEncode.manifest, tag: 'v1.0.0', digest: clipEncode.digest },
+  };
+  for (const locale of ['en', 'zh-CN'] as const) {
+    setLocale(locale);
+    const html = renderToStaticMarkup(
+      createElement(PluginMarketView, {
+        plugins: [remote, local],
+        busy: false,
+        refreshing: false,
+        marketError: 'plugin_error_marketDisabled',
+        marketTag: '',
+        downloading: null,
+        cardFeedback: { 'local.demo': { kind: 'ok', message: 'market_saved' } },
+        onRefresh: vi.fn(),
+        onImport: vi.fn(),
+        onStopRecording: vi.fn(),
+        onChange: vi.fn(),
+        renderConfiguration: () => null,
+        children: null,
+      }),
+    );
+    expect(html.match(/data-testid="plugin-expand-[^"]+" aria-expanded="false"/g)).toHaveLength(2);
+    expect(html).toContain('plugin-configure-local.demo');
+    expect(html).toContain('plugin-icon-local.demo');
+    expect(html).toContain('pm-icon-neutral');
+    expect(html).toContain('plugin-icon-app.uclip.clip-item-encode');
+    expect(html).not.toContain('plugin-install-app.uclip.clip-item-encode');
+    expect(html).not.toContain('pm-drawer');
+    for (const key of [
+      'market_saved',
+      'market_filter_installed',
+      'plugin_error_marketDisabled',
+      'market_offline',
+      'market_expand_all',
+    ]) {
+      expect(html).toContain(translate(locale, key));
+    }
+  }
+  setLocale('en');
 });

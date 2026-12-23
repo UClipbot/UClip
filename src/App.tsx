@@ -32,7 +32,14 @@ import { Icon } from './components/Icon';
 import { ClipMenuActions } from './components/ClipMenuActions';
 import { ClipRowActions } from './components/ClipRowActions';
 import { TransformModal } from './components/TransformModal';
-import { transformClient, hasTransformChoice, type TransformInput } from './platform/transforms';
+import {
+  findTranslationPlugin,
+  hasTransformChoice,
+  isTranslationPlugin,
+  transformClient,
+  type TranslateSelectionEvent,
+  type TransformInput,
+} from './platform/transforms';
 import { Modal } from './components/Modal';
 import { ActionMenu } from './components/ActionMenu';
 import { FilterMenu } from './components/FilterMenu';
@@ -1436,29 +1443,36 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     setTransform(input);
     openModal('transform');
   }
-  const onSelection = useEffectEvent((text: string | null) => {
-    if (!text?.trim()) {
-      setToast({ message: t('translation_empty') });
-      return;
-    }
-    if (
-      modalRef.current ||
-      pluginCopyPreviewRef.current ||
-      batchLock.current ||
-      remoteFileBusyRef.current
-    ) {
-      setToast({ message: t('translation_busy') });
-      return;
-    }
-    showTransform({ kind: 'selection', text });
-  });
+  const onSelection = useEffectEvent(
+    async (payload: TranslateSelectionEvent, isLive: () => boolean) => {
+      if (!payload.digest) return;
+      const plugin =
+        findTranslationPlugin(pluginsState.pluginsRef.current, payload.digest) ??
+        findTranslationPlugin(await pluginsState.refresh(), payload.digest);
+      if (!isLive() || !plugin) return;
+      if (!payload.text?.trim()) {
+        setToast({ message: t('translation_empty') });
+        return;
+      }
+      if (
+        modalRef.current ||
+        pluginCopyPreviewRef.current ||
+        batchLock.current ||
+        remoteFileBusyRef.current
+      ) {
+        setToast({ message: t('translation_busy') });
+        return;
+      }
+      showTransform({ kind: 'selection', text: payload.text, plugin });
+    },
+  );
   useEffect(() => {
     if (!appearance.native || settingsWindow) return;
     let live = true;
     let stop: (() => void) | undefined;
     void transformClient
-      .onSelection((text) => {
-        if (live) onSelection(text);
+      .onSelection((payload) => {
+        if (live) void onSelection(payload, () => live);
       })
       .then((dispose) => {
         if (live) stop = dispose;
@@ -1470,6 +1484,12 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       stop?.();
     };
   }, [appearance.native, settingsWindow]);
+  useEffect(() => {
+    if (modal !== 'transform' || !transform || !isTranslationPlugin(transform.plugin)) return;
+    if (!findTranslationPlugin(pluginsState.plugins, transform.plugin.digest)) {
+      closeModal();
+    }
+  }, [pluginsState.plugins, modal, transform]);
   const handlePluginScreen = useEffectEvent((payload: { id: string; digest: string }) => {
     if (!appearance.native || settingsWindow) return;
     if (
@@ -2609,6 +2629,10 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
             setToast({
               message: t(pluginSelectClipMessageKey(expectedInput)),
             });
+            return;
+          }
+          if (isTranslationPlugin(matchedPlugin)) {
+            runItemPlugin(singleClip, matchedPlugin, action);
             return;
           }
           startPluginRun(matchedPlugin, action, {
@@ -3979,26 +4003,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               >
                 {selectedClips.length <= 1 && (
                   <>
-                    {appearance.native &&
-                      !menuClip.deleted &&
-                      menuClip.type === 'text' &&
-                      menuClip.revision && (
-                        <button
-                          role="menuitem"
-                          data-testid="translate-item"
-                          disabled={!ready || live.mutating}
-                          onClick={() =>
-                            showTransform({
-                              kind: 'item',
-                              clip: { id: menuClip.id, expectedRevision: menuClip.revision! },
-                              excerpt: menuClip.content || menuClip.title,
-                            })
-                          }
-                        >
-                          <Icon name="translate" size={15} />
-                          {t('translate_item')}
-                        </button>
-                      )}
                     {appearance.native && !menuClip.deleted && menuClip.type === 'image' && (
                       <button
                         data-testid="pin-image"
@@ -4046,6 +4050,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                         <div className="menu-separator" />
                         {menuClipPluginActions.map(({ plugin, action, isPrimary }) => {
                           if (hasTransformChoice(plugin, menuClip.type)) {
+                            const translate = isTranslationPlugin(plugin);
                             return (
                               <button
                                 key={plugin.manifest.id}
@@ -4054,11 +4059,19 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                                 disabled={!ready || live.mutating || !menuClip.revision}
                                 onClick={() => runItemPlugin(menuClip, plugin, action)}
                               >
-                                <Icon name="puzzle" size={15} />
+                                <Icon name={translate ? 'translate' : 'puzzle'} size={15} />
                                 <span>
                                   {localizedPluginLabel(plugin.manifest.name, appearance.locale)}…
                                 </span>
-                                <span className="menu-shortcut">{t('transform_choice')}</span>
+                                {translate ? (
+                                  plugin.itemShortcut ? (
+                                    <span className="menu-shortcut">
+                                      {formatKey(plugin.itemShortcut, modifier)}
+                                    </span>
+                                  ) : null
+                                ) : (
+                                  <span className="menu-shortcut">{t('transform_choice')}</span>
+                                )}
                               </button>
                             );
                           }
@@ -5116,6 +5129,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               {settingsWindow && (
                 <Suspense fallback={null}>
                   <PluginSettings
+                    onOpenAiSettings={() => setSettingsPage('ai')}
                     active={settingsPage === 'plugins'}
                     os={os ?? ''}
                     primary={modifier}
@@ -5269,9 +5283,12 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   const actionLabel = pluginActionLabel(plugin, action, appearance.locale);
                   const rows = [];
                   if (plugin.itemShortcut) {
+                    const shortcutLabel = isTranslationPlugin(plugin)
+                      ? localizedPluginLabel(plugin.manifest.name, appearance.locale)
+                      : actionLabel;
                     rows.push(
                       <div key={`${plugin.manifest.id}:item`}>
-                        <span>{actionLabel}</span>
+                        <span>{shortcutLabel}</span>
                         <kbd>{formatKey(plugin.itemShortcut, modifier)}</kbd>
                       </div>,
                     );

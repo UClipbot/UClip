@@ -55,10 +55,36 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     settings()
     assert not invoke_current('run_plugin', {})['ok']
     button(f'plugin-install-{scanner}')
+    search = ready('[data-testid=plugin-market-search]')
+    def filter_market(query):
+        execute('''const el = document.querySelector(arguments[0]);
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, arguments[1]);
+            el.dispatchEvent(new Event('input', {bubbles:true}));''', [search, query])
+    def row_count():
+        return execute('''return document.querySelectorAll('[data-testid^="plugin-card-"]').length''')
+    initial = row_count()
+    assert initial >= 23
+    assert execute('''return document.querySelectorAll('[data-testid^="plugin-icon-"]').length''') == initial
+    filter_market('app.uclip.qr-scanner')
+    wait(lambda: row_count() == 1, 'market search by id')
+    click(button(f'plugin-expand-{scanner}'))
+    ready(f'[data-testid="plugin-expand-{scanner}"][aria-expanded=true]')
+    click(button('plugin-market-collapse'))
+    ready(f'[data-testid="plugin-expand-{scanner}"][aria-expanded=false]')
+    filter_market('')
+    wait(lambda: row_count() == initial, 'clear market search')
     capture('plugin-market')
     for plugin in (encoder, scanner):
         click(button(f'plugin-install-{plugin}'))
         wait(lambda: info(plugin)['enabled'], 'installation')
+    click(button('plugin-market-filter-installed'))
+    wait(lambda: row_count() == 2, 'installed filter')
+    click(button('plugin-market-collapse'))
+    assert not execute('return !!document.querySelector(".pm-config-slot")')
+    click(button('plugin-market-collapse'))
+    wait(lambda: execute('return document.querySelectorAll(".pm-config-slot").length') == 2, 'expand all')
+    click(button('plugin-market-filter-all'))
+    wait(lambda: row_count() == initial, 'reset filter')
     record(encoder, 'item', 'alt+e')
     wait(lambda: info(encoder)['itemShortcut'], 'item shortcut', 5)
     record(scanner, 'screen', 'ctrl+alt+u')
@@ -138,7 +164,12 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     click(button('plugin-result-close'))
     click(ready('[data-clip-type=image] [data-row-main]'))
     click(ready('[data-clip-type=image] .row-more'))
-    click(button(f'clip-plugin-action-{scanner}-scan'))
+    # A plugin pinned to the row is intentionally omitted from that row's menu.
+    ready('[data-testid=pin-image]')
+    assert not execute('return !!document.querySelector(arguments[0])',
+                       [f'[data-testid="clip-plugin-action-{scanner}-scan"]'])
+    key('Escape')
+    click(button(f'hover-plugin-{scanner}'))
     assert execute('return document.querySelector(arguments[0]).innerText', [button('plugin-result-text')]) == text
     capture('plugin-scan')
     click(button('plugin-result-copy'))
@@ -180,7 +211,9 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     switch('settings')
     click(button(f'plugin-toggle-{scanner}'))
     wait(lambda: info(scanner)['screenAvailable'], 'reactivate')
+    click(button(f'plugin-configure-{scanner}'))
     click(button(f'plugin-uninstall-{scanner}'))
+    click(button(f'plugin-confirm-uninstall-{scanner}'))
     wait(lambda: not info(scanner)['installed'], 'uninstall')
     assert not info(scanner)['screenAvailable']
     close_settings()

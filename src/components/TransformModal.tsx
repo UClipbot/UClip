@@ -19,10 +19,9 @@ import {
   type PluginRunClip,
 } from '../platform/plugins';
 import {
-  targets,
+  isTranslationPlugin,
   transformClient,
   transformSource,
-  type Target,
   type TransformInput,
 } from '../platform/transforms';
 import { Modal } from './Modal';
@@ -40,17 +39,18 @@ export function TransformModal({
   onLocal: (plugin: PluginInfo, action: PluginAction, clip: PluginRunClip) => void;
   onSettings: () => void;
 }) {
-  const plugin = input.kind === 'plugin' ? input.plugin : null;
-  const jwt = plugin?.manifest.id === 'app.uclip.jwt';
-  const guide = jwt || plugin?.manifest.id === 'app.uclip.hash';
-  const file = plugin?.manifest.id === 'app.uclip.copy-file';
-  const image = plugin?.manifest.id === 'app.uclip.image';
+  const plugin = input.plugin;
+  const translate = isTranslationPlugin(plugin);
+  const actions = plugin.manifest.actions;
+  const jwt = plugin.manifest.id === 'app.uclip.jwt';
+  const guide = jwt || plugin.manifest.id === 'app.uclip.hash';
+  const file = plugin.manifest.id === 'app.uclip.copy-file';
+  const image = plugin.manifest.id === 'app.uclip.image';
   const [goal, setGoal] = useState('');
-  const redact = plugin?.manifest.id === 'app.uclip.redact';
+  const redact = plugin.manifest.id === 'app.uclip.redact';
   const [preview, setPreview] = useState<PluginRunResult>();
   const [previewError, setPreviewError] = useState('');
-  const [target, setTarget] = useState<Target>('auto');
-  const [action, setAction] = useState(plugin?.manifest.actions[0]);
+  const [action, setAction] = useState<PluginAction | undefined>(actions[0]);
   const [settings, setSettings] = useState<AiSettingsSnapshot>();
   const [result, setResult] = useState('');
   const [busy, setBusy] = useState(false);
@@ -63,7 +63,7 @@ export function TransformModal({
   const readiness = getAiReadiness(settings ?? null, true);
   const disabled = settings !== undefined && readiness !== 'ready';
   const targetInfo = settings ? describeAiTarget(settings, t) : null;
-  const title = plugin ? localizedPluginLabel(plugin.manifest.name, locale) : t('translate');
+  const title = localizedPluginLabel(plugin.manifest.name, locale);
   const source = input.kind === 'selection' ? input.text : input.excerpt;
   const disclosure = guide
     ? 'guide_disclosure'
@@ -80,9 +80,9 @@ export function TransformModal({
       ? 'image_recommend'
       : redact
         ? 'redact_review'
-        : plugin
-          ? 'transform_ai'
-          : 'translate';
+        : translate
+          ? 'translate'
+          : 'transform_ai';
   function reset() {
     const id = request.current;
     request.current = null;
@@ -101,10 +101,10 @@ export function TransformModal({
       const text = await transformClient.run(
         id,
         snapshot.revision,
-        transformSource(input, target, action?.id ?? '', preview?.token, goal),
+        transformSource(input, action?.id ?? '', preview?.token, goal),
       );
       if (request.current !== id) return;
-      if (image && plugin) {
+      if (image) {
         const choice = plugin.manifest.actions.find((a) => a.id === text);
         if (!choice) throw 'response';
         setAction(choice);
@@ -216,46 +216,26 @@ export function TransformModal({
   return (
     <Modal title={title} onClose={onClose}>
       <div className="transform-tool" data-testid="transform-tool">
-        {!plugin ? (
+        {actions.length > 1 && (
           <label className="setting-row">
-            <span>{t('translation_target')}</span>
+            <span>{t(translate ? 'translation_target' : 'transform_action')}</span>
             <select
-              data-testid="translation-target"
+              data-testid={translate ? 'translation-target' : undefined}
               disabled={busy || copying}
-              value={target}
+              value={action?.id ?? ''}
               onChange={(e) => {
                 automatic.current = false;
                 reset();
-                setTarget(e.target.value as Target);
+                setAction(actions.find((a) => a.id === e.target.value));
               }}
             >
-              {targets.map((value) => (
-                <option key={value} value={value}>
-                  {t('translation_' + value)}
+              {actions.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {pluginActionLabel(plugin, a, locale)}
                 </option>
               ))}
             </select>
           </label>
-        ) : (
-          plugin.manifest.actions.length > 1 && (
-            <label className="setting-row">
-              <span>{t('transform_action')}</span>
-              <select
-                disabled={busy || copying}
-                value={action?.id}
-                onChange={(e) => {
-                  reset();
-                  setAction(plugin.manifest.actions.find((a) => a.id === e.target.value));
-                }}
-              >
-                {plugin.manifest.actions.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {pluginActionLabel(plugin, a, locale)}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )
         )}
         {redact && <span className="transform-help">{t('redact_warning')}</span>}
         {previewError && (
@@ -263,7 +243,7 @@ export function TransformModal({
             {t(previewError)}
           </span>
         )}
-        {plugin?.manifest.id === 'app.uclip.config' && (
+        {plugin.manifest.id === 'app.uclip.config' && (
           <span className="transform-help">{t('config_warning')}</span>
         )}
         {guide ? (
@@ -345,7 +325,7 @@ export function TransformModal({
                   {t('redact_copy')}
                 </button>
               )}
-              {!redact && input.kind === 'plugin' && action && (
+              {!redact && !translate && input.kind === 'plugin' && action && (
                 <button
                   type="button"
                   data-testid="transform-local"
@@ -365,7 +345,7 @@ export function TransformModal({
                 <button
                   type="button"
                   data-testid="transform-ai"
-                  className={plugin || result ? 'secondary-button' : 'primary-button'}
+                  className={!translate || result ? 'secondary-button' : 'primary-button'}
                   disabled={!settings || copying || (redact && !preview)}
                   onClick={() => settings && void run(settings)}
                 >

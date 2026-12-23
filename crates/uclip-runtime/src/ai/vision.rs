@@ -260,7 +260,7 @@ impl AiService {
         self.run_reserved(
             request_id,
             scan.revision.clone(),
-            condition,
+            std::future::ready(Ok(condition)),
             vec![],
             scan.options.clone(),
             |target, condition, _| async move {

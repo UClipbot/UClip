@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlparse
 
 def run(current, execute, click, wait, switch, close_settings, capture):
     requests = []
+    translator = 'app.uclip.translate'
 
     class Model(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -59,6 +60,21 @@ def run(current, execute, click, wait, switch, close_settings, capture):
     def shortcut():
         subprocess.run(['xdotool', 'key', '--clearmodifiers', 'ctrl+alt+t'], check=True)
 
+    def plugin():
+        return next(p for p in call('plugins_list') if p['manifest']['id'] == translator)
+
+    def assert_unavailable():
+        assert not plugin()['translationAvailable']
+        assert not execute("return !!document.querySelector('#translation-shortcut')")
+        assert not current('translation_settings')['ok']
+        assert not current('update_translation_settings', dict(request=dict(shortcut=None, floating=True)))['ok']
+
+    def assert_blocked(source):
+        count = len(requests)
+        response = current('ai_transform', dict(request=dict(
+            source=source, requestId='blocked-translation', revision=call('ai_settings')['revision'])))
+        assert not response['ok'] and len(requests) == count, response
+
     def row(text):
         clip = call('create_text', text=text)
         prefix = f'[data-clip-id="{clip}"] '
@@ -72,21 +88,39 @@ def run(current, execute, click, wait, switch, close_settings, capture):
 
     def setup(port):
         assert not current('translation_settings')['ok']
+        assert not plugin()['installed']
         prefs = call('get_settings')
         call('update_settings', request=dict(theme='light', language='zh-CN', expectedRevision=prefs['revision']))
+        row('before installation')
+        ready('[data-testid=edit-note]')
+        assert not execute("""return !!document.querySelector('[data-testid="translate-item"],[data-testid*="app.uclip.translate"]')""")
+        subprocess.run(['xdotool', 'key', 'Escape'], check=True)
         click('[data-testid="footer-settings"]')
+        click(ready('[data-settings-page=keyboard]'))
+        assert not execute("return !!document.querySelector('#translation-shortcut')")
+        click(ready('[data-settings-page=plugins]'))
+        ready(f'[data-testid="plugin-install-{translator}"]')
+        assert_unavailable()
+        press('plugin-install-' + translator)
+        ready(f'[data-testid="plugin-card-{translator}"] #translation-shortcut')
+        assert plugin()['translationAvailable']
         assert not call('translation_settings')['floating']
         assert not current('update_translation_settings', dict(request=dict(shortcut='Control+C', floating=False)))['ok']
-        click(ready('[data-settings-page=keyboard]'))
+        press('plugin-item-shortcut-' + translator)
+        ready(f'[data-testid="plugin-item-shortcut-{translator}"][aria-pressed=true]')
+        subprocess.run(['xdotool', 'key', '--clearmodifiers', 'alt+t'], check=True)
+        wait(lambda: plugin()['itemShortcut'], 'in-app shortcut')
         click(ready('#translation-shortcut'))
         ready('#translation-shortcut[aria-pressed=true]')
         shortcut()
-        press('translation-save')
         wait(lambda: call('translation_settings')['available'], 'shortcut registration')
         capture('translation-settings')
+        press('plugin-translation-ai-settings')
+        ready('[data-settings-page=ai][aria-current=page]')
+        click(ready('[data-settings-page=plugins]'))
+        ready(f'[data-testid="plugin-configure-{translator}"]')
         call('save_ai_settings', request=dict(enabled=True, provider='openai', baseUrl=f'http://127.0.0.1:{port}/v1',
                                               model='mock', apiKey='not-a-real-key'))
-        click(ready('[data-settings-page=plugins]'))
         for tool in ['copy-file', 'table', 'text-cleanup', 'json', 'url', 'naming',
                      'timestamp', 'extract', 'redact', 'image', 'list', 'path', 'radix',
                      'color', 'unicode', 'sql', 'config', 'hash', 'jwt']:
@@ -95,9 +129,14 @@ def run(current, execute, click, wait, switch, close_settings, capture):
         close_settings()
 
     def check_item():
+        assert_blocked(dict(kind='selection', text='legacy request', target='auto'))
+        assert_blocked(dict(kind='selection', text='wrong digest',
+                            plugin=dict(id=translator, digest='wrong', action='auto')))
         row('hello world')
-        press('translate-item')
+        press('transform-' + translator)
         ready('[data-testid=transform-ai]')
+        assert not execute("return !!document.querySelector('[data-testid=transform-local]')")
+        assert execute("return document.querySelector('[data-testid=translation-target]').options.length") == 9
         assert not requests
         press('transform-ai')
         confirm_response('hello world', 1)
@@ -110,6 +149,13 @@ def run(current, execute, click, wait, switch, close_settings, capture):
         press('transform-ai')
         confirm_response('hello world', 2)
         assert 'Japanese' in str(requests[-1])
+        close()
+        click(ready('[data-row-main]'))
+        execute('document.querySelector("[data-row-main]").focus()')
+        subprocess.run(['xdotool', 'key', '--clearmodifiers', 'alt+t'], check=True)
+        ready('[data-testid=transform-ai]')
+        assert execute("return document.querySelector('[data-testid=translation-target]').value") == 'auto'
+        assert len(requests) == 2
         close()
 
     def check_tool(tool, text, expected):
@@ -208,9 +254,9 @@ def run(current, execute, click, wait, switch, close_settings, capture):
         capture('hotkey')
         close()
         click('[data-testid="footer-settings"]')
-        click(ready('[data-settings-page=keyboard]'))
+        click(ready('[data-settings-page=plugins]'))
+        press('plugin-configure-' + translator)
         press('translation-floating')
-        press('translation-save')
         wait(lambda: call('translation_settings')['floating'], 'floating button enabled')
         close_settings()
 
@@ -267,6 +313,41 @@ def run(current, execute, click, wait, switch, close_settings, capture):
         finally:
             app.destroy()
 
+    def check_lifecycle():
+        # Disable from the settings window while a selection result is still open.
+        count = len(requests)
+        action = dict(id=translator, digest=plugin()['digest'], action='auto')
+        call('open_settings_window')
+        wait(lambda: switch('settings'), 'settings while preview is open')
+        click(ready('[data-settings-page=plugins]'))
+        press('plugin-toggle-' + translator)
+        wait(lambda: not plugin()['enabled'], 'disable translation')
+        wait(lambda: not execute("return !!document.querySelector('#translation-shortcut')"), 'hidden settings')
+        assert_unavailable()
+        close_settings()
+        wait(lambda: not execute("return !!document.querySelector('[data-testid=transform-tool]')"), 'closed preview')
+        assert_blocked(dict(kind='selection', text='disabled', plugin=action))
+        shortcut()
+        time.sleep(.3)
+        assert len(requests) == count
+        click('[data-testid="footer-settings"]')
+        click(ready('[data-settings-page=plugins]'))
+        press('plugin-toggle-' + translator)
+        wait(lambda: plugin()['translationAvailable'], 'restored translation')
+        press('plugin-configure-' + translator)
+        ready('#translation-shortcut')
+        restored = call('translation_settings')
+        assert restored['floating'] and restored['available'] and plugin()['itemShortcut'], restored
+        press('plugin-uninstall-' + translator)
+        press('plugin-confirm-uninstall-' + translator)
+        ready(f'[data-testid="plugin-install-{translator}"]')
+        assert_unavailable()
+        press('plugin-install-' + translator)
+        ready('#translation-shortcut')
+        cleared = call('translation_settings')
+        assert not cleared['floating'] and not cleared['shortcut'] and not plugin()['itemShortcut'], cleared
+        close_settings()
+
     with ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
@@ -291,6 +372,7 @@ def run(current, execute, click, wait, switch, close_settings, capture):
             check_redaction()
             check_image()
             check_gestures()
+            check_lifecycle()
             print('Native item and selection translation and local/AI plugin checks passed.')
         finally:
             server.shutdown()

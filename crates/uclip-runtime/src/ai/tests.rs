@@ -575,7 +575,7 @@ async fn connection_test_uses_draft_timeout_independently_of_generation() {
     .unwrap();
     let saved = svc.save(draft.clone()).unwrap();
     let (_, mut cancel) = svc
-        .reserve_generation("active".into(), &saved.revision, "hello", &[], None)
+        .reserve_generation("active".into(), &saved.revision, &[], None)
         .unwrap();
     draft.test_timeout_seconds = 1;
     svc.test(draft.clone()).await.unwrap();
@@ -1428,6 +1428,25 @@ async fn transform_with_prevents_concurrency_and_supports_cancellation_and_confi
         test_timeout_seconds: DEFAULT_TEST_TIMEOUT_SECONDS,
         api_key: None,
     };
+
+    // Cancelling while a plugin prepares its instruction must never load private text.
+    let revision = svc.save(config.clone()).unwrap().revision;
+    let (started, loading) = oneshot::channel();
+    let run = svc.transform_with_prompt(
+        "tx-instruction".into(),
+        revision,
+        async {
+            started.send(()).unwrap();
+            std::future::pending().await
+        },
+        async { panic!("cancelled before the source was requested") },
+    );
+    let (result, ()) = tokio::join!(run, async {
+        loading.await.unwrap();
+        svc.cancel("tx-instruction").unwrap();
+    });
+    assert_eq!(result, Err(AiError::Cancelled));
+    assert!(svc.client.get().is_none());
 
     // Cancel or change settings while loading attachment prevents HTTP client init.
     for reason in [AiError::Cancelled, AiError::Changed] {

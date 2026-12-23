@@ -38,14 +38,12 @@
   align-items: center;
   gap: 6px;
 }
-.transform-help,
-.translation-hint {
+.transform-help {
   color: var(--muted);
   font-size: 12px;
   overflow-wrap: anywhere;
 }
-.transform-help p,
-.translation-hint {
+.transform-help p {
   margin: 4px 0;
 }
 .translation-button {
@@ -58,10 +56,6 @@
 }
 .translation-button:hover {
   background: var(--accent-hover);
-}
-
-.translation-floating {
-  margin-top: 12px;
 }
 
 .transform-goal {

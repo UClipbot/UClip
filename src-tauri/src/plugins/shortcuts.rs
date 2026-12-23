@@ -1,4 +1,4 @@
-//! Only screen actions own a native shortcut. Item actions need the main window's selection.
+//! Screen and translation gestures own native shortcuts. Item actions require the main list.
 use super::{
     registry::{Installation, Registry},
     Error, Host,
@@ -271,6 +271,9 @@ pub(crate) async fn restore(app: &AppHandle) {
                     .map_err(|_| Error::Storage)?
                     .insert(id.clone(), key);
             }
+        }
+        if registry.active_translation_digest().is_some() {
+            crate::translation::restore(&handle, &keys.bindings);
         }
         Ok(())
     })

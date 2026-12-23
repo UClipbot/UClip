@@ -36,7 +36,7 @@ enum LastResult {
     },
     Transform {
         text: String,
-        plugin: Option<transform::Action>,
+        plugin: transform::Action,
         created: Instant,
     },
     Text(String),

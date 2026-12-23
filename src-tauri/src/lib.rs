@@ -447,7 +447,6 @@ pub fn run() {
                         .and_then(|_| window.set_focus())
                         .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?;
                     plugins::shortcuts::restore(&handle).await;
-                    translation::restore(&handle).await;
                     Ok::<(), AppError>(())
                 }
                 .await;
