@@ -39,14 +39,23 @@ import {
   type ScanOffer,
 } from '../platform/ai';
 import { AiHistoryResult, formatAiHistoryFilters } from './AiHistoryResult';
+import { AiActivityView } from './AiActivityView';
 import { AiQuestions } from './AiQuestions';
 import { AiModelControls } from './AiModelControls';
 import { ImageScanOffer } from './AiImages';
+import type { ResultMask } from '../platform/resultExclusions';
+import { ChatScroll } from '../platform/chatScroll';
+import {
+  beginActivity,
+  recordActivity,
+  recordStatus,
+  type AiActivity,
+} from '../platform/aiActivity';
 import { Icon } from './Icon';
 
 // Keep only a summary of previous tool calls. Only the active preview needs the items and token.
 type Reply =
-  | { kind: 'pending'; progress?: string }
+  | { kind: 'pending'; progress?: string; draft?: string }
   | { kind: 'text'; text: string }
   | {
       kind: 'questions';
@@ -59,6 +68,8 @@ type Reply =
   | { kind: 'error'; key: string; checked?: number }
   | {
       kind: 'history';
+      resultId: string;
+      searchSummary?: string;
       total: number;
       filters: HistoryResult['filters'];
       feedback?: string;
@@ -66,6 +77,7 @@ type Reply =
     };
 
 interface AiTurn {
+  activity?: AiActivity;
   id: string;
   prompt: string;
   restored?: boolean;
@@ -129,6 +141,7 @@ const IMAGE_PROMPTS_MANY = [
 ] as const;
 
 export interface AiAssistantBarProps {
+  exclusions?: ResultMask;
   visible?: boolean;
   settings: AiSettingsSnapshot;
   refreshSettings: () => Promise<void>;
@@ -145,6 +158,7 @@ export interface AiAssistantBarProps {
 }
 
 export default function AiAssistantBar({
+  exclusions,
   visible = true,
   settings,
   refreshSettings,
@@ -174,14 +188,43 @@ export default function AiAssistantBar({
   const [inputFocused, setInputFocused] = useState(false);
   const [selection, setSelection] = useState(() => aiModelOptions(settings));
   const [attachedClips, setAttachedClips] = useState<AttachedClip[]>([]);
+  useEffect(() => {
+    if (!exclusions) return;
+    const hidden = new Set(exclusions.ids);
+    setAttachedClips((current) => current.filter((clip) => !hidden.has(clip.id)));
+  }, [exclusions]);
   const [expandedId, setExpandedId] = useState<string>();
   const [turns, setTurns] = useState<AiTurn[]>([]);
   const [copying, setCopying] = useState(false);
   const [saving, setSaving] = useState(false);
   const latest = turns[turns.length - 1];
   const generating = latest?.reply.kind === 'pending';
+  const [now, setNow] = useState(Date.now);
+  const [showJump, setShowJump] = useState(false);
+  const scroll = useRef<ChatScroll | null>(null);
+  const jumpToLatest = () => scroll.current?.jumpToLatest();
+  useEffect(() => {
+    if (!visible || !generating) return;
+    setNow(Date.now());
+    const interval = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(interval);
+  }, [visible, generating]);
   const awaitingAnswers = latest?.reply.kind === 'questions';
   const history = preview?.kind === 'history' ? preview : null;
+  const previousResult = useRef<{ id: string; generation?: number } | null>(null);
+  // Closing the preview or receiving an intervening text reply must not release
+  // the last searchable snapshot. It belongs to the conversation, not the panel.
+  function releasePreviousResult() {
+    const previous = previousResult.current;
+    previousResult.current = null;
+    if (previous) void aiClient.cancel(previous.id).catch(() => {});
+  }
+  useEffect(() => {
+    if (history && !history.trash && visible) {
+      if (previousResult.current?.id !== history.requestId) releasePreviousResult();
+      previousResult.current = { id: history.requestId, generation: exclusions?.generation };
+    }
+  }, [history, visible, exclusions]);
   const attachedKind =
     attachedClips.length > 0 ? (attachedClips[0]!.type === 'image' ? 'image' : 'text') : null;
 
@@ -211,6 +254,7 @@ export default function AiAssistantBar({
   }
 
   function resetConversation() {
+    releasePreviousResult();
     sessionEpochRef.current += 1;
     releaseRequest();
     inputHistory.clear();
@@ -261,6 +305,7 @@ export default function AiAssistantBar({
     return () => {
       mountedRef.current = false;
       releaseRequest();
+      releasePreviousResult();
     };
   }, []);
 
@@ -308,24 +353,14 @@ export default function AiAssistantBar({
         questionRef.current.focus({ preventScroll: true });
       return;
     }
-    const scrollToEnd = () => {
-      element.scrollTop = element.scrollHeight;
-    };
-    scrollToEnd();
-    let atEnd = true;
-    const trackScroll = () => {
-      atEnd = element.scrollHeight - element.scrollTop - element.clientHeight < 2;
-    };
-    const observer = new ResizeObserver(() => {
-      if (atEnd) scrollToEnd();
-    });
-    observer.observe(element);
-    element.addEventListener('scroll', trackScroll);
+    const controller = new ChatScroll(element, element, setShowJump);
+    scroll.current = controller;
+    setShowJump(false);
     return () => {
-      observer.disconnect();
-      element.removeEventListener('scroll', trackScroll);
+      controller.destroy();
+      scroll.current = null;
     };
-  }, [turns, visible]);
+  }, [visible, awaitingAnswers, latest?.id]);
 
   const targetSettings = { ...settings, ...aiModelOptions(selection) };
   const readiness = getAiReadiness(settings, true);
@@ -390,7 +425,19 @@ export default function AiAssistantBar({
   }
 
   function finishTurn(id: string, reply: Reply) {
-    setTurns((current) => current.map((turn) => (turn.id === id ? { ...turn, reply } : turn)));
+    const finishedAt = Date.now();
+    setTurns((current) =>
+      current.map((turn) => {
+        if (turn.id !== id) return turn;
+        let activity = turn.activity;
+        if (reply.kind === 'pending' && reply.progress) {
+          activity = recordActivity(activity, reply.progress);
+        } else if (activity && !activity.finishedAt) {
+          activity = { ...activity, finishedAt };
+        }
+        return { ...turn, reply, activity };
+      }),
+    );
   }
 
   function finishHistory(message?: string, keepPreview = false) {
@@ -410,7 +457,10 @@ export default function AiAssistantBar({
       finishTurn(latest.id, {
         ...latest.reply,
         scan: undefined,
-        feedback: t('ai_scan_stopped', { 0: latest.reply.total }),
+        feedback: t(
+          latest.reply.scan.kind === 'text' ? 'ai_text_scan_stopped' : 'ai_scan_stopped',
+          { 0: latest.reply.total },
+        ),
       });
     }
     if (!history?.token) return;
@@ -456,14 +506,19 @@ export default function AiAssistantBar({
     focusInput();
   }
 
-  function showHistory(id: string, output: HistoryResult) {
+  function showHistory(id: string, output: HistoryResult, resultId = id) {
     const { filters, total, scan } = output;
     active.current = output.trash || scan ? { id, pending: false } : null;
-    finishTurn(id, { kind: 'history', filters, total, scan });
+    // Keep search metadata, never clip contents, local IDs or approval tokens.
+    const searchSummary =
+      output.trash || (scan && !total)
+        ? undefined
+        : JSON.stringify({ search_history: filters, matches: total });
+    finishTurn(id, { kind: 'history', resultId, filters, total, scan, searchSummary });
     // Waiting for permission to check uncached images is not a new result.
     if (scan && !total) return;
     setExpandedId(undefined);
-    onPreviewChange({ ...output, requestId: scan?.token ?? id });
+    onPreviewChange({ ...output, requestId: scan?.token ?? id, resultId });
   }
 
   async function scanImages(count: number) {
@@ -474,16 +529,33 @@ export default function AiAssistantBar({
       active.current.pending
     )
       return;
-    const { token } = latest.reply.scan;
-    const { filters } = latest.reply;
+    const { token, kind } = latest.reply.scan;
+    const { filters, resultId } = latest.reply;
     const id = createRequestId();
     const epoch = sessionEpochRef.current;
+    let hits = latest.reply.total;
     const pending = (done: number, batch = 0) => ({
       kind: 'pending' as const,
-      progress: t(batch ? 'ai_scan_batch' : 'ai_scan_progress', { 0: done, 1: count, 2: batch }),
+      progress:
+        t(
+          kind === 'text'
+            ? batch
+              ? 'ai_text_scan_batch'
+              : 'ai_text_scan_progress'
+            : batch
+              ? 'ai_scan_batch'
+              : 'ai_scan_progress',
+          { 0: done, 1: count, 2: batch },
+        ) +
+        ' · ' +
+        t('ai_step_found', { 0: hits }),
     });
     active.current = { id, pending: true };
-    setTurns((current) => [...current.slice(0, -1), { ...latest, id, reply: pending(0) }]);
+    const activity = beginActivity(pending(0).progress);
+    setTurns((current) => [
+      ...current.slice(0, -1),
+      { ...latest, id, activity, reply: pending(0) },
+    ]);
     try {
       const result = await aiClient.scanImages(id, token, count, ({ checked, batch, preview }) => {
         if (
@@ -491,7 +563,8 @@ export default function AiAssistantBar({
           active.current.pending &&
           sessionEpochRef.current === epoch
         ) {
-          active.current.checked = checked;
+          if (kind !== 'text') active.current.checked = checked;
+          if (preview) hits = preview.page.total;
           finishTurn(id, pending(checked, batch));
           if (preview && settingsRevision.current === settings.revision) {
             onPreviewChange({
@@ -500,6 +573,7 @@ export default function AiAssistantBar({
               token: null,
               filters,
               requestId: preview.id,
+              resultId,
               ...preview.page,
             });
           }
@@ -510,7 +584,7 @@ export default function AiAssistantBar({
         sessionEpochRef.current === epoch &&
         settingsRevision.current === settings.revision
       )
-        showHistory(id, result);
+        showHistory(id, result, resultId);
     } catch (failure) {
       if (active.current?.id !== id || sessionEpochRef.current !== epoch) return;
       failRequest(aiErrorMessageKey(failure));
@@ -655,7 +729,9 @@ export default function AiAssistantBar({
     } else if (!canSubmit) return;
     const options = retry?.options ?? aiModelOptions(selection);
     // Only an ordinary new chat message consumes the queue. Follow-ups reuse their own snapshot.
-    const turnAttachments = retry?.attachedClips ?? (imageSearch ? [] : attachedClips);
+    const turnAttachments = (retry?.attachedClips ?? (imageSearch ? [] : attachedClips)).filter(
+      (clip) => !exclusions?.ids.includes(clip.id),
+    );
     const historyTurns =
       !answers && imageSearch
         ? []
@@ -664,6 +740,7 @@ export default function AiAssistantBar({
     revokeApproval();
     releaseRequest();
     active.current = { id, pending: true, retry, sentClips: retry ? undefined : turnAttachments };
+    const activity = beginActivity(t(imageSearch ? 'ai_step_searching' : 'ai_step_preparing'));
     if (!answers) {
       if (turnAttachments.length) setAttachedClips([]);
       inputHistory.submit(prompt);
@@ -678,21 +755,63 @@ export default function AiAssistantBar({
         options,
         clarifications,
         attachedClips: turnAttachments,
+        activity,
         reply: { kind: 'pending' },
       },
     ]);
     focusInput();
     try {
-      const output = await aiClient.generate({
-        requestId: id,
-        revision: settings.revision,
-        options,
-        prompt: question,
-        clarifications,
-        history: historyTurns.length ? historyTurns : undefined,
-        ...buildAiAttachmentPayload(turnAttachments),
-        imageSearch: answers ? undefined : imageSearch,
-      });
+      const output = await aiClient.generate(
+        {
+          requestId: id,
+          exclusionGeneration: turnAttachments.length ? exclusions?.generation : undefined,
+          previousResult: previousResult.current ?? undefined,
+          revision: settings.revision,
+          options,
+          prompt: question,
+          clarifications,
+          history: historyTurns.length ? historyTurns : undefined,
+          ...buildAiAttachmentPayload(turnAttachments),
+          imageSearch: answers ? undefined : imageSearch,
+        },
+        (delta) => {
+          if (
+            !delta ||
+            active.current?.id !== id ||
+            !active.current.pending ||
+            sessionEpochRef.current !== epoch ||
+            settingsRevision.current !== settings.revision
+          )
+            return;
+          setTurns((current) =>
+            current.map((turn) =>
+              turn.id === id && turn.reply.kind === 'pending'
+                ? {
+                    ...turn,
+                    activity: recordActivity(turn.activity, t('ai_step_writing')),
+                    reply: { ...turn.reply, draft: (turn.reply.draft ?? '') + delta },
+                  }
+                : turn,
+            ),
+          );
+        },
+        (event) => {
+          if (
+            active.current?.id !== id ||
+            !active.current.pending ||
+            sessionEpochRef.current !== epoch ||
+            settingsRevision.current !== settings.revision
+          )
+            return;
+          setTurns((current) =>
+            current.map((turn) =>
+              turn.id === id && turn.reply.kind === 'pending'
+                ? { ...turn, activity: recordStatus(turn.activity, event) }
+                : turn,
+            ),
+          );
+        },
+      );
       if (
         active.current?.id !== id ||
         sessionEpochRef.current !== epoch ||
@@ -918,179 +1037,217 @@ export default function AiAssistantBar({
           }
         />
       )}
-      <div
-        ref={threadRef}
-        className="ai-thread"
-        role="log"
-        tabIndex={0}
-        aria-live="polite"
-        aria-label={t('ai_thread_region')}
-        data-testid="ai-thread"
-      >
-        {turns.length === 0 && attachedClips.length === 0 ? (
-          <div className="ai-thread-empty">
-            <Icon name="robot" size={20} className="ai-target-icon" />
-            <p>{t('ai_thread_empty')}</p>
-          </div>
-        ) : (
-          turns.map((turn) => {
-            const { reply } = turn;
-            const isLatest = turn === latest;
-            const currentHistory = isLatest ? history : null;
-            const cancelled = reply.kind === 'error' && reply.key === 'ai_error_cancelled';
-            return (
-              <div className="ai-turn" key={turn.id}>
-                <UserMessage
-                  text={turn.prompt || t('ai_image_any_text')}
-                  clips={turn.attachedClips}
-                />
-                {turn.clarifications.map(({ question, answer }, index) => (
-                  <Fragment key={index}>
-                    <div className="ai-message ai-message--assistant" data-role="assistant">
+      <div className="ai-thread-wrap">
+        <div
+          ref={threadRef}
+          className="ai-thread"
+          role="log"
+          tabIndex={0}
+          aria-live="polite"
+          aria-label={t('ai_thread_region')}
+          data-testid="ai-thread"
+        >
+          {turns.length === 0 && attachedClips.length === 0 ? (
+            <div className="ai-thread-empty">
+              <Icon name="robot" size={20} className="ai-target-icon" />
+              <p>{t('ai_thread_empty')}</p>
+            </div>
+          ) : (
+            turns.map((turn) => {
+              const { reply } = turn;
+              const isLatest = turn === latest;
+              const currentHistory = isLatest ? history : null;
+              const cancelled = reply.kind === 'error' && reply.key === 'ai_error_cancelled';
+              return (
+                <div className="ai-turn" key={turn.id}>
+                  <UserMessage
+                    text={turn.prompt || t('ai_image_any_text')}
+                    clips={turn.attachedClips}
+                  />
+                  {turn.clarifications.map(({ question, answer }, index) => (
+                    <Fragment key={index}>
+                      <div className="ai-message ai-message--assistant" data-role="assistant">
+                        <AssistantLabel />
+                        <p className="ai-message-text">{question}</p>
+                      </div>
+                      <UserMessage text={answer} />
+                    </Fragment>
+                  ))}
+                  {reply.kind === 'error' ? (
+                    <>
+                      {turn.activity && turn.activity.steps.length > 0 && (
+                        <AiActivityView activity={turn.activity} running={false} now={now} />
+                      )}
+                      <div
+                        className={`ai-feedback ${cancelled ? 'ai-feedback--muted' : 'ai-feedback--error'}`}
+                        role={cancelled ? 'status' : 'alert'}
+                        data-testid={isLatest ? 'ai-error' : undefined}
+                      >
+                        <span>
+                          {t(reply.key)}
+                          {reply.checked ? ' ' + t('ai_scan_saved', { 0: reply.checked }) : ''}
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <div
+                      ref={reply.kind === 'questions' ? questionRef : undefined}
+                      tabIndex={reply.kind === 'questions' ? -1 : undefined}
+                      className="ai-message ai-message--assistant"
+                      data-role="assistant"
+                      data-testid={isLatest && reply.kind === 'text' ? 'ai-result' : undefined}
+                    >
                       <AssistantLabel />
-                      <p className="ai-message-text">{question}</p>
-                    </div>
-                    <UserMessage text={answer} />
-                  </Fragment>
-                ))}
-                {reply.kind === 'error' ? (
-                  <div
-                    className={`ai-feedback ${cancelled ? 'ai-feedback--muted' : 'ai-feedback--error'}`}
-                    role={cancelled ? 'status' : 'alert'}
-                    data-testid={isLatest ? 'ai-error' : undefined}
-                  >
-                    <span>
-                      {t(reply.key)}
-                      {reply.checked ? ' ' + t('ai_scan_saved', { 0: reply.checked }) : ''}
-                    </span>
-                  </div>
-                ) : (
-                  <div
-                    ref={reply.kind === 'questions' ? questionRef : undefined}
-                    tabIndex={reply.kind === 'questions' ? -1 : undefined}
-                    className="ai-message ai-message--assistant"
-                    data-role="assistant"
-                    data-testid={isLatest && reply.kind === 'text' ? 'ai-result' : undefined}
-                  >
-                    <AssistantLabel />
-                    {reply.kind === 'questions' && isLatest && (
-                      <>
-                        {reply.error && (
-                          <div
-                            role="alert"
-                            className="ai-feedback ai-feedback--error"
-                            data-testid="ai-error"
-                          >
-                            <span>{t(reply.error)}</span>
-                          </div>
-                        )}
-                        <AiQuestions
-                          questions={reply.questions}
-                          initialAnswers={reply.initialAnswers}
-                          onSubmit={(answers) => void handleSubmit(answers)}
-                          onSkip={skipQuestions}
+                      {turn.activity && turn.activity.steps.length > 0 ? (
+                        <AiActivityView
+                          activity={turn.activity}
+                          running={reply.kind === 'pending'}
+                          now={now}
                         />
-                      </>
-                    )}
-                    {reply.kind === 'skipped' && (
-                      <>
-                        <p className="ai-message-text">
-                          {reply.questions.map(({ title }) => title).join('\n')}
-                        </p>
-                        <span className="ai-field-hint">{t('ai_questions_skipped')}</span>
-                      </>
-                    )}
-                    {reply.kind === 'pending' && (
-                      <div className="ai-status-line" role="status">
-                        <span className="ai-spinner" aria-hidden="true" />
-                        <span>{reply.progress ?? t('ai_generating')}</span>
-                      </div>
-                    )}
-                    {reply.kind === 'history' && (
-                      <>
-                        <div className="ai-message-text">
-                          {reply.feedback ||
-                            t(
-                              reply.scan
-                                ? 'ai_scan_hits'
-                                : currentHistory?.token
-                                  ? 'ai_trash_preview'
-                                  : 'ai_local_results_count',
-                              { 0: reply.total },
-                            )}
-                        </div>
-                        <div className="ai-summary-filters">
-                          {formatAiHistoryFilters(reply.filters)}
-                        </div>
-                        {isLatest && reply.scan && readiness !== 'ready' && (
-                          <span className="ai-field-hint">
-                            {t('ai_scan_local_only', { 0: reply.scan.remaining })}
-                          </span>
-                        )}
-                        {isLatest && reply.scan && readiness === 'ready' && (
-                          <ImageScanOffer
-                            key={reply.scan.token}
-                            offer={reply.scan}
-                            destination={target.summary}
-                            onConfirm={(count) => void scanImages(count)}
-                            onSkip={revokeApproval}
-                          />
-                        )}
-                      </>
-                    )}
-                    {reply.kind === 'text' && (
-                      <pre className="ai-message-text ai-result-text">{reply.text}</pre>
-                    )}
-                    {reply.kind === 'text' && isLatest && (
-                      <div className="ai-result-actions">
-                        {attachedClips.length === 0 &&
-                          reply.text.length <= 512 &&
-                          /[?？]\s*$/.test(reply.text) && (
-                            <button
-                              type="button"
-                              className="secondary-button ai-result-btn"
-                              data-testid="ai-answer-question"
-                              onClick={() => {
-                                onPreviewChange(null);
-                                finishTurn(turn.id, {
-                                  kind: 'questions',
-                                  questions: [{ title: reply.text.trim(), options: [] }],
-                                  originalText: reply.text,
-                                });
-                              }}
+                      ) : (
+                        reply.kind === 'pending' && (
+                          <div className="ai-status-line" role="status">
+                            <span className="ai-spinner" aria-hidden="true" />
+                            <span>{reply.progress ?? t('ai_generating')}</span>
+                          </div>
+                        )
+                      )}
+                      {reply.kind === 'questions' && isLatest && (
+                        <>
+                          {reply.error && (
+                            <div
+                              role="alert"
+                              className="ai-feedback ai-feedback--error"
+                              data-testid="ai-error"
                             >
-                              {t('ai_answer_question')}
-                            </button>
+                              <span>{t(reply.error)}</span>
+                            </div>
                           )}
-                        <button
-                          type="button"
-                          className="secondary-button ai-result-btn"
-                          disabled={copying}
-                          title={t('ai_result_copy')}
-                          aria-label={t('ai_result_copy')}
-                          data-testid="ai-copy-result"
-                          onClick={() => void handleCopy(reply.text)}
-                        >
-                          <Icon name="copy" size={12} />
-                          <span>{t('ai_result_copy')}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="primary-button ai-result-btn"
-                          disabled={saving || savingDisabled}
-                          data-testid="ai-save-result"
-                          onClick={() => void handleSave(turn)}
-                        >
-                          <Icon name="plus" size={12} />
-                          <span>{t(saving ? 'ai_result_saving' : 'ai_result_save_new')}</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })
+                          <AiQuestions
+                            questions={reply.questions}
+                            initialAnswers={reply.initialAnswers}
+                            onSubmit={(answers) => void handleSubmit(answers)}
+                            onSkip={skipQuestions}
+                          />
+                        </>
+                      )}
+                      {reply.kind === 'skipped' && (
+                        <>
+                          <p className="ai-message-text">
+                            {reply.questions.map(({ title }) => title).join('\n')}
+                          </p>
+                          <span className="ai-field-hint">{t('ai_questions_skipped')}</span>
+                        </>
+                      )}
+                      {reply.kind === 'pending' && reply.draft && (
+                        <pre className="ai-message-text ai-result-text">{reply.draft}</pre>
+                      )}
+                      {reply.kind === 'history' && (
+                        <>
+                          <div className="ai-message-text">
+                            {reply.feedback ||
+                              t(
+                                reply.scan
+                                  ? reply.scan.kind === 'text'
+                                    ? 'ai_text_scan_hits'
+                                    : 'ai_scan_hits'
+                                  : currentHistory?.token
+                                    ? 'ai_trash_preview'
+                                    : 'ai_local_results_count',
+                                { 0: reply.total },
+                              )}
+                          </div>
+                          <div className="ai-summary-filters">
+                            {formatAiHistoryFilters(reply.filters)}
+                          </div>
+                          {isLatest && reply.scan && readiness !== 'ready' && (
+                            <span className="ai-field-hint">
+                              {t(
+                                reply.scan.kind === 'text'
+                                  ? 'ai_text_scan_local_only'
+                                  : 'ai_scan_local_only',
+                                { 0: reply.scan.remaining },
+                              )}
+                            </span>
+                          )}
+                          {isLatest && reply.scan && readiness === 'ready' && (
+                            <ImageScanOffer
+                              key={reply.scan.token}
+                              offer={reply.scan}
+                              destination={target.summary}
+                              onConfirm={(count) => void scanImages(count)}
+                              onSkip={revokeApproval}
+                            />
+                          )}
+                        </>
+                      )}
+                      {reply.kind === 'text' && (
+                        <pre className="ai-message-text ai-result-text">{reply.text}</pre>
+                      )}
+                      {reply.kind === 'text' && isLatest && (
+                        <div className="ai-result-actions">
+                          {attachedClips.length === 0 &&
+                            reply.text.length <= 512 &&
+                            /[?？]\s*$/.test(reply.text) && (
+                              <button
+                                type="button"
+                                className="secondary-button ai-result-btn"
+                                data-testid="ai-answer-question"
+                                onClick={() => {
+                                  onPreviewChange(null);
+                                  finishTurn(turn.id, {
+                                    kind: 'questions',
+                                    questions: [{ title: reply.text.trim(), options: [] }],
+                                    originalText: reply.text,
+                                  });
+                                }}
+                              >
+                                {t('ai_answer_question')}
+                              </button>
+                            )}
+                          <button
+                            type="button"
+                            className="secondary-button ai-result-btn"
+                            disabled={copying}
+                            title={t('ai_result_copy')}
+                            aria-label={t('ai_result_copy')}
+                            data-testid="ai-copy-result"
+                            onClick={() => void handleCopy(reply.text)}
+                          >
+                            <Icon name="copy" size={12} />
+                            <span>{t('ai_result_copy')}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="primary-button ai-result-btn"
+                            disabled={saving || savingDisabled}
+                            data-testid="ai-save-result"
+                            onClick={() => void handleSave(turn)}
+                          >
+                            <Icon name="plus" size={12} />
+                            <span>{t(saving ? 'ai_result_saving' : 'ai_result_save_new')}</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+        {showJump && (
+          <button
+            type="button"
+            className="ai-jump-latest"
+            aria-label={t('ai_activity_jump_latest_label')}
+            title={t('ai_activity_jump_latest_label')}
+            data-testid="ai-jump-latest"
+            onClick={jumpToLatest}
+          >
+            <span aria-hidden="true">↓</span>
+            <span>{t('ai_activity_jump_latest')}</span>
+          </button>
         )}
       </div>
 

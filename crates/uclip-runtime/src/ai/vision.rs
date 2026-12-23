@@ -65,7 +65,7 @@ pub struct ImageScan {
     pub filters: Filters,
     /// All images in the approved search scope, including local hits and previous checks.
     pub total: usize,
-    search_id: i64,
+    search_id: Option<i64>,
     pub(super) candidates: Vec<ScanCandidate>,
 }
 
@@ -151,14 +151,20 @@ impl ImageScan {
             return Err(AiError::Config);
         }
         filters.history_filter()?;
-        let search_id = core
-            .remember_ai_search(filters.search_key()?)
-            .await
-            .map_err(|_| AiError::Storage)?;
-        let checked = core
-            .checked_images(search_id)
-            .await
-            .map_err(|_| AiError::Storage)?;
+        let (search_id, checked) = if filters.is_refinement() {
+            (None, HashSet::new())
+        } else {
+            let id = core
+                .remember_ai_search(filters.search_key()?)
+                .await
+                .map_err(|_| AiError::Storage)?;
+            (
+                Some(id),
+                core.checked_images(id)
+                    .await
+                    .map_err(|_| AiError::Storage)?,
+            )
+        };
         let hits = core
             .image_matches(filters.image_criteria())
             .await
@@ -289,10 +295,13 @@ impl AiService {
                     scan.filters.add_matches(hits);
                     // Publish a usable page only on new matches. The final response supplies its own.
                     let preview = if changed && scanned < count {
-                        core.filter_history(scan.filters.history_filter()?, 100)
+                        core.filter_history_snapshot(scan.filters.history_filter()?, 100)
                             .await
                             .ok()
-                            .map(|page| (&scan.filters, page))
+                            .map(|(page, versions)| {
+                                scan.filters.remember_versions(versions);
+                                (&scan.filters, page)
+                            })
                     } else {
                         None
                     };
@@ -338,6 +347,7 @@ impl AiService {
                 ChatMode::PlainText,
                 images,
                 self.limits.request_timeout,
+                None,
             )
             .await?;
         let Reply::Text(text) = reply else {
@@ -345,7 +355,7 @@ impl AiService {
         };
         let notes = classify(&text, batch, filters)?;
         let saved = core
-            .save_scanned_images(notes, Some(scan.search_id))
+            .save_scanned_images(notes, scan.search_id)
             .await
             .map_err(|err| match err.code {
                 ErrorCode::Conflict => AiError::ScanChanged,

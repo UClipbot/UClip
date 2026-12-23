@@ -195,6 +195,7 @@ async fn execute_transform(
     core: Option<&CoreService>,
     host: &Host,
     request: Transform,
+    progress: Option<tauri::ipc::Channel<String>>,
 ) -> Result<String, AiError> {
     let Transform {
         request_id,
@@ -298,9 +299,25 @@ async fn execute_transform(
         plugin.check(host)?;
         Ok(text)
     };
+    // Image presets and redaction reviews require full validation before display.
+    let send = |delta: &str| {
+        if let Some(channel) = &progress {
+            if !matches!(plugin.id.as_str(), "app.uclip.image" | "app.uclip.redact")
+                && plugin.check(host).is_ok()
+            {
+                let _ = channel.send(delta.to_owned());
+            }
+        }
+    };
     let mut text = ai
         .service
-        .transform_with_prompt(request_id.clone(), revision.clone(), instruction, input)
+        .transform_streamed(
+            request_id.clone(),
+            revision.clone(),
+            instruction,
+            input,
+            Some(&send),
+        )
         .await?;
     plugin.check(host)?;
     if plugin.id == "app.uclip.image" {
@@ -359,9 +376,12 @@ pub(crate) async fn ai_transform(
     state: State<'_, AppState>,
     host: State<'_, Host>,
     request: Transform,
+    webview: tauri::Webview,
+    progress: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<String, AiError> {
     let ai = assistant(&state)?;
-    execute_transform(ai, state.core.as_ref().ok(), &host, request).await
+    let progress = progress.map(|id| id.channel_on(webview));
+    execute_transform(ai, state.core.as_ref().ok(), &host, request, progress).await
 }
 
 #[tauri::command]
@@ -629,6 +649,7 @@ mod tests {
                     revision: ai.service.settings().revision,
                     source,
                 },
+                None,
             )
         };
         let copy = |id: &str| resolve_copy_transform(&ai, &host, id);

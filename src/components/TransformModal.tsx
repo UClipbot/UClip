@@ -53,6 +53,7 @@ export function TransformModal({
   const [action, setAction] = useState<PluginAction | undefined>(actions[0]);
   const [settings, setSettings] = useState<AiSettingsSnapshot>();
   const [result, setResult] = useState('');
+  const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [copying, setCopying] = useState(false);
   const [error, setError] = useState('');
@@ -88,6 +89,7 @@ export function TransformModal({
     request.current = null;
     if (id) void aiClient.cancel(id).catch(() => {});
     setResult('');
+    setDraft('');
     setCopied(false);
     setError('');
     setBusy(false);
@@ -96,14 +98,23 @@ export function TransformModal({
     reset();
     const id = createRequestId();
     request.current = id;
+    let streaming = !image && !redact;
     setBusy(true);
     try {
       const text = await transformClient.run(
         id,
         snapshot.revision,
         transformSource(input, action?.id ?? '', preview?.token, goal),
+        streaming
+          ? (delta) => {
+              if (!streaming || request.current !== id) return;
+              setDraft((current) => current + delta);
+            }
+          : undefined,
       );
+      streaming = false;
       if (request.current !== id) return;
+      setDraft('');
       if (image) {
         const choice = plugin.manifest.actions.find((a) => a.id === text);
         if (!choice) throw 'response';
@@ -111,8 +122,13 @@ export function TransformModal({
         setResult(t('image_recommendation', { 0: pluginActionLabel(plugin, choice, locale) }));
       } else setResult(text);
     } catch (failure) {
-      if (request.current === id) setError(aiErrorMessageKey(failure));
+      streaming = false;
+      if (request.current === id) {
+        setDraft('');
+        setError(aiErrorMessageKey(failure));
+      }
     } finally {
+      streaming = false;
       if (request.current === id) setBusy(false);
     }
   }
@@ -201,7 +217,7 @@ export function TransformModal({
     }
   }
   async function copy() {
-    if (!request.current || copying) return;
+    if (!request.current || !result || busy || copying) return;
     setCopying(true);
     setError('');
     try {
@@ -269,9 +285,9 @@ export function TransformModal({
             {redact ? (preview?.value ?? (previewError ? '' : t('plugin_running'))) : source}
           </div>
         )}
-        {result && (
+        {(result || (busy && draft)) && (
           <div className="transform-output" dir="auto" data-testid="transform-output">
-            {result}
+            {result || draft}
           </div>
         )}
         {busy && <span role="status">{t('transform_wait')}</span>}

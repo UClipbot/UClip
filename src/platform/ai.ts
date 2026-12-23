@@ -3,6 +3,7 @@ import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { Clip, ClipType } from '../demo/clips';
 import { AI_PANEL_MIN_WIDTH, readStoredAiPanelWidth } from './aiPanelWidth';
+import { invokeWithPreview, type AiStatus } from './aiStream';
 
 export const AI_CLI_PROVIDERS = ['codex', 'claude-code', 'antigravity', 'workbuddy'] as const;
 export type AiCliProvider = (typeof AI_CLI_PROVIDERS)[number];
@@ -121,7 +122,12 @@ export interface AiClipRef {
 
 export type ImageSearch = 'object' | 'text';
 export type ImageInsight = { description: string; tags: string[]; visibleText: string };
-export type ScanOffer = { token: string; total: number; remaining: number };
+export type ScanOffer = {
+  kind?: 'text' | 'image';
+  token: string;
+  total: number;
+  remaining: number;
+};
 
 export type HistoryContentFormat = 'base64' | 'json';
 
@@ -131,6 +137,8 @@ export type HistoryResult = HistoryPage & {
   token: string | null;
   scan?: ScanOffer;
   filters: {
+    semantic?: string;
+    scope?: 'previous' | 'previous_all';
     visual?: string;
     image_text?: string;
     has_text?: boolean;
@@ -186,11 +194,12 @@ export interface AiHistoryCandidateTurn {
   prompt: string;
   restored?: boolean;
   localCommand?: boolean;
-  reply: { kind: string; text?: string };
+  clarifications?: AiClarification[];
+  reply: { kind: string; text?: string; searchSummary?: string };
 }
 
 type AiText = { kind: 'text'; text: string };
-export type AiPreview = AiText | (HistoryResult & { requestId: string });
+export type AiPreview = AiText | (HistoryResult & { requestId: string; resultId?: string });
 export type AiOutput = AiText | HistoryResult | { kind: 'questions'; questions: AiQuestion[] };
 
 export const AI_MAX_ATTACHED_CLIPS = 12;
@@ -210,9 +219,20 @@ export function extractAiConversationHistory(
   for (let index = turns.length - 1; index >= 0; index--) {
     const turn = turns[index]!;
     if (turn.restored || turn.localCommand) continue;
-    if (turn.reply.kind !== 'text' || typeof turn.reply.text !== 'string') continue;
-    const user = turn.prompt.trim();
-    const assistant = turn.reply.text.trim();
+    const answer =
+      turn.reply.kind === 'text'
+        ? turn.reply.text
+        : turn.reply.kind === 'history'
+          ? turn.reply.searchSummary
+          : undefined;
+    if (typeof answer !== 'string') continue;
+    const user = [
+      turn.prompt.trim(),
+      ...(turn.clarifications ?? []).map(({ question, answer }) => question + '\n' + answer),
+    ]
+      .join('\n')
+      .trim();
+    const assistant = answer.trim();
     if (!user || !assistant || user.includes('\0') || assistant.includes('\0')) continue;
     const bytes = utf8Encoder.encode(user).length + utf8Encoder.encode(assistant).length;
     if (usedBytes + bytes > maxBytes) break;
@@ -239,6 +259,8 @@ export interface ScanProgress {
 
 export interface AiGenerateRequest {
   requestId: string;
+  exclusionGeneration?: number;
+  previousResult?: { id: string; generation?: number };
   revision: string;
   prompt: string;
   clip: AiClipRef | null;
@@ -743,7 +765,13 @@ export const aiClient = {
     const width = preferred === null ? null : Math.max(preferred, AI_PANEL_MIN_WIDTH);
     return invokeAi<void>('set_ai_panel_open', { open, width });
   },
-  generate: (request: AiGenerateRequest) => invokeAi<AiOutput>('ai_generate', { request }),
+  generate(
+    request: AiGenerateRequest,
+    onDelta?: (delta: string) => void,
+    onStatus?: (event: AiStatus) => void,
+  ) {
+    return invokeWithPreview<AiOutput>('ai_generate', request, onDelta, onStatus);
+  },
   recentSearches: () => invokeAi<RecentSearch[]>('ai_recent_searches'),
   clearSearches: () => invokeAi<void>('clear_ai_searches'),
   localSearch: (

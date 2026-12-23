@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use uclip_core::{
     history_pattern, ClipKind, HistoryContentFormat, HistoryFilter, HistoryMatchField,
 };
+type Versions = std::sync::Arc<std::collections::HashMap<String, String>>;
 
 const MAX_QUESTIONS: usize = 3;
 const MAX_QUESTION_OPTIONS: usize = 6;
@@ -57,7 +58,23 @@ pub struct Filters {
         skip_serializing_if = "Option::is_none"
     )]
     has_text: Option<bool>,
-    // Only the local classifier may narrow a result set to particular image IDs.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    semantic: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    scope: Option<String>,
+    #[serde(skip)]
+    snapshot: Option<Versions>,
+    // Only the host can bind approved results to real IDs and versions.
+    #[serde(skip)]
+    marked_versions: Option<Versions>,
     #[serde(skip)]
     matches: Option<std::sync::Arc<HashSet<String>>>,
     #[serde(default, deserialize_with = "present")]
@@ -116,6 +133,8 @@ pub(super) fn definitions() -> Value {
         "before": {"type":"string","description":"Exclusive capture date YYYY-MM-DD (local)."}
     });
     let mut search = literal.clone();
+    search["scope"] = json!({"type":"string","enum":["previous","previous_all"],"description":"Only for an explicit follow-up within the last displayed result set. previous respects exclusions. previous_all also includes items the user excluded, only if explicitly requested. Omit for a new search, even if the query is repeated."});
+    search["semantic"] = json!({"type":"string","description":"Meaning-based criterion for text items requiring judgment. Use the user's language. UClip asks for permission before a separate read-only classifier marks matching text. Do not guess keywords or create a regex for semantic requests."});
     search["visual"] = json!({"type":"string","description":"Object or scene depicted in images. Use a short noun like ruler, preserving the user's language. Omit for metadata-only searches. UClip asks before sending images."});
     search["has_text"] = json!({"type":"boolean","enum":[true],"description":"Use true to find images with any readable writing, even without a specific phrase."});
     search["image_text"] = json!({"type":"string","description":"Exact text to find inside images, without surrounding quotes. Do not use query for text inside images."});
@@ -192,6 +211,7 @@ fn parse_filters(arguments: &Value) -> Result<Filters, AiError> {
         &filters.collection,
         &filters.visual,
         &filters.image_text,
+        &filters.semantic,
     ]
     .into_iter()
     .flatten()
@@ -278,6 +298,18 @@ pub(super) fn parse_call(calls: &Value) -> Result<Reply, AiError> {
     match function["name"].as_str() {
         Some("search_history") => {
             let mut filters = parse_filters(&function["arguments"])?;
+            if !matches!(
+                filters.scope.as_deref(),
+                None | Some("previous" | "previous_all")
+            ) {
+                return Err(AiError::Response);
+            }
+            if filters.semantic.is_some() {
+                if filters.is_visual() || filters.kind.is_some_and(|kind| kind != ClipKind::Text) {
+                    return Err(AiError::Response);
+                }
+                filters.kind = Some(ClipKind::Text);
+            }
             if filters.is_visual() {
                 if filters.kind.is_some_and(|kind| kind != ClipKind::Image)
                     || filters.format.is_some()
@@ -295,7 +327,9 @@ pub(super) fn parse_call(calls: &Value) -> Result<Reply, AiError> {
         }
         Some("trash_history") => {
             let mut filters = parse_filters(&function["arguments"])?;
-            if filters.is_visual()
+            if filters.scope.is_some()
+                || filters.semantic.is_some()
+                || filters.is_visual()
                 || filters.regex.is_some()
                 || filters.format.is_some()
                 || filters.pinned == Some(true)
@@ -322,6 +356,9 @@ pub(super) fn parse_call(calls: &Value) -> Result<Reply, AiError> {
 impl Filters {
     /// Retain only search arguments. Local match IDs, chat content and approvals never enter this key.
     pub fn search_key(&self) -> Result<String, AiError> {
+        if self.is_refinement() {
+            return Err(AiError::Response);
+        }
         let mut value = serde_json::to_value(self).map_err(|_| AiError::Storage)?;
         value
             .as_object_mut()
@@ -357,6 +394,48 @@ impl Filters {
         self.visual.is_some() || self.image_text.is_some() || self.has_text.is_some()
     }
 
+    pub fn semantic(&self) -> Option<&str> {
+        self.semantic.as_deref()
+    }
+    pub fn is_refinement(&self) -> bool {
+        self.scope.is_some()
+    }
+
+    pub fn remember_versions(&mut self, clips: Vec<uclip_core::ClipVersion>) {
+        self.snapshot = Some(std::sync::Arc::new(
+            clips
+                .into_iter()
+                .map(|clip| (clip.id, clip.expected_revision))
+                .collect(),
+        ));
+    }
+
+    pub fn refine(&mut self, previous: &Self, excluded: &HashSet<String>) -> Result<(), AiError> {
+        if !self.is_refinement() {
+            return Err(AiError::Config);
+        }
+        let mut versions = previous.snapshot.clone().ok_or(AiError::ScanChanged)?;
+        if self.scope.as_deref() == Some("previous") && !excluded.is_empty() {
+            std::sync::Arc::make_mut(&mut versions).retain(|id, _| !excluded.contains(id));
+        }
+        self.marked_versions = Some(versions);
+        Ok(())
+    }
+
+    pub(super) fn reset_marks(&mut self) {
+        self.marked_versions = Some(Default::default());
+    }
+
+    pub(super) fn mark_items(&mut self, clips: impl IntoIterator<Item = uclip_core::ClipVersion>) {
+        let marks =
+            std::sync::Arc::make_mut(self.marked_versions.get_or_insert_with(Default::default));
+        marks.extend(
+            clips
+                .into_iter()
+                .map(|clip| (clip.id, clip.expected_revision)),
+        );
+    }
+
     pub(super) fn image_terms(&self) -> (Option<&str>, Option<&str>) {
         (self.visual.as_deref(), self.image_text.as_deref())
     }
@@ -371,6 +450,9 @@ impl Filters {
     }
 
     pub fn history_filter(&self) -> Result<HistoryFilter, AiError> {
+        if self.is_refinement() && self.marked_versions.is_none() {
+            return Err(AiError::ScanChanged);
+        }
         let regex = self.regex.unwrap_or(false);
         let midnight = |value: &str| {
             let date =
@@ -393,6 +475,8 @@ impl Filters {
         }
         Ok(HistoryFilter {
             ids: self.matches.clone(),
+            marked_versions: self.marked_versions.clone(),
+            excluded: None,
             query: self.query.clone().unwrap_or_default(),
             regex,
             field: self.field.unwrap_or_default(),
@@ -413,6 +497,60 @@ mod tests {
 
     fn call(name: &str, args: Value) -> Result<Reply, AiError> {
         parse_call(&json!([{"function":{"name":name,"arguments":args}}]))
+    }
+
+    #[tokio::test]
+    async fn refinement_uses_all_previous_pages_but_a_new_search_starts_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = uclip_core::CoreService::open(dir.path().join("scope.db"))
+            .await
+            .unwrap();
+        let a = core.create_text("invoice one".into()).await.unwrap();
+        let b = core.create_text("invoice two".into()).await.unwrap();
+        core.create_text("unrelated".into()).await.unwrap();
+        let mut prior = Filters::from_search_key(r#"{"query":"invoice"}"#).unwrap();
+        let (head, versions) = core
+            .filter_history_snapshot(prior.history_filter().unwrap(), 1)
+            .await
+            .unwrap();
+        assert_eq!(head.items.len(), 1);
+        assert_eq!(versions.len(), 2);
+        prior.remember_versions(versions);
+        let fresh = core.create_text("invoice new".into()).await.unwrap();
+        let excluded = HashSet::from([a.clone()]);
+        for (scope, total) in [("previous", 1), ("previous_all", 2)] {
+            let Reply::Search(mut filter) = call("search_history", json!({"scope":scope})).unwrap()
+            else {
+                panic!()
+            };
+            assert!(filter.history_filter().is_err());
+            filter.refine(&prior, &excluded).unwrap();
+            let page = core
+                .filter_history(filter.history_filter().unwrap(), 10)
+                .await
+                .unwrap();
+            assert_eq!(page.total, total);
+            assert!(page.items.iter().any(|i| i.id == b));
+            assert!(page.items.iter().all(|i| i.id != fresh));
+            assert!(filter.search_key().is_err());
+        }
+        let page = core
+            .filter_history(prior.history_filter().unwrap(), 10)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 3);
+        assert!(page.items.iter().any(|i| i.id == a));
+        for bad in [
+            json!({"kind":"image","semantic":"meaning"}),
+            json!({"scope":"other"}),
+            json!({"semantic":" "}),
+            json!({"semantic":"x","visual":"cat"}),
+        ] {
+            assert!(call("search_history", bad).is_err());
+        }
+        assert!(call("trash_history", json!({"kind":"text","scope":"previous"})).is_err());
+        assert!(call("trash_history", json!({"query":"hello","semantic":"x"})).is_err());
+        core.shutdown().await.unwrap();
     }
 
     #[test]

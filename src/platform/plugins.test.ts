@@ -1227,11 +1227,17 @@ describe('v2 copy receipt helpers, preview safety, and overlay rendering', () =>
   });
 });
 
+test('history shows text line counts by default and respects a saved opt-out', () => {
+  expect(parseHistoryDisplay(null).lineCounts).toBe(true);
+  expect(parseHistoryDisplay('{"rowNumbers":false}').lineCounts).toBe(true);
+  expect(parseHistoryDisplay('{"lineCounts":false}').lineCounts).toBe(false);
+});
+
 test('history display preserves the default list and bounds stored hover selections', () => {
   expect(parseHistoryDisplay('invalid')).toEqual({
     sourceIcons: true,
     rowNumbers: true,
-    lineCounts: false,
+    lineCounts: true,
     inlineCopy: true,
     inlinePin: true,
     inlineDelete: true,

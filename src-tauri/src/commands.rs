@@ -250,19 +250,27 @@ pub async fn history_query(
     search_sequence: Option<u64>,
     on_first_page: Option<tauri::ipc::JavaScriptChannelId>,
     ai_search_id: Option<String>,
+    exclusions: Option<crate::result_exclusions::Exclusions>,
 ) -> Result<uclip_core::HistoryPage, AppError> {
     let trash = trash.unwrap_or(false);
     let core = state.core.as_ref().map_err(Clone::clone)?;
     let latest = state.history_sequence.clone();
+    if exclusions.is_some() && webview.label() != "main" {
+        return Err(AppError::new(uclip_core::ErrorCode::Restricted));
+    }
+    let excluded = exclusions
+        .map(|mask| state.result_exclusions.bind(mask, ai_search_id.is_some()))
+        .transpose()?;
     if let Some(id) = ai_search_id {
         if webview.label() != "main" || trash {
             return Err(AppError::new(uclip_core::ErrorCode::Restricted));
         }
-        let filter = state
+        let mut filter = state
             .ai
             .as_ref()
             .ok_or_else(|| AppError::new(uclip_core::ErrorCode::Conflict))?
             .search_filter(&id)?;
+        filter.excluded = excluded;
         if let Some(sequence) = search_sequence {
             latest.fetch_max(sequence, Ordering::Relaxed);
         }
@@ -287,9 +295,19 @@ pub async fn history_query(
                 let _ = channel.send(page);
             }
         });
-        core.search_history(request, trash, count, publish, move || {
+        core.search_history_excluding(request, trash, count, excluded, publish, move || {
             latest.load(Ordering::Relaxed) == sequence
         })
+        .await
+    } else if excluded.is_some() {
+        core.search_history_excluding(
+            request,
+            trash,
+            count,
+            excluded,
+            None::<fn(uclip_core::HistoryPage)>,
+            || true,
+        )
         .await
     } else {
         core.history_window(request, trash, count).await
@@ -447,6 +465,7 @@ pub async fn update_capture_policy(
     Ok(saved)
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn copy_clip(
     state: State<'_, AppState>,
     id: String,
@@ -455,13 +474,18 @@ pub async fn copy_clip(
     paste: bool,
     fallback_to_copy: Option<bool>,
     wait_for_modifiers: Option<bool>,
+    exclusion_generation: Option<u64>,
 ) -> Result<uclip_core::CopyResult, AppError> {
+    let ids = ids.unwrap_or_else(|| vec![id]);
+    state
+        .result_exclusions
+        .check(exclusion_generation, ids.iter().map(String::as_str))?;
     state
         .clipboard
         .as_ref()
         .map_err(Clone::clone)?
         .copy(
-            ids.unwrap_or_else(|| vec![id]),
+            ids,
             paste,
             fallback_to_copy.unwrap_or(false),
             history_revision,
@@ -474,7 +498,11 @@ pub async fn copy_clip(
 pub async fn change_clip_deletion(
     state: State<'_, AppState>,
     request: uclip_core::ChangeClipDeletion,
+    exclusion_generation: Option<u64>,
 ) -> Result<uclip_core::ClipDeletionSnapshot, AppError> {
+    state
+        .result_exclusions
+        .check(exclusion_generation, std::iter::once(request.id.as_str()))?;
     state
         .core
         .as_ref()
@@ -487,7 +515,11 @@ pub async fn change_clip_deletion(
 pub async fn change_clip_deletions(
     state: State<'_, AppState>,
     request: Vec<uclip_core::ChangeClipDeletion>,
+    exclusion_generation: Option<u64>,
 ) -> Result<uclip_core::ClipDeletionBatch, AppError> {
+    state
+        .result_exclusions
+        .check(exclusion_generation, request.iter().map(|r| r.id.as_str()))?;
     state
         .core
         .as_ref()
@@ -500,7 +532,15 @@ pub async fn change_clip_deletions(
 pub async fn purge_trash(
     state: State<'_, AppState>,
     request: uclip_core::PurgeTrash,
+    exclusion_generation: Option<u64>,
 ) -> Result<u32, AppError> {
+    if let uclip_core::PurgeTrash::Selected(targets) = &request {
+        state
+            .result_exclusions
+            .check(exclusion_generation, targets.ids.iter().map(String::as_str))?;
+    } else if exclusion_generation.is_some() {
+        return Err(AppError::new(uclip_core::ErrorCode::Restricted));
+    }
     state
         .core
         .as_ref()
@@ -1091,7 +1131,12 @@ pub async fn delete_collection(
 pub async fn transfer_clips(
     state: State<'_, AppState>,
     request: uclip_core::TransferClips,
+    exclusion_generation: Option<u64>,
 ) -> Result<uclip_core::ClipTransferBatch, AppError> {
+    state.result_exclusions.check(
+        exclusion_generation,
+        request.clips.iter().map(|clip| clip.id.as_str()),
+    )?;
     state
         .core
         .as_ref()

@@ -46,7 +46,7 @@ export function parseHistoryDisplay(raw: string | null): HistoryDisplay {
   return {
     sourceIcons: data.sourceIcons !== false,
     rowNumbers: data.rowNumbers !== false,
-    lineCounts: data.lineCounts === true,
+    lineCounts: data.lineCounts !== false,
     inlineCopy: data.inlineCopy !== false,
     inlinePin: data.inlinePin !== false,
     inlineDelete: data.inlineDelete !== false,

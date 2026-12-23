@@ -422,6 +422,38 @@ impl CoreService {
         self.operation(move |s| s.transfer_clips(request)).await
     }
 
+    /// An approved batch is all-or-nothing. Never substitute a newer revision or
+    /// a different row for an item that disappeared after the approval prompt.
+    pub async fn read_text_excerpts(
+        &self,
+        clips: Vec<crate::ClipVersion>,
+    ) -> Result<Vec<String>, AppError> {
+        if clips.is_empty() || clips.len() > 12 {
+            return Err(AppError::new(ErrorCode::LimitExceeded));
+        }
+        self.history_read_only(move |connection| {
+            let snapshot = connection.unchecked_transaction()?;
+            let mut statement = snapshot.prepare(
+                "SELECT text FROM clips WHERE id=?1 AND revision=?2 AND kind='text' AND deleted=0",
+            )?;
+            let mut excerpts = Vec::with_capacity(clips.len());
+            for clip in clips {
+                let mut rows =
+                    statement.query(rusqlite::params![clip.id, clip.expected_revision])?;
+                let row = rows
+                    .next()?
+                    .ok_or_else(|| AppError::new(ErrorCode::Conflict))?;
+                let text = row
+                    .get_ref(0)?
+                    .as_str()
+                    .map_err(|_| AppError::new(ErrorCode::Storage))?;
+                excerpts.push(text[..text.floor_char_boundary(4096)].to_owned());
+            }
+            Ok(excerpts)
+        })
+        .await
+    }
+
     /// Count full records on demand without sending clipboard content to the WebView.
     pub async fn text_line_counts(
         &self,
@@ -512,6 +544,14 @@ impl CoreService {
         self.history_read_only(move |conn| Storage::filter_history_on(conn, filter, limit))
             .await
     }
+    pub async fn filter_history_snapshot(
+        &self,
+        filter: crate::HistoryFilter,
+        limit: u32,
+    ) -> Result<(crate::HistoryPage, Vec<crate::ClipVersion>), AppError> {
+        self.history_read_only(move |conn| Storage::filter_history_snapshot_on(conn, filter, limit))
+            .await
+    }
     pub async fn filter_history_window(
         &self,
         filter: crate::HistoryFilter,
@@ -551,8 +591,28 @@ impl CoreService {
         on_first_page: Option<impl FnOnce(crate::HistoryPage) + Send + 'static>,
         is_current: impl Fn() -> bool + Send + 'static,
     ) -> Result<crate::HistoryPage, AppError> {
+        self.search_history_excluding(request, trash, count, None, on_first_page, is_current)
+            .await
+    }
+    pub async fn search_history_excluding(
+        &self,
+        request: crate::HistoryQuery,
+        trash: bool,
+        count: Option<u32>,
+        excluded: Option<Arc<std::collections::HashSet<String>>>,
+        on_first_page: Option<impl FnOnce(crate::HistoryPage) + Send + 'static>,
+        is_current: impl Fn() -> bool + Send + 'static,
+    ) -> Result<crate::HistoryPage, AppError> {
         self.history_read_only(move |conn| {
-            Storage::search_history_on(conn, request, trash, count, on_first_page, is_current)
+            Storage::search_history_excluding_on(
+                conn,
+                request,
+                trash,
+                count,
+                excluded,
+                on_first_page,
+                is_current,
+            )
         })
         .await
     }
@@ -1050,6 +1110,63 @@ mod tests {
             .any(|item| item.id == first || item.id == second));
 
         service.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exclusions_apply_before_totals_and_paging_without_mutating_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreService::open(dir.path().join("exclude.db"))
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            ids.push(core.create_text(format!("match {i}")).await.unwrap());
+        }
+        let excluded = Arc::new(std::collections::HashSet::from([
+            ids[1].clone(),
+            ids[3].clone(),
+        ]));
+        let query = |offset, expected_revision| crate::HistoryQuery {
+            query: "match".into(),
+            regex: false,
+            kind: None,
+            pinned_only: false,
+            collection_id: None,
+            offset,
+            expected_revision,
+        };
+        let all = core.history(query(0, None)).await.unwrap();
+        let page = core
+            .search_history_excluding(
+                query(1, Some(all.revision.clone())),
+                false,
+                Some(2),
+                Some(excluded.clone()),
+                None::<fn(crate::HistoryPage)>,
+                || true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.total, 3);
+        assert_eq!(page.items.len(), 2);
+        assert!(page.items.iter().all(|i| !excluded.contains(&i.id)));
+        let ai = core
+            .filter_history(
+                crate::HistoryFilter {
+                    excluded: Some(excluded),
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ai.total, 3);
+        assert_eq!(page.items[0].id, ai.items[1].id);
+        assert_eq!(page.items[1].id, ai.items[2].id);
+        let again = core.history(query(0, None)).await.unwrap();
+        assert_eq!(again.total, 5);
+        assert_eq!(again.revision, all.revision);
+        core.shutdown().await.unwrap();
     }
 
     #[tokio::test]

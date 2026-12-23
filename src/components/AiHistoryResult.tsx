@@ -13,13 +13,16 @@ export function formatAiHistoryFilters(f: HistoryResult['filters']) {
     any: f.regex ? 'ai_matches_regex' : 'ai_contains',
   } as const;
   return [
-    !f.collection && t('all_history'),
+    f.scope
+      ? t(f.scope === 'previous_all' ? 'ai_scope_previous_all' : 'ai_scope_previous')
+      : !f.collection && t('all_history'),
     f.kind && t(f.kind === 'files' ? 'file' : f.kind),
     f.visual && t('ai_image_visual', { 0: f.visual }),
     f.has_text && !f.image_text && t('ai_image_any_text'),
     f.image_text && t('ai_image_writing', { 0: f.image_text }),
     f.format === 'base64' && t('ai_format_base64'),
     f.format === 'json' && t('ai_format_json'),
+    f.semantic && t('ai_semantic_filter', { 0: f.semantic }),
     f.query && t(queryKey[f.field ?? 'any'], { 0: f.query }),
     f.source && t('ai_source', { 0: f.source }),
     f.collection && t('ai_collection', { 0: f.collection }),

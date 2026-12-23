@@ -2027,6 +2027,75 @@ fn save_vision_config(svc: &AiService, server: &MockServer) -> String {
 }
 
 #[tokio::test]
+async fn semantic_batches_send_only_approved_excerpts_and_publish_real_matches() {
+    let dir = TempDir::new().unwrap();
+    let core = uclip_core::CoreService::open(dir.path().join("semantic.db"))
+        .await
+        .unwrap();
+    let service = AiService::open(dir.path());
+    let response = || {
+        MockBehavior::Respond {
+        status:200, extra_headers:vec![],
+        body:serde_json::json!({"message":{"role":"assistant","content":r#"{"mark_items":[1]}"#},"done":true,"done_reason":"stop"}).to_string(),
+    }
+    };
+    let server = MockServer::spawn_sequence(vec![response(), response()]);
+    let revision = save_vision_config(&service, &server);
+    let mut ids = Vec::new();
+    for i in 0..13 {
+        ids.push(
+            core.create_text(format!("sample-{i} {}sensitive-tail", "界".repeat(1500)))
+                .await
+                .unwrap(),
+        );
+    }
+    let filters = Filters::from_search_key(r#"{"semantic":"判断是否有崩溃风险"}"#).unwrap();
+    let scan = TextScan::prepare(&core, revision, None, filters)
+        .await
+        .unwrap();
+    assert_eq!(scan.remaining(), 13);
+    assert!(server.requests.try_recv().is_err());
+    core.create_text("captured-after-approval".into())
+        .await
+        .unwrap();
+    let pages = std::sync::Mutex::new(Vec::new());
+    let scan = service
+        .scan_text(
+            &core,
+            "semantic-batch".into(),
+            scan,
+            13,
+            |checked, _, page| {
+                if let Some((_, page)) = page {
+                    pages.lock().unwrap().push((checked, page.total));
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(*pages.lock().unwrap(), vec![(12, 1)]);
+    assert_eq!(scan.remaining(), 0);
+    let page = core
+        .filter_history(scan.filters.history_filter().unwrap(), 100)
+        .await
+        .unwrap();
+    assert_eq!(page.total, 2);
+    for count in [12, 1] {
+        let body = server.recv_request().body;
+        assert!(!body.contains("sensitive-tail") && !body.contains("captured-after-approval"));
+        assert!(ids.iter().all(|id| !body.contains(id)));
+        let request: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(request.get("tools").is_none());
+        let input: serde_json::Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let items = input["items"].as_array().unwrap();
+        assert_eq!(items.len(), count);
+        assert!(items.iter().all(|s| s.as_str().unwrap().len() <= 4096));
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn chat_sends_each_selection_in_one_ordered_request() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let dir = TempDir::new().unwrap();

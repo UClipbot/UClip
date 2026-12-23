@@ -16,6 +16,8 @@ type RowActions = {
   onPin: () => void;
   onDelete: () => void;
   onMore: (anchor: HTMLButtonElement) => void;
+  onExclude?: () => void;
+  excludeCount?: number;
 };
 
 export function ClipRowActions({
@@ -33,18 +35,48 @@ export function ClipRowActions({
   onPin,
   onDelete,
   onMore,
+  onExclude,
+  excludeCount,
 }: RowActions) {
   const canCopy = !deleted && showCopy;
   const canPin = !deleted && showPin;
   const canDelete = showDelete;
   const canMore = showMore;
-  if ((!canCopy && !canPin && !canDelete && !canMore) || (singleDisabled && !canMore)) {
+  if (!onExclude && !canMore && (singleDisabled || (!canCopy && !canPin && !canDelete))) {
     return null;
   }
+
+  const excludeLabel =
+    excludeCount && excludeCount > 1
+      ? t('result_exclusion_selected', { 0: excludeCount })
+      : t('result_exclusion_one');
+
   const pin = t(pinned ? 'unpin' : 'pin');
   const remove = t(deleted ? 'restore' : 'move_to_trash');
   return (
     <div className="row-actions">
+      {onExclude && (
+        <button
+          type="button"
+          className="icon-button row-exclude"
+          disabled={disabled}
+          title={excludeLabel}
+          aria-label={excludeLabel}
+          onClick={onExclude}
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+            className="row-exclude-icon"
+          >
+            <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.35" />
+            <path d="M5.25 8h5.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+          </svg>
+        </button>
+      )}
       {canCopy && (
         <button
           type="button"

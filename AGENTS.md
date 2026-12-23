@@ -5,8 +5,9 @@
 # UClip 开发分工
 
 1. Codex 负责理解需求和制定设计，明确改动范围、需要保留的行为和验收条件。
-2. 在本机从仓库根目录运行 `codex --dangerously-bypass-approvals-and-sandbox`。由 Codex 调用 `agy --dangerously-skip-permissions --print '<实现指令>'`，把设计、改动范围和验收条件交给 Agy，并指导它完成实现。
-3. Agy 完成实现后，Codex 按下文的代码审查规则独立审查改动，亲自修复发现的问题，并验证最终结果。
+2. 业务逻辑、后端、协议、性能和测试由 Codex 亲自实现。只有界面改动交给 Agy。混合任务先拆分，限定 Agy 只修改界面部分。
+3. 涉及界面时，在本机从仓库根目录运行 `codex --dangerously-bypass-approvals-and-sandbox`。由 Codex 调用 `agy --dangerously-skip-permissions --print '<界面实现指令>'`，明确界面设计、改动范围和验收条件。
+4. Codex 按下文的代码审查规则独立审查改动，亲自修复发现的问题，并验证最终结果。
 
 # UClip 代码审查规则
 

@@ -330,7 +330,8 @@ async fn quick_search_distinguishes_notes_and_individual_file_paths_from_the_pay
         })
         .await
         .unwrap();
-    let files = vec!["/tmp/v1x2".into(), "/tmp/V1.2.txt".into()];
+    let prefix = if cfg!(windows) { "C:\\tmp\\" } else { "/tmp/" };
+    let files = vec![format!("{prefix}v1x2"), format!("{prefix}V1.2.txt")];
     service
         .capture(ClipPayload::Files(files.clone()))
         .await
@@ -344,7 +345,8 @@ async fn quick_search_distinguishes_notes_and_individual_file_paths_from_the_pay
     let file = slots[0].item.search_match.as_ref().unwrap();
     assert_eq!(file.field, QuickPasteMatchField::Content);
     assert_eq!(file.preview, files[1]);
-    assert_eq!(file.ranges, [(5, 9)]);
+    let start = prefix.len() as u32;
+    assert_eq!(file.ranges, [(start, start + 4)]);
     let note = slots[1].item.search_match.as_ref().unwrap();
     assert_eq!(note.field, QuickPasteMatchField::Note);
     assert_eq!(note.preview, "📎 v1.2 V1.2");

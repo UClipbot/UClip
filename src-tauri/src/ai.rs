@@ -14,8 +14,8 @@ use uclip_core::{
 };
 use uclip_runtime::ai::{
     AiConfig, AiError, AiService, AiSettings, AssistantInput, Clarification, Filters, HistoryTurn,
-    ImageQuery, ImageScan, ModelChoice, ModelOptions, Question, Reply, MAX_MULTI_CLIPS,
-    MAX_MULTI_IMAGE_PIXELS, MAX_TEXT_BYTES,
+    ImageQuery, ImageScan, ModelChoice, ModelOptions, Question, Reply, StreamEvent, StreamSink,
+    TextScan, MAX_MULTI_CLIPS, MAX_MULTI_IMAGE_PIXELS, MAX_TEXT_BYTES,
 };
 
 const PREVIEW_LIMIT: u32 = 100;
@@ -27,12 +27,26 @@ pub(crate) struct Assistant {
     searches: Mutex<Vec<(String, Filters)>>,
 }
 
+enum Scan {
+    Images(ImageScan),
+    Text(TextScan),
+}
+
+impl Scan {
+    fn remaining(&self) -> usize {
+        match self {
+            Self::Images(scan) => scan.remaining(),
+            Self::Text(scan) => scan.remaining(),
+        }
+    }
+}
+
 enum LastResult {
     Pending,
-    ImageScan {
+    Scan {
         token: String,
         expires: Instant,
-        scan: Box<ImageScan>,
+        scan: Box<Scan>,
     },
     Transform {
         text: String,
@@ -52,6 +66,8 @@ enum LastResult {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Generate {
     request_id: String,
+    exclusion_generation: Option<u64>,
+    previous_result: Option<PreviousResult>,
     revision: String,
     prompt: String,
     clip: Option<Attachment>,
@@ -66,6 +82,13 @@ pub(crate) struct Generate {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PreviousResult {
+    id: String,
+    generation: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Attachment {
     id: String,
     revision: String,
@@ -74,6 +97,7 @@ struct Attachment {
 
 #[derive(Serialize)]
 pub(crate) struct ScanOffer {
+    kind: &'static str,
     token: String,
     total: usize,
     remaining: usize,
@@ -113,7 +137,18 @@ impl Assistant {
         }
     }
 
+    #[cfg(test)]
     async fn generate(&self, core: &CoreService, request: Generate) -> Result<Output, AiError> {
+        self.generate_streamed(core, request, None, None).await
+    }
+
+    async fn generate_streamed(
+        &self,
+        core: &CoreService,
+        request: Generate,
+        preview: Option<StreamSink<'_>>,
+        excluded: Option<Arc<std::collections::HashSet<String>>>,
+    ) -> Result<Output, AiError> {
         let reply = if let Some(query) = request.image_search {
             if request.clip.is_some()
                 || request.clips.is_some()
@@ -145,7 +180,7 @@ impl Assistant {
                 load_attachments(core, request.clip, request.clips).await
             };
             self.service
-                .generate_with_history(
+                .generate_streamed(
                     request.request_id.clone(),
                     request.revision.clone(),
                     request.prompt,
@@ -153,34 +188,67 @@ impl Assistant {
                     request.clarifications.unwrap_or_default(),
                     request.options.clone(),
                     attachment,
+                    preview,
                 )
                 .await?
         };
+        if let Some(send) = preview {
+            match &reply {
+                Reply::Search(_) => send(StreamEvent::Stage("searching")),
+                Reply::Trash(_) => send(StreamEvent::Stage("previewing")),
+                _ => {}
+            }
+        }
         let (output, last) = match reply {
             Reply::Text(text) => (
                 Output::Text { text: text.clone() },
                 Some(LastResult::Text(text)),
             ),
-            Reply::Search(filters) if filters.is_visual() => {
-                let scan =
-                    ImageScan::prepare(core, request.revision.clone(), request.options, filters)
-                        .await?;
-                Self::image_results(core, scan).await?
+            Reply::Search(mut filters) => {
+                if filters.is_refinement() {
+                    let result = request
+                        .previous_result
+                        .as_ref()
+                        .ok_or(AiError::ScanChanged)?;
+                    if result.generation.is_some() && excluded.is_none() {
+                        return Err(AiError::ScanChanged);
+                    }
+                    let searches = self.searches.lock().map_err(|_| AiError::Storage)?;
+                    let (_, previous) = searches
+                        .iter()
+                        .find(|(key, _)| key == &result.id)
+                        .ok_or(AiError::ScanChanged)?;
+                    filters.refine(previous, &excluded.unwrap_or_default())?;
+                }
+                Self::search(core, request.revision.clone(), request.options, filters).await?
             }
-            Reply::Search(filters) => Self::text_search(core, filters).await?,
             Reply::Trash(filters) => Self::history(core, filters, true).await?,
             Reply::Questions(questions) => (Output::Questions { questions }, None),
         };
         self.publish(request.request_id, &request.revision, output, last)
     }
 
-    async fn text_search(
+    async fn search(
         core: &CoreService,
+        revision: String,
+        options: Option<ModelOptions>,
         filters: Filters,
     ) -> Result<(Output, Option<LastResult>), AiError> {
-        let key = filters.search_key()?;
+        if filters.is_visual() {
+            let scan = ImageScan::prepare(core, revision, options, filters).await?;
+            return Self::scan_results(core, Scan::Images(scan)).await;
+        }
+        if filters.semantic().is_some() {
+            let scan = TextScan::prepare(core, revision, options, filters).await?;
+            return Self::scan_results(core, Scan::Text(scan)).await;
+        }
+        let key = (!filters.is_refinement())
+            .then(|| filters.search_key())
+            .transpose()?;
         let result = Self::history(core, filters, false).await?;
-        core.remember_ai_search(key).await.map_err(history_error)?;
+        if let Some(key) = key {
+            core.remember_ai_search(key).await.map_err(history_error)?;
+        }
         Ok(result)
     }
 
@@ -212,12 +280,7 @@ impl Assistant {
                     .filters
             }
         };
-        let (output, last) = if filters.is_visual() {
-            let scan = ImageScan::prepare(core, revision.clone(), options, filters).await?;
-            Self::image_results(core, scan).await?
-        } else {
-            Self::text_search(core, filters).await?
-        };
+        let (output, last) = Self::search(core, revision.clone(), options, filters).await?;
         self.publish(request_id, &revision, output, last)
     }
 
@@ -262,12 +325,15 @@ impl Assistant {
         Ok(output)
     }
 
-    async fn image_results(
+    async fn scan_results(
         core: &CoreService,
-        scan: ImageScan,
+        scan: Scan,
     ) -> Result<(Output, Option<LastResult>), AiError> {
-        let (mut result, _) = Self::history(core, scan.filters.clone(), false).await?;
-        let total = scan.total;
+        let (kind, filters, total) = match &scan {
+            Scan::Images(s) => ("image", s.filters.clone(), s.total),
+            Scan::Text(s) => ("text", s.filters.clone(), s.total),
+        };
+        let (mut result, _) = Self::history(core, filters, false).await?;
         let remaining = scan.remaining();
         if remaining == 0 {
             return Ok((result, None));
@@ -275,6 +341,7 @@ impl Assistant {
         let token = uuid::Uuid::new_v4().to_string();
         if let Output::History { scan, .. } = &mut result {
             *scan = Some(ScanOffer {
+                kind,
                 token: token.clone(),
                 total,
                 remaining,
@@ -282,7 +349,7 @@ impl Assistant {
         }
         Ok((
             result,
-            Some(LastResult::ImageScan {
+            Some(LastResult::Scan {
                 token,
                 expires: Instant::now() + Duration::from_secs(300),
                 scan: Box::new(scan),
@@ -290,7 +357,7 @@ impl Assistant {
         ))
     }
 
-    async fn scan_images(
+    async fn scan_items(
         &self,
         core: &CoreService,
         request_id: String,
@@ -300,47 +367,74 @@ impl Assistant {
     ) -> Result<Output, AiError> {
         let scan = {
             let mut slot = self.last.lock().map_err(|_| AiError::Storage)?;
-            if !matches!(slot.as_ref(), Some((_, LastResult::ImageScan {token: expected, expires, scan}))
+            if !matches!(slot.as_ref(), Some((_, LastResult::Scan {token: expected, expires, scan}))
                 if expected == &token && Instant::now() < *expires && count > 0 && count <= scan.remaining())
             {
                 return Err(AiError::ScanChanged);
             }
-            let Some((_, LastResult::ImageScan { scan, .. })) =
+            let Some((_, LastResult::Scan { scan, .. })) =
                 slot.replace((request_id.clone(), LastResult::Pending))
             else {
                 return Err(AiError::ScanChanged);
             };
             *scan
         };
-        let revision = scan.revision.clone();
-        let scan = self
-            .service
-            .scan_images(core, request_id.clone(), scan, count, |checked, batch, partial| {
-                let preview = partial.and_then(|(filters, page)| {
-                    // A distinct view ID lets the user cancel and keep browsing this page.
-                    let slot = self.last.lock().ok()?;
-                    if !matches!(slot.as_ref(), Some((id, LastResult::Pending)) if id == &request_id)
-                        || self.service.settings().revision != revision { return None; }
-                    let id = uuid::Uuid::new_v4().to_string();
-                    self.cache_view(&id, filters).ok()?;
-                    Some(ScanPreview { id, page })
-                });
-                progress(ScanProgress { checked, batch, preview });
-            })
-            .await?;
-        let (output, last) = Self::image_results(core, scan).await?;
+        let revision = match &scan {
+            Scan::Images(s) => s.revision.clone(),
+            Scan::Text(s) => s.revision.clone(),
+        };
+        let report = |checked, batch, partial: Option<(&Filters, HistoryPage)>| {
+            let preview = partial.and_then(|(filters, page)| {
+                // A distinct view ID lets the user cancel and keep browsing this page.
+                let slot = self.last.lock().ok()?;
+                if !matches!(slot.as_ref(), Some((id, LastResult::Pending)) if id == &request_id)
+                    || self.service.settings().revision != revision
+                {
+                    return None;
+                }
+                let id = uuid::Uuid::new_v4().to_string();
+                self.cache_view(&id, filters).ok()?;
+                Some(ScanPreview { id, page })
+            });
+            progress(ScanProgress {
+                checked,
+                batch,
+                preview,
+            });
+        };
+        let scan = match scan {
+            Scan::Images(s) => Scan::Images(
+                self.service
+                    .scan_images(core, request_id.clone(), s, count, report)
+                    .await?,
+            ),
+            Scan::Text(s) => Scan::Text(
+                self.service
+                    .scan_text(core, request_id.clone(), s, count, report)
+                    .await?,
+            ),
+        };
+        let (output, last) = Self::scan_results(core, scan).await?;
         self.publish(request_id, &revision, output, last)
     }
 
     async fn history(
         core: &CoreService,
-        filters: Filters,
+        mut filters: Filters,
         trash: bool,
     ) -> Result<(Output, Option<LastResult>), AiError> {
-        let page = core
-            .filter_history(filters.history_filter()?, PREVIEW_LIMIT)
-            .await
-            .map_err(history_error)?;
+        let page = if trash {
+            core.filter_history(filters.history_filter()?, PREVIEW_LIMIT)
+                .await
+                .map_err(history_error)?
+        } else {
+            let (page, versions) = core
+                .filter_history_snapshot(filters.history_filter()?, PREVIEW_LIMIT)
+                .await
+                .map_err(history_error)?;
+            filters.remember_versions(versions);
+            page
+        };
         // No approval token for zero, partial or oversized results. Never rerun a filter on approval.
         let token = approval_token(trash, page.total, page.items.len());
         let last = token.as_ref().map(|token| LastResult::Trash {
@@ -570,9 +664,46 @@ pub(crate) async fn test_ai_connection(
 pub(crate) async fn ai_generate(
     state: State<'_, AppState>,
     request: Generate,
+    webview: tauri::Webview,
+    progress: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<Output, AiError> {
+    state
+        .result_exclusions
+        .check(
+            request.exclusion_generation,
+            request
+                .clip
+                .iter()
+                .chain(request.clips.iter().flatten())
+                .map(|clip| clip.id.as_str()),
+        )
+        .map_err(|_| AiError::Clip)?;
     let core = state.core.as_ref().map_err(|_| AiError::Storage)?;
-    assistant(&state)?.generate(core, request).await
+    let progress = progress.map(|id| id.channel_on(webview));
+    let send = |event: StreamEvent<'_>| {
+        if let Some(channel) = &progress {
+            let message = match event {
+                StreamEvent::Delta(delta) => serde_json::json!(delta),
+                StreamEvent::Stage(stage) => serde_json::json!({"stage":stage}),
+                StreamEvent::Summary(delta) => {
+                    serde_json::json!({"stage":"thinking","delta":delta})
+                }
+            };
+            let _ = channel.send(message);
+        }
+    };
+    // Freeze the prior mask before planning. Only a refinement depends on it.
+    // A stale view must never block unrelated questions or a fresh search.
+    let excluded = request.previous_result.as_ref().and_then(|previous| {
+        state
+            .result_exclusions
+            .snapshot(previous.generation)
+            .ok()
+            .flatten()
+    });
+    assistant(&state)?
+        .generate_streamed(core, request, Some(&send), excluded)
+        .await
 }
 
 #[derive(Serialize)]
@@ -663,7 +794,7 @@ pub(crate) async fn ai_scan_images(
 ) -> Result<Output, AiError> {
     let core = state.core.as_ref().map_err(|_| AiError::Storage)?;
     assistant(&state)?
-        .scan_images(core, request_id, token, count, |update| {
+        .scan_items(core, request_id, token, count, |update| {
             let _ = progress.send(update);
         })
         .await
@@ -736,6 +867,68 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn scoped_text_offer_covers_only_previous_versions_and_requires_current_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = CoreService::open(dir.path().join("text.sqlite3"))
+            .await
+            .unwrap();
+        let excluded = core
+            .capture(ClipPayload::Text("old A".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        core.capture(ClipPayload::Text("old B".into()))
+            .await
+            .unwrap();
+        let ai = Assistant::open(dir.path());
+        let prior = Filters::from_search_key(r#"{"query":"old"}"#).unwrap();
+        let (Output::History { filters: prior, .. }, _) =
+            Assistant::history(&core, prior, false).await.unwrap()
+        else {
+            panic!("expected local search")
+        };
+        core.capture(ClipPayload::Text("old C".into()))
+            .await
+            .unwrap();
+        for (scope, expected) in [("previous", 1), ("previous_all", 2)] {
+            let mut filters: Filters = serde_json::from_value(serde_json::json!({
+                "scope": scope, "kind":"text", "semantic":"deployment errors"
+            }))
+            .unwrap();
+            filters.refine(&prior, &[excluded.clone()].into()).unwrap();
+            let (output, last) =
+                Assistant::search(&core, ai.service.settings().revision, None, filters)
+                    .await
+                    .unwrap();
+            let Output::History {
+                total: 0,
+                items,
+                scan: Some(offer),
+                ..
+            } = output
+            else {
+                panic!("text candidates must not be published as matches")
+            };
+            assert!(items.is_empty());
+            assert_eq!(offer.kind, "text");
+            assert_eq!(offer.remaining, expected);
+            *ai.last.lock().unwrap() = Some((scope.to_owned(), last.unwrap()));
+            let redeem = |count| {
+                ai.scan_items(&core, "scan".into(), offer.token.clone(), count, |_| {
+                    panic!("unapproved scan started")
+                })
+            };
+            assert!(matches!(
+                redeem(expected + 1).await,
+                Err(AiError::ScanChanged)
+            ));
+            ai.cancel(scope).unwrap();
+            assert!(matches!(redeem(expected).await, Err(AiError::ScanChanged)));
+        }
+        core.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn image_search_is_local_and_approval_covers_only_the_offered_versions_once() {
         let dir = tempfile::tempdir().unwrap();
         let core = CoreService::open(dir.path().join("search.sqlite3"))
@@ -780,6 +973,8 @@ mod tests {
                 &core,
                 Generate {
                     request_id: request_id.into(),
+                    exclusion_generation: None,
+                    previous_result: None,
                     revision: saved.revision.clone(),
                     prompt: "Ruler".into(),
                     image_search: Some(ImageQuery::Object),
@@ -808,12 +1003,12 @@ mod tests {
             scan.token
         };
         let redeem = |token: &str, count| {
-            ai.scan_images(&core, "scan".into(), token.into(), count, |_| {
+            ai.scan_items(&core, "scan".into(), token.into(), count, |_| {
                 panic!("no request expected")
             })
         };
         let expired = offer(search("old").await.unwrap());
-        if let Some((_, LastResult::ImageScan { expires, .. })) = ai.last.lock().unwrap().as_mut() {
+        if let Some((_, LastResult::Scan { expires, .. })) = ai.last.lock().unwrap().as_mut() {
             *expires = Instant::now();
         }
         assert!(matches!(
@@ -1018,6 +1213,8 @@ mod tests {
                 &core,
                 Generate {
                     request_id: "req-ask".into(),
+                    exclusion_generation: None,
+                    previous_result: None,
                     revision: saved.revision,
                     prompt: "Convert this".into(),
                     clip: None,
@@ -1326,6 +1523,8 @@ mod tests {
                 &core,
                 Generate {
                     request_id: "img-with-history".into(),
+                    exclusion_generation: None,
+                    previous_result: None,
                     revision: saved.revision,
                     prompt: "cat".into(),
                     clip: None,

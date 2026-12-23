@@ -7,6 +7,7 @@ import { createRefreshScheduler, sameClipboardStatus } from './historyRefresh';
 import { useClipDetail } from './useClipDetail';
 import { HISTORY_BATCH, MAX_CACHED_ROWS, missingWindow, type HistoryRange } from './historyWindow';
 import { omitHistoryRows } from './selection';
+import type { ResultMask } from './resultExclusions';
 import type {
   ChangeClipDeletion,
   ChangeClipPin,
@@ -79,6 +80,7 @@ function cacheRows(
 async function readHistory(
   request: HistoryQuery,
   trash: boolean,
+  exclusions: ResultMask | undefined,
   aiSearchId?: string,
   searchSequence?: number,
   count?: number,
@@ -90,6 +92,7 @@ async function readHistory(
       invoke<HistoryPage>('history_query', {
         request,
         trash,
+        exclusions,
         aiSearchId,
         count,
         searchSequence,
@@ -124,9 +127,17 @@ export function useHistory(
   previewId?: string,
   settingsOnly = false,
   aiSearch?: HistoryPage & { requestId: string },
+  exclusions?: ResultMask,
 ) {
   const aiSearchId = aiSearch?.requestId;
-  const filterScope = JSON.stringify([type, pinnedOnly, collectionId, trash, aiSearchId]);
+  const filterScope = JSON.stringify([
+    type,
+    pinnedOnly,
+    collectionId,
+    trash,
+    aiSearchId,
+    exclusions?.generation,
+  ]);
   const queryScope = JSON.stringify([filterScope, query, regex]);
   const [visit, setVisit] = useState({ scope: queryScope, id: 0 });
   if (visit.scope !== queryScope) setVisit({ scope: queryScope, id: visit.id + 1 });
@@ -290,11 +301,12 @@ export function useHistory(
       try {
         // Reuse the validated first page. Later refreshes and range reads stay local.
         const head =
-          aiSearch && !matching && aiSearch.revision === historyRevision
+          aiSearch && !exclusions && !matching && aiSearch.revision === historyRevision
             ? aiSearch
             : await readHistory(
                 { ...queryFields, offset: 0, expectedRevision: null },
                 trash,
+                exclusions,
                 aiSearchId,
                 sequence,
                 undefined,
@@ -334,6 +346,7 @@ export function useHistory(
             const next = await readHistory(
               { ...queryFields, offset, expectedRevision: head.revision },
               trash,
+              exclusions,
               aiSearchId,
               sequence,
               count,
@@ -369,6 +382,7 @@ export function useHistory(
     native,
     trash,
     aiSearch,
+    exclusions,
     aiSearchId,
     historyRevision,
     current,
@@ -409,6 +423,7 @@ export function useHistory(
         const next = await readHistory(
           { ...queryFields, offset, expectedRevision: current.revision },
           trash,
+          exclusions,
           aiSearchId,
           sequence,
           count,
@@ -458,6 +473,7 @@ export function useHistory(
     windowIdleTick,
     queryFields,
     trash,
+    exclusions,
     aiSearchId,
     requestKey,
     loadKey,
@@ -530,6 +546,7 @@ export function useHistory(
     waitForModifiers = false,
   ) {
     const result = await invoke<CopyResult>('copy_clip', {
+      exclusionGeneration: exclusions?.generation,
       id,
       ids,
       paste,
@@ -546,7 +563,7 @@ export function useHistory(
     statusGeneration.current++;
     setMutating(true);
     try {
-      return await invoke<T>(command, { request });
+      return await invoke<T>(command, { request, exclusionGeneration: exclusions?.generation });
     } finally {
       try {
         await refresh(true);
@@ -682,6 +699,7 @@ export function useHistory(
     const window = await readHistory(
       { ...queryFields, offset: start, expectedRevision: current.revision },
       trash,
+      exclusions,
       aiSearchId,
       undefined,
       count,

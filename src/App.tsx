@@ -31,6 +31,8 @@ import appIcon from '../assets/app-icon.svg';
 import { Icon } from './components/Icon';
 import { ClipMenuActions } from './components/ClipMenuActions';
 import { ClipRowActions } from './components/ClipRowActions';
+import { SearchExclusionBar } from './components/SearchExclusionBar';
+import { useResultExclusions } from './platform/resultExclusions';
 import { TransformModal } from './components/TransformModal';
 import {
   findTranslationPlugin,
@@ -339,14 +341,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const aiSearch = !aiTrashActive ? aiHistory : undefined;
   const aiSearchRef = useRef(aiSearch);
   aiSearchRef.current = aiSearch;
-  const searchId =
-    aiSearch?.requestId ?? (sessionHistory?.trash ? undefined : sessionHistory?.requestId);
-  useEffect(() => {
-    if (!searchId) return;
-    return () => {
-      void aiClient.cancel(searchId).catch(() => {});
-    };
-  }, [searchId]);
   // An AI search is a separate local view, even if it was opened from Trash or a collection.
   const view = aiSearch ? 'all' : historyView;
   const type = aiSearch ? 'all' : historyType;
@@ -461,6 +455,28 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const wasHiddenRef = useRef(false);
   const nativeCollectionId =
     appearance.native && view.startsWith('collection:') ? view.slice(11) : null;
+  const canExclude =
+    !aiTrashActive &&
+    (!!aiSearch ||
+      !!query.trim() ||
+      type !== 'all' ||
+      view === 'pinned' ||
+      view.startsWith('collection:'));
+  const localScope = JSON.stringify([
+    'local',
+    searchVisible ? searchQuery : '',
+    historyRegex,
+    historyType,
+    historyView,
+  ]);
+  const searchScope = JSON.stringify([
+    'ai',
+    (aiSearch ?? sessionHistory)?.resultId ?? (aiSearch ?? sessionHistory)?.requestId,
+  ]);
+  const localExclusions = useResultExclusions(localScope);
+  const aiExclusions = useResultExclusions(searchScope);
+  const exclusionScope = aiSearch ? searchScope : localScope;
+  const { excluded, mask, update: updateExclusions } = aiSearch ? aiExclusions : localExclusions;
   const requestedDetailId =
     detailTabActive && (!appearance.native || view !== 'trash')
       ? (preview?.id ?? (selectedId || undefined))
@@ -476,6 +492,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     requestedDetailId,
     settingsWindow,
     aiSearch,
+    mask,
   );
   const metadata = useRowMetadata(live.visibleRows, rowPreferences.display);
   const wayland = os === 'linux' && appearance.snapshot?.platform.sessionHint === 'wayland';
@@ -488,7 +505,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     live.statusError ||
     (live.status?.error && !waylandClipboardRestricted ? safeError(live.status.error).message : '');
   const currentCollection = live.collections.find((item) => item.id === nativeCollectionId);
-  const demoResult = useClipQuery(
+  const demoQuery = useClipQuery(
     clips,
     appearance.native ? 'all' : (view as View),
     type,
@@ -496,6 +513,11 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     !appearance.native && regex,
     oldest,
   );
+  const demoResult = useMemo(() => {
+    if (appearance.native || !mask) return demoQuery;
+    const ids = new Set(mask.ids);
+    return { ...demoQuery, items: demoQuery.items.filter((item) => !ids.has(item.id)) };
+  }, [appearance.native, demoQuery, mask]);
   const result = appearance.native
     ? { items: live.items, pending: live.pending, error: live.error }
     : demoResult;
@@ -540,7 +562,15 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       if (first) setSelectedId(first.id);
     }
   }, [result.items, result.pending, result.error, selectedId]);
-  const selectionQuery = JSON.stringify([query, regex, type, view, oldest, aiSearch?.requestId]);
+  const selectionQuery = JSON.stringify([
+    query,
+    regex,
+    type,
+    view,
+    oldest,
+    aiSearch?.requestId,
+    mask?.generation,
+  ]);
   const selectionScope = JSON.stringify([selectionQuery, live.revision]);
   const currentSnapshotKey = appearance.native
     ? `${live.snapshotKey}:${live.partial ? '1' : '0'}`
@@ -592,6 +622,34 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     ? selectionEntries.map(({ clip }) => clip)
     : result.items.filter((clip) => selectionEntries.some((entry) => entry.clip.id === clip.id));
   const selectedIds = new Set(selectedClips.map(({ id }) => id));
+  function selectResultRange(start: number, end: number) {
+    const entries: SelectionEntry[] = [];
+    for (const [index, clip] of itemsByPosition) {
+      if (index >= start && index <= end) entries.push({ clip, index });
+    }
+    const count = end - start + 1;
+    if (entries.length === count) {
+      replaceSelection(entries.sort((a, b) => a.index - b.index));
+      return;
+    }
+    if (!appearance.native) return;
+    batchLock.current = true;
+    setBatchBusy(true);
+    void live
+      .readRange(start, count)
+      .then((clips) => {
+        if (currentSelectionScope.current === selectionScope && clips.length === count)
+          replaceSelection(clips.map((clip, index) => ({ clip, index: start + index })));
+      })
+      .catch((error) => {
+        if (currentSelectionScope.current === selectionScope)
+          setToast({ message: safeError(error).message });
+      })
+      .finally(() => {
+        batchLock.current = false;
+        setBatchBusy(false);
+      });
+  }
   function selectClip(id: string, extend = false, toggle = false) {
     if (!ready || batchLock.current) return;
     clearPendingTarget();
@@ -600,30 +658,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     setSelectedId(id);
     if (extend && anchorIndex.current !== null) {
       const { start, end } = selectionRange(anchorIndex.current, index);
-      const entries: SelectionEntry[] = [];
-      for (const [index, clip] of itemsByPosition) {
-        if (index >= start && index <= end) entries.push({ clip, index });
-      }
-      const count = end - start + 1;
-      if (entries.length === count) replaceSelection(entries);
-      else if (appearance.native) {
-        batchLock.current = true;
-        setBatchBusy(true);
-        void live
-          .readRange(start, count)
-          .then((clips) => {
-            if (currentSelectionScope.current === selectionScope && clips.length === count)
-              replaceSelection(clips.map((clip, index) => ({ clip, index: start + index })));
-          })
-          .catch((error) => {
-            if (currentSelectionScope.current === selectionScope)
-              setToast({ message: safeError(error).message });
-          })
-          .finally(() => {
-            batchLock.current = false;
-            setBatchBusy(false);
-          });
-      }
+      selectResultRange(start, end);
       return;
     }
     anchorIndex.current = index;
@@ -853,6 +888,33 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     : Object.entries(viewTitles).map(([value, label]) => ({ value, label: t(label) }));
   const ready = !result.error && (appearance.native ? live.rowsReady : !result.pending);
   const historyReady = ready && !result.pending;
+  const exclusionBusy = (!ready && !result.error) || batchBusy || live.mutating;
+  function changeResultExclusions(action: Parameters<typeof updateExclusions>[0]) {
+    if (
+      !canExclude ||
+      exclusionBusy ||
+      copying.current ||
+      batchLock.current ||
+      (action.type === 'exclude' && !ready)
+    )
+      return;
+    clearSelection();
+    setMenu(null);
+    setPreview(null);
+    setSelectedId('');
+    updateExclusions(action);
+    list.current?.focus({ preventScroll: true });
+  }
+  function excludeFromResults(clip: Clip) {
+    const items = selectedIds.has(clip.id) ? selectedClips : [clip];
+    changeResultExclusions({ type: 'exclude', items });
+  }
+  function restoreExcluded(id?: string) {
+    changeResultExclusions({ type: 'restore', id });
+  }
+  function undoExclusion() {
+    changeResultExclusions({ type: 'undo' });
+  }
   const menuClip = menu?.clipId ? result.items.find((clip) => clip.id === menu.clipId) : undefined;
   const menuAiAttachment =
     menuClip && aiSettings?.enabled && view !== 'trash' && !aiTrashActive && !menuClip.deleted
@@ -2542,8 +2604,11 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         clearViPrefix();
         event.preventDefault();
         if (pendingTargetRef.current) return;
-        if (ready && !batchLock.current)
-          replaceSelection([...itemsByPosition].map(([index, clip]) => ({ clip, index })));
+        if (ready && !batchLock.current) {
+          if (canExclude) {
+            if (!searching && total) selectResultRange(0, total - 1);
+          } else replaceSelection([...itemsByPosition].map(([index, clip]) => ({ clip, index })));
+        }
         return;
       }
       const focusedRow = inList && target !== list.current;
@@ -3382,6 +3447,20 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                 <pre className="ai-temp-preview-body">{aiPreview.text}</pre>
               </div>
             )}
+            {canExclude && (excluded.length > 0 || selectedClips.length > 1) && (
+              <SearchExclusionBar
+                key={exclusionScope}
+                excluded={excluded}
+                selectedCount={selectedClips.length}
+                busy={exclusionBusy}
+                onUndo={undoExclusion}
+                onRestore={restoreExcluded}
+                onExcludeSelected={() => {
+                  const first = selectedClips[0];
+                  if (first) excludeFromResults(first);
+                }}
+              />
+            )}
             <HistoryViewport
               listRef={list}
               viewportRef={viewport}
@@ -3400,6 +3479,12 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               renderRow={(clip, index) => {
                 const sourceIcon = metadata.icon(clip);
                 const lineCount = metadata.lines(clip);
+                const lineLabel =
+                  lineCount === undefined
+                    ? ''
+                    : lineCount === 1
+                      ? t('single_text_line')
+                      : t('text_line_count', { 0: lineCount });
                 const sourceName = clip.source === t('unknown_source') ? '' : clip.source.trim();
                 const hostName = clip.sourceHost?.trim();
                 const badgeKind = clip.language ? 'code' : clip.type;
@@ -3414,6 +3499,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                   deleted: clip.deleted,
                   multi: selectedClips.length > 1,
                 });
+                const actionCount = rowActionVisibility.count + Number(canExclude);
                 return (
                   <article
                     key={clip.id}
@@ -3422,8 +3508,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                     data-clip-type={clip.type}
                     data-clip-revision={clip.revision}
                     data-deleted={clip.deleted ? 'true' : undefined}
-                    data-inline-actions={rowActionVisibility.count}
-                    style={{ '--inline-action-count': rowActionVisibility.count } as CSSProperties}
+                    data-inline-actions={actionCount}
+                    style={{ '--inline-action-count': actionCount } as CSSProperties}
                     className={`clip-row ${selectedIds.has(clip.id) ? 'selected' : ''} ${menu?.clipId === clip.id ? 'is-menu-open' : ''}`}
                     onContextMenu={(event) => {
                       event.preventDefault();
@@ -3476,6 +3562,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                                 : clip.title),
                         }),
                         clip.language,
+                        lineLabel,
                         sourceName,
                         hostName,
                         clip.originalPosition &&
@@ -3569,9 +3656,12 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                       <span className="row-footer">
                         <span
                           className="clip-row-meta"
-                          title={[sourceName, hostName, clip.time].filter(Boolean).join(' · ')}
+                          title={[clip.time, lineLabel, sourceName, hostName]
+                            .filter(Boolean)
+                            .join(' · ')}
                         >
                           <span className="row-time">{clip.time}</span>
+                          {lineLabel && <span className="row-line-count">{lineLabel}</span>}
                           {sourceName && (
                             <span className="row-meta-primary">
                               {sourceIcon && (
@@ -3593,18 +3683,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                             </span>
                           )}
                         </span>
-                        {(lineCount !== undefined ||
-                          clipCollectionLabel ||
-                          clip.note ||
-                          clip.pinned) && (
+                        {(clipCollectionLabel || clip.note || clip.pinned) && (
                           <span className="row-tags-line">
-                            {lineCount !== undefined && (
-                              <span className="row-line-count">
-                                {lineCount === 1
-                                  ? t('single_text_line')
-                                  : t('text_line_count', { 0: lineCount })}
-                              </span>
-                            )}
                             {clipCollectionLabel && (
                               <span className="clip-collection" title={clipCollectionLabel}>
                                 {clipCollectionLabel}
@@ -3639,6 +3719,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                         />
                       )}
                     <ClipRowActions
+                      onExclude={canExclude ? () => excludeFromResults(clip) : undefined}
+                      excludeCount={selectedIds.has(clip.id) ? selectedClips.length : 1}
                       pinned={clip.pinned}
                       deleted={clip.deleted}
                       expanded={menu?.clipId === clip.id}
@@ -3835,6 +3917,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
             <Suspense fallback={null}>
               <AiAssistantBar
                 visible={aiTabActive}
+                exclusions={mask}
                 settings={aiSettings}
                 refreshSettings={refreshAiSettings}
                 panelRef={aiPanelRef}

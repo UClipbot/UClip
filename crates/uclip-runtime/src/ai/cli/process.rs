@@ -49,13 +49,7 @@ fn job(child: &Child) -> Result<std::os::windows::io::OwnedHandle, AiError> {
     }
 }
 
-pub(super) fn spawn(
-    provider: AiProvider,
-    launch: Launch,
-    options: &ModelOptions,
-    cwd: &Path,
-    image_count: usize,
-) -> Result<Process, AiError> {
+fn command(launch: &Launch, cwd: &Path) -> Command {
     let mut cmd = Command::new(&launch.executable);
     if let Some(path) = &launch.path {
         cmd.env("PATH", path);
@@ -69,6 +63,58 @@ pub(super) fn spawn(
     cmd.process_group(0);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    cmd
+}
+
+pub(super) fn is_codex(launch: &Launch) -> bool {
+    launch.protocol == Protocol::Legacy
+        && launch
+            .executable
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| discovery::matches_adapter_name(name, "codex"))
+}
+
+pub(super) fn start_server(launch: &Launch, cwd: &Path) -> Result<Process, AiError> {
+    let mut cmd = command(launch, cwd);
+    cmd.args(["app-server", "--listen", "stdio://"]);
+    // app-server has no --ignore-user-config. Override the process-wide settings
+    // before initialization. Per-thread MCP and model settings are handled separately.
+    for option in [
+        "model_provider=\"openai\"",
+        "sandbox_mode=\"read-only\"",
+        "approval_policy=\"never\"",
+        "web_search=\"disabled\"",
+        "history.persistence=\"none\"",
+        "notify=[]",
+        "project_doc_max_bytes=0",
+        "features.shell_tool=false",
+        "features.unified_exec=false",
+        "features.apps=false",
+        "features.plugins=false",
+        "features.hooks=false",
+        "features.view_image=false",
+        "features.multi_agent=false",
+        "features.multi_agent_v2=false",
+        "features.goals=false",
+        "features.image_generation=false",
+        "features.memories=false",
+        "features.code_mode=false",
+        "features.skip_host_skill_discovery=true",
+    ] {
+        cmd.args(["-c", option]);
+    }
+    start(cmd)
+}
+
+pub(super) fn spawn(
+    provider: AiProvider,
+    launch: Launch,
+    options: &ModelOptions,
+    cwd: &Path,
+    image_count: usize,
+) -> Result<Process, AiError> {
+    let mut cmd = command(&launch, cwd);
     match (provider, launch.protocol) {
         (AiProvider::Codex, Protocol::Legacy) => {
             cmd.args([
@@ -184,6 +230,10 @@ pub(super) fn spawn(
         }
         _ => return Err(AiError::Config),
     }
+    start(cmd)
+}
+
+fn start(mut cmd: Command) -> Result<Process, AiError> {
     let child = cmd.spawn().map_err(|err| match err.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => AiError::CliNotFound,
         _ => AiError::CliFailed,

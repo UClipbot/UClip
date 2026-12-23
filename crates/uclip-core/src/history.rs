@@ -40,8 +40,10 @@ pub enum HistoryMatchField {
 
 #[derive(Default, Debug, Clone)]
 pub struct HistoryFilter {
-    /// Optional result set from a read-only image scan. An empty set matches nothing.
+    /// Read-only scan matches. An empty set matches nothing.
     pub ids: Option<Arc<HashSet<String>>>,
+    pub marked_versions: Option<Arc<std::collections::HashMap<String, String>>>,
+    pub excluded: Option<Arc<HashSet<String>>>,
     pub query: String,
     pub regex: bool,
     pub field: HistoryMatchField,
@@ -54,8 +56,11 @@ pub struct HistoryFilter {
     pub collection: Option<String>,
 }
 
-struct HistoryWindowSpec {
+struct HistoryWindowSpec<'a> {
+    versions: Option<&'a mut Vec<ClipVersion>>,
     ids: Option<Arc<HashSet<String>>>,
+    marked_versions: Option<Arc<std::collections::HashMap<String, String>>>,
+    excluded: Option<Arc<HashSet<String>>>,
     query: String,
     // Ordinary search also matches host names and image labels. Structured filters
     // only operate on stored text, file paths and notes.
@@ -73,10 +78,13 @@ struct HistoryWindowSpec {
     expected_revision: Option<String>,
 }
 
-impl HistoryWindowSpec {
+impl HistoryWindowSpec<'_> {
     fn from_query(query: HistoryQuery) -> Self {
         Self {
+            versions: None,
             ids: None,
+            marked_versions: None,
+            excluded: None,
             query: query.query,
             field: None,
             regex: query.regex,
@@ -95,7 +103,10 @@ impl HistoryWindowSpec {
 
     fn from_filter(filter: HistoryFilter, offset: u32, expected_revision: Option<String>) -> Self {
         Self {
+            versions: None,
             ids: filter.ids,
+            marked_versions: filter.marked_versions,
+            excluded: filter.excluded,
             query: filter.query,
             field: Some(filter.field),
             regex: filter.regex,
@@ -538,6 +549,25 @@ impl Storage {
         Self::filter_history_window_on(connection, filter, 0, None, Some(limit), || true)
     }
 
+    /// Capture membership for an explicit follow-up in the same read transaction
+    /// as the displayed page. Only the page contains previews or other content.
+    pub(crate) fn filter_history_snapshot_on(
+        connection: &Connection,
+        filter: HistoryFilter,
+        limit: u32,
+    ) -> Result<(HistoryPage, Vec<ClipVersion>), AppError> {
+        if filter.regex && filter.query.is_empty() {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        let snapshot = connection.unchecked_transaction()?;
+        let mut versions = Vec::new();
+        let mut spec = HistoryWindowSpec::from_filter(filter, 0, None);
+        spec.versions = Some(&mut versions);
+        let (page, _) =
+            Self::history_in_snapshot_on(&snapshot, spec, false, Some(limit), None, None, || true)?;
+        Ok((page, versions))
+    }
+
     pub(crate) fn filter_history_window_on(
         connection: &rusqlite::Connection,
         filter: HistoryFilter,
@@ -589,15 +619,37 @@ impl Storage {
         on_first_page: Option<impl FnOnce(HistoryPage)>,
         is_current: impl Fn() -> bool,
     ) -> Result<HistoryPage, AppError> {
+        Self::search_history_excluding_on(
+            connection,
+            query,
+            trash,
+            count,
+            None,
+            on_first_page,
+            is_current,
+        )
+    }
+
+    pub(crate) fn search_history_excluding_on(
+        connection: &rusqlite::Connection,
+        query: HistoryQuery,
+        trash: bool,
+        count: Option<u32>,
+        excluded: Option<Arc<HashSet<String>>>,
+        on_first_page: Option<impl FnOnce(HistoryPage)>,
+        is_current: impl Fn() -> bool,
+    ) -> Result<HistoryPage, AppError> {
         if (count.is_some() && query.expected_revision.is_none())
             || (on_first_page.is_some() && (query.offset != 0 || count.is_some()))
         {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let snapshot = connection.unchecked_transaction()?;
+        let mut spec = HistoryWindowSpec::from_query(query);
+        spec.excluded = excluded;
         Self::history_in_snapshot_on(
             &snapshot,
-            HistoryWindowSpec::from_query(query),
+            spec,
             trash,
             count,
             on_first_page.map(|publish| Box::new(publish) as Box<dyn FnOnce(HistoryPage)>),
@@ -644,7 +696,7 @@ impl Storage {
 
     fn history_in_snapshot_on(
         connection: &rusqlite::Connection,
-        spec: HistoryWindowSpec,
+        mut spec: HistoryWindowSpec<'_>,
         trash: bool,
         count: Option<u32>,
         mut on_first_page: Option<Box<dyn FnOnce(HistoryPage) + '_>>,
@@ -757,7 +809,12 @@ impl Storage {
             filter.push_str(" AND source_app IS NOT NULL");
         }
         let needs_full_text = matcher.is_some() || spec.format.is_some();
-        let row_filtered = needs_full_text || source_matcher.is_some() || spec.ids.is_some();
+        let row_filtered = needs_full_text
+            || source_matcher.is_some()
+            || spec.ids.is_some()
+            || spec.marked_versions.is_some()
+            || spec.excluded.is_some()
+            || spec.versions.is_some();
         // Without a text filter SQLite can locate the record using just the
         // ordered IDs. A filtered lookup uses the same matching loop as a page.
         if let Some(id) = locate_id.filter(|_| !row_filtered) {
@@ -820,13 +877,21 @@ impl Storage {
             if elapsed > std::time::Duration::from_secs(2) {
                 return Err(AppError::new(ErrorCode::QueryTimeout));
             }
-            if let Some(ids) = &spec.ids {
-                if !ids.contains(
-                    row.get_ref(0)?
-                        .as_str()
-                        .map_err(|_| AppError::new(ErrorCode::Storage))?,
-                ) {
+            if spec.ids.is_some() || spec.marked_versions.is_some() {
+                let id = row
+                    .get_ref(0)?
+                    .as_str()
+                    .map_err(|_| AppError::new(ErrorCode::Storage))?;
+                if spec.ids.as_ref().is_some_and(|ids| !ids.contains(id)) {
                     continue;
+                }
+                if let Some(versions) = &spec.marked_versions {
+                    let Some(expected) = versions.get(id) else {
+                        continue;
+                    };
+                    if row.get::<_, i64>(8)?.to_string() != *expected {
+                        continue;
+                    }
                 }
             }
             if let Some(regex) = source_matcher.as_ref() {
@@ -839,6 +904,15 @@ impl Storage {
                 }
             }
             original_position += 1;
+            if let Some(excluded) = &spec.excluded {
+                let id = row
+                    .get_ref(0)?
+                    .as_str()
+                    .map_err(|_| AppError::new(ErrorCode::Storage))?;
+                if excluded.contains(id) {
+                    continue;
+                }
+            }
             if on_first_page.is_some()
                 && !items.is_empty()
                 && (items.len() == limit || elapsed >= std::time::Duration::from_millis(30))
@@ -850,6 +924,12 @@ impl Storage {
                         revision: revision.clone(),
                     });
                 }
+            }
+            if let Some(versions) = spec.versions.as_mut().filter(|_| !needs_full_text) {
+                versions.push(ClipVersion {
+                    id: row.get(0)?,
+                    expected_revision: row.get::<_, i64>(8)?.to_string(),
+                });
             }
             if row_filtered && !needs_full_text && (total < spec.offset || items.len() >= limit) {
                 total += 1;
@@ -897,6 +977,12 @@ impl Storage {
                 .is_some_and(|format| !format::matches_content_format(text, format))
             {
                 continue;
+            }
+            if let Some(versions) = spec.versions.as_mut().filter(|_| needs_full_text) {
+                versions.push(ClipVersion {
+                    id: row.get(0)?,
+                    expected_revision: row.get::<_, i64>(8)?.to_string(),
+                });
             }
             if let Some(id) = locate_id {
                 if row

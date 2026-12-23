@@ -1,6 +1,8 @@
-//! One request per CLI process. Only the CLI handles its local credentials.
+//! Only the CLI handles its local credentials. Codex can reuse a private stdio server.
 mod acp;
 mod process;
+mod server;
+pub(super) use server::ServerPool;
 
 use super::{tools, AiError, AiProvider, ChatInput, ChatMessage, ChatMode, ModelOptions, Reply};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -94,13 +96,16 @@ Available definitions: {}
     Ok(input)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute(
+    pool: &ServerPool,
     provider: AiProvider,
     cli_path: &str,
     options: &ModelOptions,
     input: ChatInput<'_>,
     timeout: Duration,
     max_response_bytes: usize,
+    preview: Option<super::StreamSink<'_>>,
 ) -> Result<Reply, AiError> {
     let ChatInput {
         messages,
@@ -152,8 +157,16 @@ pub(super) async fn execute(
         input = json!({"type":"user","message":{"role":"user","content":content}}).to_string();
         input.push('\n');
     }
-    let mut process = process::spawn(provider, launch, options, cwd.path(), images.len())?;
     let result = tokio::time::timeout(timeout, async {
+        if provider == AiProvider::Codex && process::is_codex(&launch) {
+            if let Some(session) = pool.prepare(&launch, options, cwd.path()).await {
+                return session
+                    .run(&input, images.len(), mode, max_response_bytes, preview)
+                    .await;
+            }
+        }
+        // Only fall back before submitting the prompt. A failed turn must never be replayed.
+        let mut process = process::spawn(provider, launch, options, cwd.path(), images.len())?;
         match protocol {
             process::Protocol::Acp => {
                 acp::prompt(

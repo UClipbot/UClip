@@ -853,6 +853,22 @@ describe('multi-clip attachment rules, snapshots, and IPC payloads', () => {
 });
 
 describe('multi-turn conversation history extraction', () => {
+  test('keeps question clarifications and search summaries across intervening chat', () => {
+    const searchSummary = JSON.stringify({ search_history: { semantic: '错误信息' }, matches: 5 });
+    const turns = [
+      {
+        prompt: '找一下昨天的记录',
+        clarifications: [{ question: '哪种内容？', answer: '错误信息' }],
+        reply: { kind: 'history', searchSummary, token: 'private', items: ['private'] },
+      },
+      { prompt: '解释一下这个术语', reply: { kind: 'text', text: '说明' } },
+    ];
+    expect(extractAiConversationHistory(turns)).toEqual([
+      { user: '找一下昨天的记录\n哪种内容？\n错误信息', assistant: searchSummary },
+      { user: '解释一下这个术语', assistant: '说明' },
+    ]);
+  });
+
   test('extracts only completed plain-text Q&A turns without attachments, errors, searches, or commands', () => {
     const turns = [
       {

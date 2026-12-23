@@ -116,6 +116,9 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     wait(lambda: execute("""return !!document.querySelector('#hover-plugin-select option[value="app.uclip.qr-scanner"]')"""), 'plugins in display settings')
     execute('document.querySelector("#lineCounts").scrollIntoView({block:"center"})')
     click('#rowNumbers')
+    assert execute('return document.querySelector("#lineCounts").checked')
+    click('#lineCounts')
+    assert not execute('return document.querySelector("#lineCounts").checked')
     click('#lineCounts')
     for plugin in (encoder, scanner):
         execute('''const select = document.querySelector('#hover-plugin-select');
@@ -128,7 +131,8 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     subprocess.run(['xdotool','windowfocus','--sync',main_id], check=True)
     click('[data-row-main]')
     execute('document.querySelector("[data-row-main]").focus()')
-    ready('.row-line-count')
+    ready('.clip-row-meta .row-line-count')
+    assert execute('return document.querySelectorAll(".row-line-count").length') == 1
     assert execute('return document.querySelector(".row-line-count").innerText') == '2 行'
     assert not execute('return !!document.querySelector(".row-leading")')
     assert not execute("""return !!document.querySelector('[data-testid="hover-plugin-app.uclip.qr-scanner"]')""")

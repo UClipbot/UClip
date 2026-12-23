@@ -18,6 +18,7 @@ mod pinned_image;
 mod platform;
 mod plugins;
 mod quick_paste;
+mod result_exclusions;
 mod selection;
 mod source_icons;
 #[cfg(target_os = "linux")]
@@ -48,6 +49,7 @@ pub(crate) struct AppState {
     clipboard: Result<clipboard::ClipboardService, AppError>,
     sync: Result<sync::SyncService, AppError>,
     history_sequence: Arc<AtomicU64>,
+    result_exclusions: result_exclusions::ResultExclusions,
 }
 
 /// Navigation is restricted independently from CSP/ACL. Never load clipboard HTML as a document.
@@ -372,6 +374,7 @@ pub fn run() {
                     clipboard,
                     sync,
                     history_sequence: Arc::default(),
+                    result_exclusions: Default::default(),
                 });
                 // Creating a WebView in an async task avoids Windows synchronous-handler deadlocks.
                 let native_titlebar = handle

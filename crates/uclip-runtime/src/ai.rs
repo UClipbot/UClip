@@ -1,11 +1,21 @@
 //! Opt-in, stateless text and image requests. Only text planning can request history tools.
 mod cli;
 mod models;
+mod semantic;
 mod tools;
 mod vision;
 pub use models::{codex_models, ModelChoice, ModelOptions};
+pub use semantic::TextScan;
 pub use tools::{Filters, Question, Reply};
 pub use vision::ImageScan;
+
+/// Display-only events, never parsed as tool calls or appended to conversation history.
+pub enum StreamEvent<'a> {
+    Delta(&'a str),
+    Stage(&'static str),
+    Summary(&'a str),
+}
+pub type StreamSink<'a> = &'a (dyn Fn(StreamEvent<'_>) + Sync);
 
 use std::{
     fmt,
@@ -406,6 +416,7 @@ pub struct AiService {
     state: Mutex<ServiceState>,
     active: Mutex<Option<ActiveGeneration>>,
     client: OnceLock<Result<Client, AiError>>,
+    codex: cli::ServerPool,
     limits: TransportLimits,
 }
 
@@ -421,6 +432,7 @@ impl AiService {
             state: Mutex::new(state),
             active: Mutex::new(None),
             client: OnceLock::new(),
+            codex: cli::ServerPool::default(),
             limits,
         }
     }
@@ -438,6 +450,7 @@ impl AiService {
         state.config = persisted;
         state.api_key = next_key;
         state.revision = Uuid::new_v4().to_string();
+        self.codex.clear();
         let settings = state.to_settings();
 
         // Cancel any in-flight generation created under the previous revision.
@@ -473,6 +486,7 @@ impl AiService {
                 mode,
                 &[],
                 Duration::from_secs(u64::from(config.test_timeout_seconds)),
+                None,
             )
             .await?;
         match reply {
@@ -634,6 +648,32 @@ impl AiService {
         selection: Option<ModelOptions>,
         attachment: impl std::future::Future<Output = Result<Option<AssistantInput>, AiError>>,
     ) -> Result<Reply, AiError> {
+        self.generate_streamed(
+            request_id,
+            revision,
+            prompt,
+            history,
+            clarifications,
+            selection,
+            attachment,
+            None,
+        )
+        .await
+    }
+
+    /// Deltas are transient previews. Only the validated reply can authorize actions.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn generate_streamed(
+        &self,
+        request_id: String,
+        revision: String,
+        prompt: String,
+        history: Vec<HistoryTurn>,
+        clarifications: Vec<Clarification>,
+        selection: Option<ModelOptions>,
+        attachment: impl std::future::Future<Output = Result<Option<AssistantInput>, AiError>>,
+        preview: Option<StreamSink<'_>>,
+    ) -> Result<Reply, AiError> {
         validate_history(&history)?;
         self.run_reserved(
             request_id,
@@ -642,6 +682,7 @@ impl AiService {
             clarifications,
             selection,
             |target, prompt, clarifications| async move {
+                if let Some(send) = preview { send(StreamEvent::Stage("preparing")); }
                 let (user, images) = match attachment.await? {
                     Some(AssistantInput::Image(image)) => (prompt.trim().to_owned(),
                         vec![vision::encode(image, vision::ATTACHMENT_EDGE).await?]),
@@ -674,7 +715,8 @@ impl AiService {
                 };
                 let current_user_index = 1 + history.len() * 2;
                 let messages = build_generate_messages(system, &history, user, &clarifications);
-                self.execute_target(&target, &messages, current_user_index, mode, &images, self.limits.request_timeout).await
+                if let Some(send) = preview { send(StreamEvent::Stage("waiting")); }
+                self.execute_target(&target, &messages, current_user_index, mode, &images, self.limits.request_timeout, preview).await
             },
         )
         .await
@@ -706,6 +748,18 @@ impl AiService {
         prompt: impl std::future::Future<Output = Result<String, AiError>>,
         attachment: impl std::future::Future<Output = Result<String, AiError>>,
     ) -> Result<String, AiError> {
+        self.transform_streamed(request_id, revision, prompt, attachment, None)
+            .await
+    }
+
+    pub async fn transform_streamed(
+        &self,
+        request_id: String,
+        revision: String,
+        prompt: impl std::future::Future<Output = Result<String, AiError>>,
+        attachment: impl std::future::Future<Output = Result<String, AiError>>,
+        preview: Option<&(dyn Fn(&str) + Sync)>,
+    ) -> Result<String, AiError> {
         self.run_reserved(
             request_id,
             revision,
@@ -718,6 +772,11 @@ impl AiService {
                     return Err(AiError::Limit);
                 }
                 let messages = build_transform_messages(&prompt, &text);
+                let forward = |event: StreamEvent<'_>| {
+                    if let (Some(send), StreamEvent::Delta(text)) = (preview, event) {
+                        send(text);
+                    }
+                };
                 let reply = self
                     .execute_target(
                         &target,
@@ -726,6 +785,7 @@ impl AiService {
                         ChatMode::PlainText,
                         &[],
                         self.limits.request_timeout,
+                        preview.map(|_| &forward as StreamSink<'_>),
                     )
                     .await?;
                 match reply {
@@ -737,6 +797,7 @@ impl AiService {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_target(
         &self,
         target: &PreparedTarget,
@@ -745,6 +806,7 @@ impl AiService {
         mode: ChatMode,
         images: &[Vec<u8>],
         timeout: Duration,
+        preview: Option<StreamSink<'_>>,
     ) -> Result<Reply, AiError> {
         let input = ChatInput {
             messages,
@@ -770,12 +832,14 @@ impl AiService {
                 options,
             } => {
                 cli::execute(
+                    &self.codex,
                     *provider,
                     cli_path,
                     options,
                     input,
                     timeout,
                     self.limits.max_response_bytes,
+                    preview,
                 )
                 .await
             }

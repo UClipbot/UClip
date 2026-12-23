@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { invokeWithPreview } from './aiStream';
 import { listen } from '@tauri-apps/api/event';
 import { getLocale } from '../i18n';
 import type { PluginInfo, PluginRunClip } from './plugins';
@@ -130,8 +131,14 @@ export type TranslationSettings = {
 };
 
 export const transformClient = {
-  run: (requestId: string, revision: string, source: ReturnType<typeof transformSource>) =>
-    invoke<string>('ai_transform', { request: { requestId, revision, source } }),
+  run(
+    requestId: string,
+    revision: string,
+    source: ReturnType<typeof transformSource>,
+    onDelta?: (delta: string) => void,
+  ) {
+    return invokeWithPreview<string>('ai_transform', { requestId, revision, source }, onDelta);
+  },
   copy: (requestId: string) => invoke<void>('copy_transform', { requestId }),
   onSelection: (handler: (payload: TranslateSelectionEvent) => void) =>
     listen<TranslateSelectionEvent>('translate-selection', ({ payload }) => {

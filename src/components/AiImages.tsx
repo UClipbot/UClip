@@ -22,20 +22,36 @@ export function ImageScanOffer({
   const selected = sizes.includes(count) ? count : (sizes[0] ?? remaining);
   const nextStart = checked + 1;
   const nextEnd = checked + selected;
+  const isText = offer.kind === 'text';
   return (
-    <div className="ai-scan" data-testid="ai-image-scan">
-      <strong>{t('ai_scan_more', { 0: checked, 1: total, 2: remaining })}</strong>
-      <p>{t('ai_scan_notice', { 0: destination })}</p>
+    <div className="ai-scan" data-testid={isText ? 'ai-text-scan' : 'ai-image-scan'}>
+      <strong>
+        {t(isText ? 'ai_text_scan_more' : 'ai_scan_more', { 0: checked, 1: total, 2: remaining })}
+      </strong>
+      <p>
+        {isText
+          ? t('ai_text_scan_notice', { 0: selected, 1: destination })
+          : t('ai_scan_notice', { 0: destination })}
+      </p>
       {sizes.length > 1 && (
         <select
           className="ai-chip"
-          aria-label={t('ai_scan_scope')}
+          aria-label={t(isText ? 'ai_text_scan_scope' : 'ai_scan_scope')}
           value={selected}
           onChange={(event) => setCount(Number(event.target.value))}
         >
           {sizes.map((n) => (
             <option key={n} value={n}>
-              {t(n === remaining ? 'ai_scan_all' : 'ai_scan_next', { 0: n })}
+              {t(
+                isText
+                  ? n === remaining
+                    ? 'ai_text_scan_all'
+                    : 'ai_text_scan_next'
+                  : n === remaining
+                    ? 'ai_scan_all'
+                    : 'ai_scan_next',
+                { 0: n },
+              )}
             </option>
           ))}
         </select>
@@ -43,8 +59,15 @@ export function ImageScanOffer({
       {selected > 0 && (
         <p>
           {nextStart === nextEnd
-            ? t('ai_scan_range_single', { 0: nextStart, 1: total })
-            : t('ai_scan_range', { 0: nextStart, 1: nextEnd, 2: total })}
+            ? t(isText ? 'ai_text_scan_range_single' : 'ai_scan_range_single', {
+                0: nextStart,
+                1: total,
+              })
+            : t(isText ? 'ai_text_scan_range' : 'ai_scan_range', {
+                0: nextStart,
+                1: nextEnd,
+                2: total,
+              })}
         </p>
       )}
       <div className="ai-result-actions">
@@ -54,7 +77,16 @@ export function ImageScanOffer({
           data-testid="ai-scan-confirm"
           onClick={() => onConfirm(selected)}
         >
-          {t(selected === 1 ? 'ai_scan_confirm_one' : 'ai_scan_confirm', { 0: selected })}
+          {t(
+            isText
+              ? selected === 1
+                ? 'ai_text_scan_confirm_one'
+                : 'ai_text_scan_confirm'
+              : selected === 1
+                ? 'ai_scan_confirm_one'
+                : 'ai_scan_confirm',
+            { 0: selected },
+          )}
         </button>
         <button
           className="secondary-button ai-result-btn"

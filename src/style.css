@@ -1200,6 +1200,7 @@ option {
 }
 /* Leave space for the independent action buttons beside the metadata. */
 .row-footer {
+  container: row-footer / inline-size;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -1216,6 +1217,10 @@ option {
   line-height: 15px;
   white-space: nowrap;
   overflow: hidden;
+}
+/* Keep time and line count readable when long tags compete for space. */
+.clip-row-meta:has(.row-line-count) {
+  min-width: min(100%, 13.5em);
 }
 .row-meta-primary,
 .row-meta-host {
@@ -1508,13 +1513,43 @@ option {
   }
 }
 @container history-row (max-width: 265px) {
-  .history-scroll:not(.clip-grid) .clip-row[data-inline-actions='4'] .row-meta-host,
-  .clip-row[data-inline-actions='4'] .row-tags-line {
+  .history-scroll:not(.clip-grid)
+    .clip-row:is([data-inline-actions='4'], [data-inline-actions='5'])
+    .row-meta-host,
+  .clip-row:is([data-inline-actions='4'], [data-inline-actions='5']) .row-tags-line {
     display: none;
   }
 }
+@container row-footer (max-width: 190px) {
+  .history-scroll:not(.clip-grid) .clip-row-meta:has(.row-line-count) + .row-tags-line {
+    display: none;
+  }
+}
+@container row-footer (max-width: 148px) {
+  .row-time:lang(en):has(+ .row-line-count) {
+    display: none;
+  }
+}
+@container row-footer (max-width: 110px) {
+  .row-time:has(+ .row-line-count) {
+    display: none;
+  }
+}
+@container history-row (max-width: 235px) {
+  .clip-row[data-inline-actions='5'] .row-actions {
+    gap: 0;
+  }
+  .clip-row[data-inline-actions='5'] .row-actions .icon-button {
+    width: 20px;
+  }
+  .history-scroll:not(.clip-grid) .clip-row[data-inline-actions='5'] .row-footer {
+    margin-inline-end: 100px;
+  }
+}
 @container history-row (max-width: 205px) {
-  .history-scroll:not(.clip-grid) .clip-row[data-inline-actions='4'] .row-meta-primary {
+  .history-scroll:not(.clip-grid)
+    .clip-row:is([data-inline-actions='4'], [data-inline-actions='5'])
+    .row-meta-primary {
     display: none;
   }
 }
