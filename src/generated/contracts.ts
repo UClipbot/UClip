@@ -33,7 +33,19 @@ export type UpdateQuickPastePreferences = { shortcut: string | null, includePinn
 
 export type QuickPasteSettings = { preferences: QuickPastePreferences, available: boolean, error: AppError | null, };
 
-export type QuickPasteItem = { manual: boolean, pinned: boolean, sourceHost: string | null, sourceApp: string | null, capturedAt: string, kind: ClipKind, text: string, fileCount: number | null, thumbnail: string | null, originalPosition: number | null, };
+export type QuickPasteMatchField = "content" | "note" | "host";
+
+export type QuickPasteMatch = { field: QuickPasteMatchField, preview: string,
+/**
+ * UTF-16 offsets into the displayed preview.
+ */
+ranges: Array<[number, number]>, };
+
+export type QuickPasteItem = { manual: boolean, pinned: boolean, sourceHost: string | null, sourceApp: string | null, capturedAt: string, kind: ClipKind, text: string,
+/**
+ * Bounded excerpt around a search hit. The slot still refers to the original payload.
+ */
+searchMatch?: QuickPasteMatch | null, fileCount: number | null, thumbnail: string | null, originalPosition: number | null, };
 
 export type QuickPasteIntent = "edit" | "detail" | "ai" | "actions";
 

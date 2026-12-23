@@ -572,6 +572,23 @@ pub struct QuickPasteSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+pub struct QuickPasteMatch {
+    pub field: QuickPasteMatchField,
+    pub preview: String,
+    /// UTF-16 offsets into the displayed preview.
+    pub ranges: Vec<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum QuickPasteMatchField {
+    Content,
+    Note,
+    Host,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
 pub struct QuickPasteItem {
     pub manual: bool,
     pub pinned: bool,
@@ -580,6 +597,10 @@ pub struct QuickPasteItem {
     pub captured_at: String,
     pub kind: ClipKind,
     pub text: String,
+    /// Bounded excerpt around a search hit. The slot still refers to the original payload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub search_match: Option<QuickPasteMatch>,
     pub file_count: Option<u32>,
     pub thumbnail: Option<String>,
     pub original_position: Option<u32>,

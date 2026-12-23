@@ -4,7 +4,8 @@ pub use format::HistoryContentFormat;
 
 use crate::{
     AppError, CapturePolicy, ChangeClipDeletion, ClipDeletionBatch, ClipDeletionSnapshot, ClipKind,
-    ClipVersion, ErrorCode, HistoryItem, HistoryPage, HistoryQuery, Storage, UpdateCapturePolicy,
+    ClipVersion, ErrorCode, HistoryItem, HistoryPage, HistoryQuery, QuickPasteMatch,
+    QuickPasteMatchField, Storage, UpdateCapturePolicy,
 };
 use regex::{Regex, RegexBuilder};
 use rusqlite::{
@@ -1053,38 +1054,54 @@ impl Storage {
             } else {
                 ""
             };
-            if let Some(matcher) = matcher {
+            let search_match = if let Some(matcher) = matcher.filter(|r| !r.as_str().is_empty()) {
                 if !is_current() {
                     return Err(AppError::new(ErrorCode::Conflict));
                 }
                 if started.elapsed() > std::time::Duration::from_secs(2) {
                     return Err(AppError::new(ErrorCode::QueryTimeout));
                 }
-                let matches_content = match kind {
-                    ClipKind::Text => matcher.is_match(text),
+                // Quick Paste uses a non-empty literal, so a matching field always
+                // has a highlight. Collect its excerpt instead of scanning twice.
+                let preview = |field, value: &str| {
+                    search_preview(matcher, value, &is_current).map(|(preview, ranges)| {
+                        QuickPasteMatch {
+                            field,
+                            preview,
+                            ranges,
+                        }
+                    })
+                };
+                let content = match kind {
+                    ClipKind::Text => preview(QuickPasteMatchField::Content, text),
                     ClipKind::Files => serde_json::from_str::<Vec<String>>(text)
                         .map_err(|_| AppError::new(ErrorCode::Storage))?
                         .iter()
-                        .any(|path| matcher.is_match(path)),
-                    ClipKind::Image => matcher.is_match(&format!(
-                        "图片 {} × {}",
-                        row.get::<_, Option<u32>>(6)?.unwrap_or(0),
-                        row.get::<_, Option<u32>>(7)?.unwrap_or(0)
-                    )),
+                        .find_map(|path| preview(QuickPasteMatchField::Content, path)),
+                    ClipKind::Image => preview(
+                        QuickPasteMatchField::Content,
+                        &format!(
+                            "图片 {} × {}",
+                            row.get::<_, Option<u32>>(6)?.unwrap_or(0),
+                            row.get::<_, Option<u32>>(7)?.unwrap_or(0)
+                        ),
+                    ),
                 };
-                if !matches_content
-                    && !row
-                        .get_ref("source_host")?
-                        .as_str()
-                        .is_ok_and(|host| matcher.is_match(host))
-                    && !row
-                        .get_ref(5)?
-                        .as_str()
-                        .is_ok_and(|note| matcher.is_match(note))
-                {
+                let note = row.get_ref("note")?.as_str().ok();
+                let host = row.get_ref("source_host")?.as_str().ok();
+                let hit = content
+                    .or_else(|| note.and_then(|n| preview(QuickPasteMatchField::Note, n)))
+                    .or_else(|| host.and_then(|h| preview(QuickPasteMatchField::Host, h)));
+                if !is_current() {
+                    return Err(AppError::new(ErrorCode::Conflict));
+                }
+                if hit.is_none() {
                     continue;
                 }
-            }
+                hit
+            } else {
+                None
+            };
             slots.push(QuickPasteSlot {
                 id: row.get(0)?,
                 revision: row.get::<_, i64>(1)?.to_string(),
@@ -1098,6 +1115,7 @@ impl Storage {
                     source_host: row.get("source_host")?,
                     captured_at: row.get::<_, i64>("captured_at")?.to_string(),
                     kind,
+                    search_match,
                     text: if kind == ClipKind::Text {
                         text.chars().take(HISTORY_PREVIEW_CHARS).collect()
                     } else {

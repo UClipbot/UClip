@@ -245,6 +245,7 @@ async fn quick_paste_reads_preserve_nuls_and_do_not_wait_behind_storage_worker()
     assert_eq!(slots.len(), 1);
     assert_eq!(slots[0].id, id);
     assert_eq!(slots[0].item.text, preview);
+    assert!(slots[0].item.search_match.is_none());
 
     let matching_slots = tokio::time::timeout(
         std::time::Duration::from_millis(500),
@@ -257,6 +258,17 @@ async fn quick_paste_reads_preserve_nuls_and_do_not_wait_behind_storage_worker()
     assert_eq!(matching_slots[0].id, id);
     assert_eq!(matching_slots[0].revision, slots[0].revision);
     assert_eq!(matching_slots[0].item.original_position, Some(1));
+    assert_eq!(matching_slots[0].item.text, preview);
+    let hit = matching_slots[0].item.search_match.as_ref().unwrap();
+    assert_eq!(hit.field, QuickPasteMatchField::Content);
+    assert!(hit.preview.len() < preview.len());
+    assert_eq!(hit.ranges.len(), 1);
+    let (start, end) = hit.ranges[0];
+    let utf16: Vec<u16> = hit.preview.encode_utf16().collect();
+    assert_eq!(
+        String::from_utf16(&utf16[start as usize..end as usize]).unwrap(),
+        "tail"
+    );
     assert_eq!(
         service
             .search_quick_paste_slots("tail".into(), false, QUICK_PASTE_DEFAULT_ITEMS, || false)
@@ -301,4 +313,41 @@ async fn quick_paste_reads_preserve_nuls_and_do_not_wait_behind_storage_worker()
             .code,
         ErrorCode::Unavailable
     );
+}
+
+#[tokio::test]
+async fn quick_search_distinguishes_notes_and_individual_file_paths_from_the_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = CoreService::open(dir.path().join("search.sqlite3"))
+        .await
+        .unwrap();
+    let id = service.create_text("original".into()).await.unwrap();
+    service
+        .update_clip_note(UpdateClipNote {
+            id,
+            expected_revision: "0".into(),
+            note: Some("📎 v1.2 V1.2".into()),
+        })
+        .await
+        .unwrap();
+    let files = vec!["/tmp/v1x2".into(), "/tmp/V1.2.txt".into()];
+    service
+        .capture(ClipPayload::Files(files.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    let slots = service
+        .search_quick_paste_slots("v1.2".into(), false, 5, || true)
+        .await
+        .unwrap();
+    assert_eq!(slots.len(), 2);
+    let file = slots[0].item.search_match.as_ref().unwrap();
+    assert_eq!(file.field, QuickPasteMatchField::Content);
+    assert_eq!(file.preview, files[1]);
+    assert_eq!(file.ranges, [(5, 9)]);
+    let note = slots[1].item.search_match.as_ref().unwrap();
+    assert_eq!(note.field, QuickPasteMatchField::Note);
+    assert_eq!(note.preview, "📎 v1.2 V1.2");
+    assert_eq!(note.ranges, [(3, 7), (8, 12)]);
+    assert_eq!(slots[1].item.text, "original");
 }

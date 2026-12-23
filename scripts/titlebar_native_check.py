@@ -56,15 +56,29 @@ def run(invoke, execute, click, close_settings, env, directory, capture, execute
             if (!header || !!header.closest('.window-titlebar') !== arguments[0]) return false;
             const buttons = [...document.querySelectorAll('.uc-header button, .window-controls button')];
             const bounds = buttons.map(e => e.getBoundingClientRect()).sort((a,b) => a.left - b.left);
+            const list = document.querySelector('.history-scroll');
+            const statusbar = document.querySelector('.uc-statusbar');
+            const [viewButton, duplicate] = document.querySelectorAll('.uc-stream-view-btn');
+            if (!list || !viewButton || duplicate || !statusbar?.contains(viewButton)) return false;
+            const listRect = list.getBoundingClientRect();
+            const barRect = statusbar.getBoundingClientRect();
+            const summary = statusbar.querySelector('.uc-status-left');
+            const viewRect = viewButton.getBoundingClientRect();
             return document.querySelectorAll('.uc-header').length === 1 &&
                 document.querySelectorAll('.window-controls button').length === (arguments[0] ? 3 : 0) &&
                 ['.search-toggle','.uc-capture-btn','.uc-pin-window-btn','[data-testid=footer-settings]','.app-more']
                     .every(s => header.querySelectorAll(s).length === 1) &&
                 document.querySelector('#history-search-panel').hidden &&
-                document.querySelector('.uc-stream-bar').getBoundingClientRect().top <= 46 &&
+                listRect.top <= 46 && Math.abs(barRect.top - listRect.bottom) <= 1 &&
+                barRect.height <= 34 && statusbar.scrollWidth <= statusbar.clientWidth &&
+                summary && summary.scrollWidth <= summary.clientWidth &&
+                statusbar.querySelector('.uc-status-view')?.innerText === '全部记录' &&
+                viewRect.width >= 22 && viewRect.height >= 22 &&
+                viewRect.top >= barRect.top && viewRect.bottom <= innerHeight &&
+                viewRect.left >= 0 && viewRect.right <= innerWidth &&
                 bounds.every((r,i) => r.top >= 0 && r.bottom <= 46 && r.width >= 22 &&
                     r.height >= 22 && r.right <= innerWidth && r.left >= (bounds[i-1]?.right ?? 0));
-        """, [custom]), 'main actions and window controls must fit in one row'
+        """, [custom]), 'history must fill the space between the single toolbar and compact status bar'
 
     initial = action('desktop_status')
     assert initial['preferences']['closeToTray'] and not initial['preferences']['autoHide'], initial
@@ -72,12 +86,17 @@ def run(invoke, execute, click, close_settings, env, directory, capture, execute
     wait(lambda: execute_main('return !!document.querySelector(".window-titlebar")'), 'custom titlebar by default')
     wait(lambda: decorations(False), 'custom native window by default')
     wait(lambda: '_NET_WM_STATE_ABOVE' in output('xprop', '-id', window(), '_NET_WM_STATE'), 'topmost by default')
-    wait(lambda: execute_main('return !!document.querySelector(".uc-stream-bar")'), 'main toolbar ready')
+    wait(lambda: execute_main('return !!document.querySelector(".history-scroll") && !!document.querySelector(".uc-statusbar .uc-stream-view-btn")'), 'main toolbar ready')
     check_toolbar(True)
     original = geometry()
     output('xdotool', 'windowsize', window(), '480', '390')
     wait(lambda: execute_main('return innerWidth===480 && innerHeight===390'), 'minimum window size')
     check_toolbar(True)
+    move_to('.uc-statusbar .uc-stream-view-btn')
+    for grid in (True, False):
+        output('xdotool', 'click', '1')
+        wait(lambda: execute_main('return !!document.querySelector(".history-scroll.clip-grid")') == grid,
+             'status bar toggles grid and list at minimum size')
     move_to('.uc-header .search-toggle')
     for hidden in (False, True):
         output('xdotool', 'click', '1')
@@ -193,7 +212,10 @@ def verify_restart(invoke, execute, env):
     result = invoke('desktop_status')
     assert result['ok'] and not result['value']['preferences']['nativeTitlebar'], result
     wait(lambda: execute('return !!document.querySelector(".window-titlebar")'), 'custom titlebar survives restart')
-    xid = subprocess.check_output(['xdotool', 'search', '--onlyvisible', '--name', '^UClip$'], env=env, text=True).splitlines()[-1]
+    # The WebView can render the toolbar before X11 maps the window.
+    xid = wait(lambda: subprocess.run(
+        ['xdotool', 'search', '--onlyvisible', '--name', '^UClip$'], env=env, text=True, capture_output=True,
+    ).stdout.splitlines(), 'main window visible after restart')[-1]
     hints = subprocess.check_output(['xprop', '-id', xid, '_MOTIF_WM_HINTS'], env=env, text=True)
     values = re.findall(r'0x[0-9a-f]+', hints)
     assert len(values) >= 3 and int(values[0], 16) & 2 and int(values[2], 16) == 0, hints

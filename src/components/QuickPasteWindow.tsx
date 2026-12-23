@@ -37,6 +37,7 @@ import { WindowResizeHandles } from './WindowResizeHandles';
 import { ActionMenu } from './ActionMenu';
 import { ClipMenuActions } from './ClipMenuActions';
 import { ClipRowActions } from './ClipRowActions';
+import { Highlighted } from './Highlighted';
 import { BrandMark, Icon, type IconName } from './Icon';
 import './quickPanel.css';
 
@@ -863,17 +864,32 @@ export function QuickPasteWindow() {
         <ol ref={list} className="quick-panel-list" aria-busy={loading || busy}>
           {items.map((item, index) => {
             const summary = quickPasteItemSummary(item, t);
+            const hit = item.searchMatch;
+            const hitLabel =
+              hit?.field === 'note'
+                ? t('note')
+                : hit?.field === 'host'
+                  ? t('detail_source_host')
+                  : '';
+            const match = hit && (
+              <>
+                {hitLabel && `${hitLabel} · `}
+                <Highlighted text={hit.preview} ranges={hit.ranges} />
+              </>
+            );
+            const replaceSummary = item.kind === 'text' && hit?.field === 'content';
             const shortLabel = summary.slice(0, 32) || kindLabel(item.kind);
-            const sourceApp = item.manual
-              ? t('manually_created')
-              : item.sourceApp?.trim() || t('unknown_source');
-            const sourceHost = item.sourceHost?.trim() || t('unknown_host');
+            const sourceApp = item.manual ? t('manually_created') : item.sourceApp?.trim();
+            const sourceHost = hit?.field === 'host' ? undefined : item.sourceHost?.trim();
             const time = formatQuickPasteTimestamp(item.capturedAt);
-            const hostTooltip = t('detail_source_host') + ' · ' + sourceHost;
+            const hostTooltip = sourceHost && t('detail_source_host') + ' · ' + sourceHost;
             const isMenuOpen = menu?.slot === index;
             const rowAriaLabel = [
               `${index + 1}.`,
-              summary || kindLabel(item.kind),
+              kindLabel(item.kind),
+              !replaceSummary && summary,
+              hitLabel,
+              hit?.preview,
               item.pinned ? t('pinned') : '',
               sourceApp,
               sourceHost,
@@ -935,12 +951,35 @@ export function QuickPasteWindow() {
                       });
                     }}
                   />
-                  <div className="quick-panel-card-type" aria-hidden="true">
-                    <kbd className="quick-panel-kbd">{index + 1}</kbd>
-                    <span className="quick-panel-type-badge" data-kind={item.kind}>
-                      <Icon name={kindIcon(item.kind)} size={12} />
-                      <span className="quick-panel-type-label">{kindLabel(item.kind)}</span>
-                    </span>
+                  <div className="quick-panel-leading" aria-hidden="true">
+                    <div className="quick-panel-card-type">
+                      <kbd className="quick-panel-kbd">{index + 1}</kbd>
+                      <span
+                        className="quick-panel-type-badge"
+                        data-kind={item.kind}
+                        title={kindLabel(item.kind)}
+                      >
+                        <Icon name={kindIcon(item.kind)} size={14} />
+                      </span>
+                    </div>
+                    {item.thumbnail && (
+                      <img className="quick-panel-thumb" src={item.thumbnail} alt="" />
+                    )}
+                  </div>
+                  <div className="quick-panel-card-main" aria-hidden="true">
+                    {item.kind === 'text' ? (
+                      <div className="quick-panel-text">{replaceSummary ? match : summary}</div>
+                    ) : (
+                      <span className="quick-panel-media-title">{summary}</span>
+                    )}
+                    {!replaceSummary && match && (
+                      <span className="quick-panel-media-sub">{match}</span>
+                    )}
+                    {!match && item.kind === 'files' && item.text.trim() && (
+                      <span className="quick-panel-media-sub">{item.text}</span>
+                    )}
+                  </div>
+                  <div className="quick-panel-card-meta">
                     {item.pinned && (
                       <span className="quick-panel-pin-indicator">
                         <Icon name="pin" size={12} />
@@ -954,62 +993,27 @@ export function QuickPasteWindow() {
                         #{item.originalPosition}
                       </span>
                     )}
-                  </div>
-                  <div className="quick-panel-card-main" aria-hidden="true">
-                    {item.kind === 'image' ? (
-                      <div className="quick-panel-media">
-                        {item.thumbnail ? (
-                          <img className="quick-panel-thumb" src={item.thumbnail} alt="" />
-                        ) : (
-                          <span className="quick-panel-thumb quick-panel-thumb--placeholder">
-                            <Icon name="image" size={15} />
-                          </span>
-                        )}
-                        <div className="quick-panel-media-copy">
-                          <span className="quick-panel-media-title">{summary}</span>
-                        </div>
-                      </div>
-                    ) : item.kind === 'files' ? (
-                      <div className="quick-panel-media">
-                        <span className="quick-panel-file-box">
-                          <Icon name="file" size={15} />
-                        </span>
-                        <div className="quick-panel-media-copy">
-                          <span className="quick-panel-media-title">{summary}</span>
-                          {item.text.trim() && (
-                            <span className="quick-panel-media-sub">{item.text}</span>
-                          )}
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="quick-panel-text">{summary}</div>
+                    {time.label && (
+                      <span className="quick-panel-time" title={time.full}>
+                        {time.label}
+                      </span>
                     )}
-                  </div>
-                  <div className="quick-panel-card-meta">
-                    <div className="quick-panel-meta-primary">
+                    {sourceApp && (
                       <span className="quick-panel-source-app" title={sourceApp}>
                         {sourceApp}
                       </span>
-                      {time.label && (
-                        <>
-                          <span className="quick-panel-meta-dot" aria-hidden="true">
-                            ·
-                          </span>
-                          <span className="quick-panel-time" title={time.full}>
-                            {time.label}
-                          </span>
-                        </>
-                      )}
-                    </div>
-                    <div className="quick-panel-meta-sub" title={hostTooltip}>
-                      <span className="quick-panel-host-icon" aria-hidden="true">
-                        <Icon name="monitor" size={11} />
-                      </span>
-                      <span className="sr-only">{hostTooltip}</span>
-                      <span className="quick-panel-host-name" aria-hidden="true">
-                        {sourceHost}
-                      </span>
-                    </div>
+                    )}
+                    {sourceHost && (
+                      <div className="quick-panel-meta-sub" title={hostTooltip}>
+                        <span className="quick-panel-host-icon" aria-hidden="true">
+                          <Icon name="monitor" size={11} />
+                        </span>
+                        <span className="sr-only">{hostTooltip}</span>
+                        <span className="quick-panel-host-name" aria-hidden="true">
+                          {sourceHost}
+                        </span>
+                      </div>
+                    )}
                   </div>
                   <ClipRowActions
                     pinned={item.pinned}

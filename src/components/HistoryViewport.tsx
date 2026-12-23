@@ -85,14 +85,17 @@ export class HistoryViewport extends Component<Props, Metrics, Snapshot> {
   private measure = () => {
     const node = this.node;
     if (!node?.clientHeight) return;
+    // Before the native window is shown, the scrollbar can consume the entire
+    // viewport. Keep the current layout until ResizeObserver sees usable space.
+    const width = node.clientWidth;
+    if (!width) return;
     const style = getComputedStyle(node);
     const height = Math.max(
       0,
       node.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom),
     );
-    const width = node.clientWidth;
     const top = node.scrollTop;
-    const columns = (width || window.innerWidth) <= STACKED_BREAKPOINT ? 1 : 2;
+    const columns = width <= STACKED_BREAKPOINT ? 1 : 2;
     this.setState((previous) =>
       previous.top === top &&
       previous.height === height &&

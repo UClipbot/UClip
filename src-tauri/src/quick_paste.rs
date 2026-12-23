@@ -1543,6 +1543,7 @@ mod tests {
                 captured_at: "1734864000000".into(),
                 kind,
                 text: text.into(),
+                search_match: None,
                 file_count: None,
                 thumbnail: thumbnail.map(Into::into),
                 original_position: None,

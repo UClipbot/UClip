@@ -15,6 +15,8 @@ fn main() {
         QuickPastePreferences::decl(&config),
         UpdateQuickPastePreferences::decl(&config),
         QuickPasteSettings::decl(&config),
+        QuickPasteMatchField::decl(&config),
+        QuickPasteMatch::decl(&config),
         QuickPasteItem::decl(&config),
         QuickPasteIntent::decl(&config),
         QuickPasteOpen::decl(&config),

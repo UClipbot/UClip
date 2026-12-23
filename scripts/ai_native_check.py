@@ -221,6 +221,15 @@ print(json.dumps(dict(type='turn.completed')))
             shown('#ai-prompt-input')
             wait(lambda: execute('return innerWidth') == base_width + 360, 'reopen AI after restoring')
         check_split('.history-panel')
+        assert execute('''const row = document.querySelector(".history-panel .clip-row");
+            const rect = selector => row.querySelector(selector).getBoundingClientRect();
+            const badge = row.querySelector(".row-type-badge");
+            const actions = rect(".row-actions");
+            return badge.title && !badge.textContent.trim() && !!badge.querySelector("svg") &&
+                rect(".row-position").bottom <= rect(".row-type-badge").top &&
+                rect(".clip-excerpt").width > row.clientWidth * 0.7 &&
+                rect(".clip-row-meta").right < actions.left &&
+                rect(".row-body-line").bottom <= actions.top;'''), 'compact history row beside AI'
         divider = '.workspace-with-ai [role=separator]'
         shown(divider)
         def panel_width():
@@ -392,7 +401,8 @@ print(json.dumps(dict(type='turn.completed')))
             check_split(results)
             assert '查找临时记录' in transcript() and '本机找到 3 条记录' in transcript()
             assert '上周的会议链接' not in transcript()
-            assert execute('return document.querySelector(".uc-stream-meta").innerText') == '3 条记录'
+            assert execute('return document.querySelector(".uc-statusbar .uc-status-summary").innerText') == '3 条记录'
+            assert execute('return document.querySelector(".uc-statusbar .uc-status-view").innerText') == '本机匹配记录'
             assert execute('return document.querySelectorAll(arguments[0]).length', [row]) == 3
             assert not execute('return !!document.querySelector(".ai-confirm-trash")')
             capture('ai-search')
@@ -443,6 +453,7 @@ print(json.dumps(dict(type='turn.completed')))
             assert not execute('return !!document.querySelector(".ai-confirm-trash")')
             submit(prompt, tool('trash_history', query='临时'), '.ai-confirm-trash')
             assert execute('return document.querySelectorAll(".ai-match").length') == 2
+            assert not execute('return !!document.querySelector(".uc-statusbar button")'), 'no history actions during AI Trash review'
             assert '内容含「临时」' in execute('return document.querySelector(".ai-match-filters").innerText')
             assert len(history()) == 4 and not history(True)
             capture('ai-preview')
@@ -652,6 +663,22 @@ print(json.dumps(dict(type='turn.completed')))
             assert execute('return window.fixtureRows') == 'ok'
             action('create_text', text='无关内容')
             submit('列出分页记录', tool('search_history', query='分页记录'), row)
+            # Drag near the inner edge of the history thumb, beside the AI divider.
+            x, y, gap = execute('''const list = document.querySelector(".history-scroll");
+                const rect = list.getBoundingClientRect();
+                const divider = document.querySelector(".ai-panel-resizer").getBoundingClientRect();
+                list.scrollTop = 0;
+                return [Math.round(rect.right - 13), Math.round(rect.top + 26), divider.left - rect.right];''')
+            assert gap >= 4, 'Leave space between the scrollbar and the resize handle'
+            width = panel_width()
+            subprocess.run(['xdotool', 'mousemove', '--window', window, str(x), str(y), 'mousedown', '1'], check=True)
+            try:
+                subprocess.run(['xdotool', 'mousemove_relative', '--', '4', '48'], check=True)
+                wait(lambda: execute('''const list = document.querySelector(".history-scroll");
+                    return list.scrollTop > list.clientHeight;'''), 'drag the history scrollbar')
+            finally:
+                subprocess.run(['xdotool', 'mouseup', '1'], check=True)
+            assert panel_width() == width
             before = len(requests)
             answers.append(None)
             field('#ai-prompt-input', '等待下一项结果')

@@ -117,6 +117,7 @@ import {
 import { useRowMetadata } from './platform/useRowMetadata';
 import { HistoryDisplaySettings } from './components/HistoryDisplaySettings';
 import { HoverPluginButtons } from './components/HoverPluginButtons';
+import { Highlighted } from './components/Highlighted';
 import { HistoryViewport } from './components/HistoryViewport';
 import { HoverPreview } from './components/HoverPreview';
 import {
@@ -2845,6 +2846,11 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     : currentCollection
       ? currentCollection.name
       : t(viewTitles[view as View] ?? 'all_history');
+  const historySummary = live.savingDeletions
+    ? t('saving_history_changes')
+    : showSearchProgress
+      ? t('searching_2')
+      : t('0_records', { 0: recordCount });
 
   const searchBox = (
     <div className={`search-box ${result.error ? 'has-error' : ''}`}>
@@ -2928,7 +2934,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
             (!waylandClipboardRestricted && !live.status.available && !live.status.policy.enabled)
           }
           aria-pressed={appearance.native ? !!live.status?.policy.enabled : undefined}
-          aria-label={`${live.savingDeletions ? t('saving_history_changes') : showSearchProgress ? t('searching_2') : t('0_records', { 0: recordCount })} · ${captureLabel}`}
+          aria-label={`${historySummary} · ${captureLabel}`}
           title={captureLabel}
           onClick={() => void saveCapture(!live.status?.policy.enabled)}
         >
@@ -3345,65 +3351,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               list.current?.focus({ preventScroll: true });
             }}
           >
-            <div className="uc-stream-bar">
-              <div className="uc-stream-title-wrap">
-                <span className="uc-stream-title">{currentViewLabel}</span>
-                <span className="uc-stream-meta" aria-live="polite">
-                  {showSearchProgress ? '…' : t('0_records', { 0: recordCount })}
-                </span>
-                {type !== 'all' && !aiSearch && (
-                  <button
-                    type="button"
-                    className="uc-active-filter-chip"
-                    onClick={() => setType('all')}
-                  >
-                    <span>{t(typeNames[type])}</span>
-                    <Icon name="close" size={11} />
-                  </button>
-                )}
-                {selectedClips.length > 1 ? (
-                  <span className="history-selection-count" aria-live="polite">
-                    <span>{t('selected_count', { 0: selectedClips.length })}</span>
-                    <button
-                      type="button"
-                      className="uc-selection-clear"
-                      aria-label={t('clear_selection')}
-                      title={t('clear_selection')}
-                      onClick={clearSelection}
-                    >
-                      <Icon name="close" size={11} />
-                    </button>
-                  </span>
-                ) : (
-                  <span className="sr-only" aria-live="polite">
-                    {t('selected_count', { 0: selectedClips.length })}
-                  </span>
-                )}
-              </div>
-              <div className="uc-stream-tools">
-                {appearance.native && view === 'trash' && total > 0 && (
-                  <button
-                    type="button"
-                    className="uc-danger-pill"
-                    disabled={!historyReady || batchBusy || live.mutating || !live.revision}
-                    onClick={() => confirmTrashPurge()}
-                  >
-                    <Icon name="trash" size={12} />
-                    <span>{t('empty_trash')}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className={`uc-stream-view-btn ${grid ? 'is-active' : ''}`}
-                  aria-label={grid ? t('switch_to_list_view') : t('switch_to_grid_view')}
-                  title={grid ? t('switch_to_list_view') : t('switch_to_grid_view')}
-                  aria-pressed={grid}
-                  onClick={() => setGrid(!grid)}
-                >
-                  <Icon name={grid ? 'list' : 'grid'} size={14} />
-                </button>
-              </div>
-            </div>
             {aiSearch && (
               <AiHistoryHeader
                 result={aiSearch}
@@ -3453,9 +3400,9 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               renderRow={(clip, index) => {
                 const sourceIcon = metadata.icon(clip);
                 const lineCount = metadata.lines(clip);
-                const hostName = clip.sourceHost?.trim() || t('unknown_host');
+                const sourceName = clip.source === t('unknown_source') ? '' : clip.source.trim();
+                const hostName = clip.sourceHost?.trim();
                 const badgeKind = clip.language ? 'code' : clip.type;
-                const badgeIcon = clip.language ? 'code' : clip.type;
                 const badgeLabel = clip.language ?? t(typeNames[clip.type]);
                 const clipCollectionLabel = clip.collectionId
                   ? (live.collections.find((item) => item.id === clip.collectionId)?.name ??
@@ -3528,6 +3475,8 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                                 ? (clip.size ?? '')
                                 : clip.title),
                         }),
+                        clip.language,
+                        sourceName,
                         hostName,
                         clip.originalPosition &&
                           t('original_item_number', { 0: clip.originalPosition }),
@@ -3570,51 +3519,79 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                             </span>
                           </span>
                         )}
-                        <span className={`row-type-badge row-type-badge--${badgeKind}`}>
-                          <Icon name={badgeIcon} size={12} />
-                          <span className="row-type-label">{badgeLabel}</span>
+                        <span
+                          className={`row-type-badge row-type-badge--${badgeKind}`}
+                          title={badgeLabel}
+                        >
+                          <Icon name={badgeKind} size={14} />
                         </span>
                       </span>
 
-                      <span className="row-content">
-                        <span className="row-body-line">
-                          {clip.type === 'image' &&
-                            (clip.image ? (
-                              <img
-                                className="row-thumbnail"
-                                src={clip.image}
-                                width={54}
-                                height={38}
-                                loading="lazy"
-                                decoding="async"
-                                alt=""
-                              />
-                            ) : (
-                              <span
-                                className="row-thumbnail row-thumbnail-placeholder"
-                                aria-hidden="true"
-                              >
-                                <Icon name="image" size={18} />
-                              </span>
-                            ))}
-                          <span
-                            className={`clip-excerpt ${clip.matchPreview ? 'clip-excerpt--matched' : ''} ${clip.language ? 'clip-excerpt--code' : ''} ${clip.type === 'link' ? 'clip-excerpt--link' : ''}`}
-                          >
-                            {clip.matchPreview ? (
-                              <Highlighted text={clip.matchPreview} ranges={clip.matchRanges} />
-                            ) : clip.type === 'image' ? (
-                              clip.size || clip.title || t('image')
-                            ) : appearance.native ? (
-                              <Highlighted
-                                text={clip.type === 'file' ? clip.title : clip.content}
-                                ranges={clip.matchRanges}
-                              />
-                            ) : clip.type === 'file' ? (
-                              clip.title
-                            ) : (
-                              clip.content.replace(/\n\s*\n/g, '\n')
-                            )}
-                          </span>
+                      <span className="row-body-line">
+                        {clip.type === 'image' &&
+                          (clip.image ? (
+                            <img
+                              className="row-thumbnail"
+                              src={clip.image}
+                              width={54}
+                              height={38}
+                              loading="lazy"
+                              decoding="async"
+                              alt=""
+                            />
+                          ) : (
+                            <span
+                              className="row-thumbnail row-thumbnail-placeholder"
+                              aria-hidden="true"
+                            >
+                              <Icon name="image" size={18} />
+                            </span>
+                          ))}
+                        <span
+                          className={`clip-excerpt ${clip.matchPreview ? 'clip-excerpt--matched' : ''} ${clip.language ? 'clip-excerpt--code' : ''} ${clip.type === 'link' ? 'clip-excerpt--link' : ''}`}
+                        >
+                          {clip.matchPreview ? (
+                            <Highlighted text={clip.matchPreview} ranges={clip.matchRanges} />
+                          ) : clip.type === 'image' ? (
+                            clip.size || clip.title || t('image')
+                          ) : appearance.native ? (
+                            <Highlighted
+                              text={clip.type === 'file' ? clip.title : clip.content}
+                              ranges={clip.matchRanges}
+                            />
+                          ) : clip.type === 'file' ? (
+                            clip.title
+                          ) : (
+                            clip.content.replace(/\n\s*\n/g, '\n')
+                          )}
+                        </span>
+                      </span>
+                      <span className="row-footer">
+                        <span
+                          className="clip-row-meta"
+                          title={[sourceName, hostName, clip.time].filter(Boolean).join(' · ')}
+                        >
+                          <span className="row-time">{clip.time}</span>
+                          {sourceName && (
+                            <span className="row-meta-primary">
+                              {sourceIcon && (
+                                <img
+                                  className="row-source-icon"
+                                  alt=""
+                                  src={sourceIcon}
+                                  width={13}
+                                  height={13}
+                                />
+                              )}
+                              <span className="row-source-name">{sourceName}</span>
+                            </span>
+                          )}
+                          {hostName && (
+                            <span className="row-meta-host">
+                              <Icon name="monitor" size={11} className="source-host-icon" />
+                              <span className="source-host-name">{hostName}</span>
+                            </span>
+                          )}
                         </span>
                         {(lineCount !== undefined ||
                           clipCollectionLabel ||
@@ -3647,31 +3624,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                             )}
                           </span>
                         )}
-                      </span>
-
-                      <span className="clip-row-meta">
-                        <span className="row-meta-primary">
-                          {sourceIcon && (
-                            <img
-                              className="row-source-icon"
-                              alt=""
-                              src={sourceIcon}
-                              width={13}
-                              height={13}
-                            />
-                          )}
-                          <span className="row-source-name" title={clip.source}>
-                            {clip.source}
-                          </span>
-                          <span className="row-meta-sep" aria-hidden="true">
-                            ·
-                          </span>
-                          <span className="row-time">{clip.time}</span>
-                        </span>
-                        <span className="row-meta-host" title={hostName}>
-                          <Icon name="monitor" size={11} className="source-host-icon" />
-                          <span className="source-host-name">{hostName}</span>
-                        </span>
                       </span>
                     </button>
                     {ready &&
@@ -3925,15 +3877,53 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
               />
             )}
         </main>
-        <footer className="statusbar uc-statusbar" aria-label={t('bottom_toolbar')}>
+        <footer
+          className="statusbar uc-statusbar"
+          inert={narrowOverlayOpen}
+          aria-label={t('bottom_toolbar')}
+        >
           <div className="uc-status-left">
-            <span className="uc-status-summary" aria-live="polite">
-              {live.savingDeletions
-                ? t('saving_history_changes')
-                : showSearchProgress
-                  ? t('searching_2')
-                  : t('0_records', { 0: recordCount })}
+            {!aiTrashActive && (
+              <span className="uc-status-view" title={currentViewLabel}>
+                {currentViewLabel}
+              </span>
+            )}
+            <span className="uc-status-summary" aria-live="polite" title={historySummary}>
+              {historySummary}
             </span>
+            {!aiTrashActive && (
+              <>
+                {type !== 'all' && !aiSearch && (
+                  <button
+                    type="button"
+                    className="uc-active-filter-chip"
+                    aria-label={`${t('clear_filters')} · ${t(typeNames[type])}`}
+                    onClick={() => setType('all')}
+                  >
+                    <span>{t(typeNames[type])}</span>
+                    <Icon name="close" size={11} />
+                  </button>
+                )}
+                {selectedClips.length > 1 ? (
+                  <span className="history-selection-count" aria-live="polite">
+                    <span>{t('selected_count', { 0: selectedClips.length })}</span>
+                    <button
+                      type="button"
+                      className="uc-selection-clear"
+                      aria-label={t('clear_selection')}
+                      title={t('clear_selection')}
+                      onClick={clearSelection}
+                    >
+                      <Icon name="close" size={11} />
+                    </button>
+                  </span>
+                ) : (
+                  <span className="sr-only" aria-live="polite">
+                    {t('selected_count', { 0: selectedClips.length })}
+                  </span>
+                )}
+              </>
+            )}
             <span className="uc-shortcuts" aria-hidden="true">
               <span className="uc-shortcut-item">
                 <kbd>{formatKey(activeKeys.search, modifier)}</kbd>
@@ -3962,6 +3952,31 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
             {viMode && <span className="uc-status-pill">VI</span>}
             {!appearance.native && (
               <span className="uc-status-badge">{t('browser_preview_badge')}</span>
+            )}
+            {!aiTrashActive && (
+              <>
+                {appearance.native && view === 'trash' && total > 0 && (
+                  <button
+                    type="button"
+                    className="uc-danger-pill"
+                    disabled={!historyReady || batchBusy || live.mutating || !live.revision}
+                    onClick={() => confirmTrashPurge()}
+                  >
+                    <Icon name="trash" size={12} />
+                    <span>{t('empty_trash')}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`uc-stream-view-btn ${grid ? 'is-active' : ''}`}
+                  aria-label={grid ? t('switch_to_list_view') : t('switch_to_grid_view')}
+                  title={grid ? t('switch_to_list_view') : t('switch_to_grid_view')}
+                  aria-pressed={grid}
+                  onClick={() => setGrid(!grid)}
+                >
+                  <Icon name={grid ? 'list' : 'grid'} size={14} />
+                </button>
+              </>
             )}
           </div>
         </footer>
@@ -5338,16 +5353,4 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       )}
     </>
   );
-}
-
-function Highlighted({ text, ranges = [] }: { text: string; ranges?: [number, number][] }) {
-  const parts: import('react').ReactNode[] = [];
-  let cursor = 0;
-  for (const [start, end] of ranges) {
-    if (start < cursor || end <= start || end > text.length) continue;
-    parts.push(text.slice(cursor, start), <mark key={start}>{text.slice(start, end)}</mark>);
-    cursor = end;
-  }
-  parts.push(text.slice(cursor));
-  return <>{parts}</>;
 }

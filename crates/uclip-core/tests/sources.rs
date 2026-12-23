@@ -197,6 +197,10 @@ async fn host_follows_captures_through_quick_search_sync_and_pin_changes() {
         .remove(0);
     assert_eq!(hit.id, id);
     assert!(hit.item.pinned);
+    let result = hit.item.search_match.as_ref().unwrap();
+    assert_eq!(result.field, uclip_core::QuickPasteMatchField::Host);
+    assert_eq!(result.preview, "Desk-A");
+    assert_eq!(result.ranges, [(0, 6)]);
     assert_eq!(hit.item.source_app.as_deref(), Some("Editor"));
     assert_eq!(hit.item.captured_at, item.captured_at);
     assert_eq!(hit.item.source_host.as_deref(), Some("Desk-A"));

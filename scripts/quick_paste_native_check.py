@@ -245,6 +245,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         print('PASS shortcut recording: both global bindings, Escape and Tab, conflicting registered keys, Quick Paste clear, window binding and separate pinned option', flush=True)
         close_settings()
         switch_window('main')
+        action('create_text', text='前文' * 180 + '🦀 Needle.42 结束')
         older_text = 'quick older 1'
         action('create_text', text=older_text)
         for number in range(2):
@@ -436,6 +437,16 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
           return list.getAttribute('aria-busy') === 'false' && !list.querySelector('button') &&
             !!document.querySelector('.quick-panel-status').textContent;'''), 'no results for missing query')
         xdo('key', 'ctrl+a')
+        xdo('type', '--delay', '0', 'needle.42')
+        wait(lambda: execute('''const mark = document.querySelector(".quick-panel-text mark");
+          if (mark?.textContent !== "Needle.42") return false;
+          const text = mark.parentElement, bounds = text.getBoundingClientRect();
+          const lines = [...mark.getClientRects()];
+          return text.textContent.startsWith("…") && lines.length && lines.every(r =>
+            r.left >= bounds.left - 1 && r.right <= bounds.right + 1 &&
+            r.top >= bounds.top - 2 && r.bottom <= bounds.bottom + 2);'''),
+             'visible literal hit past the end of the normal preview')
+        xdo('key', 'ctrl+a')
         xdo('type', '--delay', '0', older_text[:-1])
         xdo('key', older_text[-1])
         wait(lambda: execute('''const input = document.querySelector(arguments[0]);
@@ -536,6 +547,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
           const toggle = document.querySelector(arguments[1]);
           return input.value === '' && !input.getClientRects().length && document.activeElement !== input &&
             toggle.getAttribute('aria-expanded') === 'false' &&
+            !document.querySelector('.quick-panel-list mark') &&
             document.querySelectorAll('.quick-panel-list [data-quick-slot]').length === 5;''', [search, search_toggle]),
              'second Ctrl+F hid search, cleared results and restored recent slots')
         xdo('key', 'ctrl+f')

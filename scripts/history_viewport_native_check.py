@@ -4,7 +4,7 @@
 def run(invoke, execute, click, wait, capture):
     for index in range(24):
         assert invoke('create_text', {'text': f'滚动稳定性合成记录 {index}', 'collectionId': None})['ok']
-    wait(lambda: execute('return !!document.querySelector(\'[data-history-index="10"]\') && document.querySelector(".history-scroll").getAttribute("aria-busy")==="false" && document.querySelector(".uc-stream-meta").textContent==="27 条记录"'), 'initial window with all 27 records in the scroll extent')
+    wait(lambda: execute('return !!document.querySelector(\'[data-history-index="10"]\') && document.querySelector(".history-scroll").getAttribute("aria-busy")==="false" && document.querySelector(".uc-statusbar .uc-status-summary").textContent==="27 条记录"'), 'initial window with all 27 records in the scroll extent')
     height = execute('return document.querySelector(".history-scroll").scrollHeight')
     assert execute('return document.querySelector(".history-space").getBoundingClientRect().height') == 27 * 75 - 7
     assert execute('return [...document.querySelectorAll(".clip-row")].every(e=>e.getBoundingClientRect().height===68)')
@@ -25,7 +25,7 @@ def run(invoke, execute, click, wait, capture):
     assert not execute('return !!document.querySelector(".detail-panel")'), 'single click opened details'
     added = invoke('create_text', {'text': '顶部插入的合成记录', 'collectionId': None})
     assert added['ok']
-    wait(lambda: execute('return document.querySelector(".uc-stream-meta").textContent==="28 条记录" && document.querySelector(".history-scroll").getAttribute("aria-busy")==="false"'), 'background insertion reached main UI')
+    wait(lambda: execute('return document.querySelector(".uc-statusbar .uc-status-summary").textContent==="28 条记录" && document.querySelector(".history-scroll").getAttribute("aria-busy")==="false"'), 'background insertion reached main UI')
     assert execute('return document.querySelector(".history-scroll").scrollHeight') == height + 75
     assert aligned(), 'prepending a record moved the record being read'
     assert execute('return document.querySelector(".clip-row.selected").dataset.clipId===window.__scrollFixture.id'), 'background insertion changed selection'
@@ -70,9 +70,8 @@ def run(invoke, execute, click, wait, capture):
     click('.action-menu button[value="image"]')
     wait(lambda: execute('return document.querySelectorAll(".clip-row").length===0 && document.querySelector(".history-scroll").getAttribute("aria-busy")==="false"'), 'explicit filter completed')
     assert execute('return document.querySelector(".history-scroll").scrollTop===0')
-    click('[aria-label="内容类型"]')
-    click('.action-menu button[value="all"]')
-    wait(lambda: execute('return document.querySelector(".row-position")?.textContent==="1" && document.querySelector(".uc-stream-meta").textContent==="28 条记录"'), 'filter cleared')
+    click('.uc-statusbar .uc-active-filter-chip')
+    wait(lambda: execute('return document.querySelector(".row-position")?.textContent==="1" && document.querySelector(".uc-statusbar .uc-status-summary").textContent==="28 条记录"'), 'filter cleared')
     assert execute('return document.querySelector(".history-scroll").scrollTop===0')
 
     added = invoke('create_text', {'text': '顶部浏览时的新记录', 'collectionId': None})
