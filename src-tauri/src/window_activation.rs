@@ -88,11 +88,22 @@ impl Activation {
         if property(&self.connection, main, self.pid_atom)? != std::process::id() {
             return Err(failure());
         }
-        let current = self.active()?;
-        // A later foreground transition is not permission to steal focus back.
-        if current != main
-            && (current != self.previous
-                || property(&self.connection, current, self.pid_atom)? != self.previous_pid)
+        // A WM may temporarily clear _NET_ACTIVE_WINDOW while handling GTK's
+        // presentation request. Wait only for that transient state. Never
+        // replace the captured identity with a different foreground window.
+        let mut current = self.active()?;
+        for _ in 0..10 {
+            if current != NONE || self.previous == NONE {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            current = self.active()?;
+        }
+        if current == main {
+            return Ok(());
+        }
+        if current != self.previous
+            || property(&self.connection, current, self.pid_atom)? != self.previous_pid
         {
             return Err(failure());
         }

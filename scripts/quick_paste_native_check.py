@@ -403,6 +403,28 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         xdo('key', 'ctrl+shift+v')
         main_focused()
 
+        # A main-window filter can exclude the slot chosen in Quick Paste.
+        if not execute("return document.querySelector('[data-testid=search-filters-button]').getBoundingClientRect().width"):
+            xdo('key', 'ctrl+f')
+        click('[data-testid=search-filters-button]')
+        wait(lambda: execute('return !!document.querySelector(".ht-field-grid")'), 'advanced filters')
+        execute("""
+            const field = document.querySelectorAll('.ht-field-grid input[type=text]')[1];
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, 'missing-tag');
+            field.dispatchEvent(new Event('input', {bubbles:true}));
+        """)
+        xdo('key', 'Escape')
+        wait(lambda: execute('return !!document.querySelector(".empty-state .text-button")'), 'unmatched tag')
+        popup('ctrl+1')
+        open_item_menu('.quick-panel-list li:first-child [data-quick-slot]')
+        click_panel('[data-testid=quick-main-actions]')
+        main_focused()
+        wait(lambda: execute('return !!document.querySelector(".action-menu [data-testid=clip-tools]")'),
+             'main item menu after clearing advanced filters')
+        assert execute('return document.querySelector("[data-testid=search-filters-button]").ariaPressed') == 'false'
+        xdo('key', 'Escape')
+        print('PASS Quick Paste opens main actions despite unmatched tag', flush=True)
+
         # An external focus change abandons the live session, without writing.
         popup('ctrl+1')
         xdo('windowactivate', '--sync', target)
@@ -919,6 +941,26 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
             assert set_quick(None, True)['ok']
         finally:
             subprocess.run(['setxkbmap', '-layout', 'us'], env=env, check=True)
+        assert set_quick('Control+Alt+V', False, 5)['ok']
+        action('create_text', text='series B')
+        action('create_text', text='series A')
+        panel = popup('ctrl+alt+v')
+        initial_labels=execute('return [...document.querySelectorAll(".quick-panel-list .quick-panel-text")].map(e=>e.textContent)')
+        click_panel('[data-testid=quick-continuous]')
+        wait(lambda: execute('return document.querySelector("[data-testid=quick-continuous]").getAttribute("aria-pressed")==="true"'),'continuous enabled')
+        before=(received() or {}).get('text','')
+        xdo('key','--delay','12','2','1','2')
+        expected=before+initial_labels[1]+initial_labels[0]+initial_labels[1]
+        try:
+            wait(lambda: (received() or {}).get('text')==expected and xdo('getactivewindow')==panel,'continuous 2-1-2 reaches the original target',timeout=5)
+        except Exception:
+            print('continuous failure',received(),expected,execute('return document.body.innerText'),invoke_current('quick_paste_snapshot'),flush=True)
+            raise
+        assert execute('return [...document.querySelectorAll(".quick-panel-list .quick-panel-text")].map(e=>e.textContent)')==initial_labels
+        xdo('key','Escape')
+        wait(lambda: xdo('getactivewindow')==target and invoke_current('quick_paste_snapshot')['value'] is None,'continuous Escape restores original focus')
+        print('PASS continuous 2→1→2, stable slots, Escape',flush=True)
+        assert set_quick(None, True)['ok']
         assert set_quick('Control+1', True)['ok']
         print('PASS Quick Paste regressions: Dvorak final key, visible manual paste feedback after focus loss and user-only size persistence', flush=True)
 

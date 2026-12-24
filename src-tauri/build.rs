@@ -50,6 +50,7 @@ fn main() {
             "update_settings",
             "set_ui_language",
             "history_query",
+            "history_tools",
             "create_text",
             "text_line_counts",
             "source_icons",

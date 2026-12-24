@@ -925,6 +925,7 @@ fn make_legacy_schema(connection: &rusqlite::Connection, version: u32) {
              DROP TRIGGER history_usage_insert;
              DROP TRIGGER history_usage_update;
              DROP TRIGGER history_usage_delete;
+         DROP TRIGGER formats_insert; DROP TRIGGER formats_delete; DROP TRIGGER formats_update;
              DROP TABLE history_usage;
              DROP TABLE replica_local_clips;
              ALTER TABLE replica_state DROP COLUMN change_time;

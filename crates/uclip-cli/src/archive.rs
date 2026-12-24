@@ -46,7 +46,7 @@ enum Frame {
     Collection(ArchiveCollection),
     Clip {
         #[serde(flatten)]
-        clip: ArchiveClip,
+        clip: Box<ArchiveClip>,
         #[serde(flatten)]
         payload: Payload,
     },
@@ -164,7 +164,30 @@ pub fn import(path: &Path, args: Import) -> Result<(), AppError> {
 }
 
 fn write_frame(writer: &mut impl Write, frame: &Frame) -> Result<(), AppError> {
-    serde_json::to_writer(&mut *writer, frame).map_err(|_| crate::unavailable())?;
+    // JSON escaping and raw RTF bytes can expand a valid clip past the line
+    // limit. Never publish an archive that our importer cannot read back.
+    struct Line<'a, W>(&'a mut W, u64);
+    impl<W: Write> Write for Line<'_, W> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() as u64 > self.1 {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            let n = self.0.write(bytes)?;
+            self.1 -= n as u64;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+    serde_json::to_writer(Line(&mut *writer, MAX_FRAME - 1), frame).map_err(|err| {
+        if err.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+            AppError::new(ErrorCode::LimitExceeded)
+        } else {
+            crate::unavailable()
+        }
+    })?;
     writer.write_all(b"\n").map_err(|_| crate::unavailable())
 }
 

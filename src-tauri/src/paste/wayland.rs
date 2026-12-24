@@ -83,6 +83,7 @@ pub struct Desktop {
     events: Option<gio::SignalSubscriptionId>,
     focus: Arc<Mutex<Option<Node>>>,
     target: Mutex<Option<Target>>,
+    delivered: Mutex<Option<Target>>,
 }
 
 impl Desktop {
@@ -155,6 +156,7 @@ impl Desktop {
             events: Some(events),
             focus,
             target: Mutex::default(),
+            delivered: Mutex::default(),
         })
     }
 
@@ -182,6 +184,21 @@ impl Desktop {
         Some(id)
     }
 
+    pub fn rearm(&self, id: u64) -> Option<()> {
+        let prior = self.delivered.lock().ok()?.take()?;
+        if id != prior.id
+            || !prior.node.focused_editor(&self.bus).ok()?
+            || self.focus.lock().ok()?.as_ref() != Some(&prior.node)
+        {
+            return None;
+        }
+        let mut next = self.target.lock().ok()?;
+        if next.is_some() {
+            return None;
+        }
+        *next = Some(prior);
+        Some(())
+    }
     pub fn current(&self) -> Option<u64> {
         self.target
             .lock()
@@ -266,6 +283,9 @@ impl Desktop {
         )?;
         if result.get::<(bool,)>() != Some((true,)) {
             return Err(lost());
+        }
+        if window.label() == "quick-paste" {
+            *self.delivered.lock().map_err(|_| lost())? = Some(target);
         }
         Ok(())
     }

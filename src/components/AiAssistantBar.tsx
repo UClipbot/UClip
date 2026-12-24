@@ -990,6 +990,7 @@ export default function AiAssistantBar({
     <section
       ref={panelRef}
       id="ai-assistant-panel"
+      data-preserve-session={!!(turns.length || prompt || attachedClips.length || preview)}
       className="ai-panel"
       hidden={!visible}
       aria-hidden={!visible || undefined}

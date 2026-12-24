@@ -228,6 +228,7 @@ pub(crate) enum Binding {
     Main,
     Quick,
     Translation,
+    Item(String),
     Plugin(String),
 }
 
@@ -237,8 +238,21 @@ pub(crate) fn bind_shortcut(
     binding: Binding,
     handler: fn(&tauri::AppHandle, &Shortcut, ShortcutState),
 ) -> Result<(), AppError> {
+    if crate::tools::reserved(app, shortcut) {
+        return Err(AppError::new(ErrorCode::ShortcutConflict));
+    }
     #[cfg(target_os = "linux")]
     if wayland() {
+        let state = app.state::<DesktopState>();
+        if state
+            .portals
+            .lock()
+            .map_err(|_| unavailable())?
+            .get(&shortcut)
+            .is_some_and(crate::wayland_portal::Session::alive)
+        {
+            return Err(AppError::new(ErrorCode::ShortcutConflict));
+        }
         let handle = app.clone();
         let owner = app.clone();
         let (id, label) = match &binding {
@@ -248,11 +262,14 @@ pub(crate) fn bind_shortcut(
                 "translate_selection".to_owned(),
                 "UClip · Translate selection",
             ),
+            Binding::Item(id) => (format!("item_{id}"), "UClip · Paste item"),
             Binding::Plugin(id) => (format!("plugin_{id}"), "UClip · Screen"),
         };
         let closed = move || {
             let state = owner.state::<DesktopState>();
-            if let Binding::Plugin(ref id) = binding {
+            if matches!(binding, Binding::Item(_)) {
+                crate::tools::lost(&owner, shortcut)
+            } else if let Binding::Plugin(ref id) = binding {
                 crate::plugins::shortcuts::lost(&owner, id, shortcut);
             } else if matches!(binding, Binding::Translation) {
                 crate::translation::lost(&owner, shortcut);
@@ -289,17 +306,24 @@ pub(crate) fn bind_shortcut(
                 );
             },
         )?;
-        let state = app.state::<DesktopState>();
-        state
-            .portals
-            .lock()
-            .map_err(|_| unavailable())?
-            .insert(shortcut, session);
+        // The portal may wait for user consent. Recheck after that wait
+        // without holding the registry lock across the D-Bus request.
+        let mut portals = state.portals.lock().map_err(|_| unavailable())?;
+        if portals
+            .get(&shortcut)
+            .is_some_and(crate::wayland_portal::Session::alive)
+        {
+            return Err(AppError::new(ErrorCode::ShortcutConflict));
+        }
+        portals.insert(shortcut, session);
         return Ok(());
     }
     #[cfg(not(target_os = "linux"))]
-    if let Binding::Plugin(id) = binding {
+    if let Binding::Plugin(id) | Binding::Item(id) = binding {
         let _ = id;
+    }
+    if app.global_shortcut().is_registered(shortcut) {
+        return Err(AppError::new(ErrorCode::ShortcutConflict));
     }
     app.global_shortcut()
         .on_shortcut(shortcut, move |app, shortcut, event| {
@@ -355,9 +379,11 @@ pub fn show(app: &tauri::AppHandle, toggle: bool) -> Result<(), AppError> {
     if !crate::window_frame::theme_is_ready(&window) {
         return Ok(());
     }
+    crate::tools::wake(app);
+    let passive = toggle && crate::tools::on_show(app);
     if toggle
         && window.is_visible().unwrap_or(false)
-        && window.is_focused().unwrap_or(false)
+        && (passive || window.is_focused().unwrap_or(false))
         && !app.state::<DesktopState>().protected.load(Ordering::SeqCst)
     {
         crate::hover_preview::hide(app, None, false)?;
@@ -369,6 +395,23 @@ pub fn show(app: &tauri::AppHandle, toggle: bool) -> Result<(), AppError> {
     } else {
         crate::window_activation::Activation::prepare().ok()
     };
+    if passive {
+        ensure_visible(&window)?;
+        let shown = window.clone();
+        return app
+            .run_on_main_thread(move || {
+                #[cfg(target_os = "linux")]
+                if let Ok(native) = shown.gtk_window() {
+                    use gtk::prelude::*;
+                    native.set_focus_on_map(false);
+                    let _ = show_without_focus(&shown);
+                    native.set_focus_on_map(true);
+                    return;
+                }
+                let _ = show_without_focus(&shown);
+            })
+            .map_err(|_| unavailable());
+    }
     // Monitor changes can make a previously valid position unreachable.
     ensure_visible(&window)?;
     window
@@ -544,6 +587,7 @@ pub(crate) fn show_from_tray(app: &tauri::AppHandle) {
                 }
             }
         }
+        let _ = crate::tools::on_show(&app);
         let _ = show(&app, false);
     });
 }
@@ -699,6 +743,7 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
             });
         }
         WindowEvent::Focused(true) => {
+            crate::tools::wake(app);
             let _ = app.emit_to("main", "history-changed", ());
         }
         WindowEvent::Focused(false) => {

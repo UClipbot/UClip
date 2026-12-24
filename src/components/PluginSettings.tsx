@@ -444,9 +444,11 @@ export default function PluginSettings({
           ? 'plugin_screen_capture_hint'
           : isTranslationPlugin(plugin)
             ? 'plugin_item_shortcut_translate_hint'
-            : isDirectCopyPlugin(plugin)
-              ? 'plugin_item_shortcut_copy_hint'
-              : '';
+            : plugin.bundled && id === 'app.uclip.ocr'
+              ? 'plugin_item_shortcut_ocr_hint'
+              : isDirectCopyPlugin(plugin)
+                ? 'plugin_item_shortcut_copy_hint'
+                : '';
     const key = item
       ? plugin.itemShortcut && formatKey(plugin.itemShortcut, primary)
       : globalKey && formatGlobalShortcut(globalKey, os);

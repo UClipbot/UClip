@@ -58,6 +58,7 @@ pub struct HistoryFilter {
 }
 
 struct HistoryWindowSpec<'a> {
+    options: crate::workflow::SearchOptions,
     versions: Option<&'a mut Vec<ClipVersion>>,
     ids: Option<Arc<HashSet<String>>>,
     marked_versions: Option<Arc<std::collections::HashMap<String, String>>>,
@@ -83,6 +84,7 @@ impl HistoryWindowSpec<'_> {
     fn from_query(query: HistoryQuery) -> Self {
         Self {
             versions: None,
+            options: Default::default(),
             ids: None,
             marked_versions: None,
             excluded: None,
@@ -105,6 +107,7 @@ impl HistoryWindowSpec<'_> {
     fn from_filter(filter: HistoryFilter, offset: u32, expected_revision: Option<String>) -> Self {
         Self {
             versions: None,
+            options: Default::default(),
             ids: filter.ids,
             marked_versions: filter.marked_versions,
             excluded: filter.excluded,
@@ -151,12 +154,13 @@ const MAX_FULL_HISTORY_RESPONSE_BYTES: i64 = 128 * 1024 * 1024;
 pub(crate) const MAX_LOCAL_HISTORY_BYTES: i64 = 128 * 1024 * 1024;
 
 /// Only Rust platform adapters construct capture payloads. There is no arbitrary-payload IPC.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ClipPayload {
     Text(String),
     Image {
         width: u32,
         height: u32,
+        #[serde(with = "serde_bytes")]
         rgba: Vec<u8>,
     },
     Files(Vec<String>),
@@ -370,7 +374,15 @@ impl Storage {
         payload: ClipPayload,
         source_app: Option<String>,
     ) -> Result<Option<String>, AppError> {
-        self.save_payload(payload, true, None, source_app)
+        self.capture_formatted(payload, source_app, Default::default())
+    }
+    pub(crate) fn capture_formatted(
+        &mut self,
+        payload: ClipPayload,
+        source_app: Option<String>,
+        formats: crate::workflow::Formats,
+    ) -> Result<Option<String>, AppError> {
+        self.save_payload(payload, true, None, source_app, formats)
             .map(|clip| clip.map(|clip| clip.id))
     }
     pub fn create_text(&mut self, text: String) -> Result<String, AppError> {
@@ -398,7 +410,7 @@ impl Storage {
         payload: ClipPayload,
         collection_id: Option<String>,
     ) -> Result<ClipVersion, AppError> {
-        self.save_payload(payload, false, collection_id, None)?
+        self.save_payload(payload, false, collection_id, None, Default::default())?
             .ok_or_else(|| AppError::new(ErrorCode::Excluded))
     }
     fn save_payload(
@@ -407,6 +419,7 @@ impl Storage {
         captured: bool,
         collection_id: Option<String>,
         source_app: Option<String>,
+        formats: crate::workflow::Formats,
     ) -> Result<Option<ClipVersion>, AppError> {
         if source_app.as_ref().is_some_and(|name| {
             name.trim().is_empty() || name.len() > 256 || name.chars().any(char::is_control)
@@ -494,6 +507,24 @@ impl Storage {
             params![id, kind_name(kind), text, width, height, count, fingerprint, now(), sequence, if captured {"capture"} else {"manual"}, collection_id, source_app, self.source_host],
             |row| row.get(0),
         )?;
+        if kind == ClipKind::Text {
+            if formats
+                .html
+                .as_ref()
+                .is_some_and(|s| s.len() > MAX_TEXT_BYTES)
+                || formats
+                    .rtf
+                    .as_ref()
+                    .is_some_and(|s| s.len() > MAX_TEXT_BYTES)
+            {
+                return Err(AppError::new(ErrorCode::LimitExceeded));
+            }
+            if formats.html.is_some() || formats.rtf.is_some() {
+                tx.execute("INSERT INTO clip_formats(id,html,rtf) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET html=excluded.html,rtf=excluded.rtf",params![id,formats.html,formats.rtf])?;
+            } else if !is_new {
+                tx.execute("DELETE FROM clip_formats WHERE id=?", [&id])?;
+            }
+        }
         if is_new {
             if let Some(key) = text_key {
                 capture::set_text_key(&tx, &id, &key)?;
@@ -665,17 +696,20 @@ impl Storage {
             trash,
             count,
             None,
+            Default::default(),
             on_first_page,
             is_current,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn search_history_excluding_on(
         connection: &rusqlite::Connection,
         query: HistoryQuery,
         trash: bool,
         count: Option<u32>,
         excluded: Option<Arc<HashSet<String>>>,
+        options: crate::workflow::SearchOptions,
         on_first_page: Option<impl FnOnce(HistoryPage)>,
         is_current: impl Fn() -> bool,
     ) -> Result<HistoryPage, AppError> {
@@ -687,6 +721,11 @@ impl Storage {
         let snapshot = connection.unchecked_transaction()?;
         let mut spec = HistoryWindowSpec::from_query(query);
         spec.excluded = excluded;
+        if !options.source.is_empty() {
+            spec.source = Some(options.source.clone())
+        }
+        spec.from_ms = options.since;
+        spec.options = options;
         Self::history_in_snapshot_on(
             &snapshot,
             spec,
@@ -778,8 +817,24 @@ impl Storage {
         } else {
             LOCAL_HISTORY_ORDER
         };
+        let opts = &spec.options;
         let matcher = (!spec.query.is_empty())
-            .then(|| pattern(&spec.query, !spec.regex))
+            .then(|| {
+                if opts.fuzzy && !spec.regex {
+                    if spec.query.chars().count() > 128 {
+                        return Err(AppError::new(ErrorCode::InvalidPattern));
+                    }
+                    let expression = spec
+                        .query
+                        .chars()
+                        .map(|c| regex::escape(&c.to_string()))
+                        .collect::<Vec<_>>()
+                        .join("(?s:.*?)");
+                    pattern(&expression, false)
+                } else {
+                    pattern(&spec.query, !spec.regex)
+                }
+            })
             .transpose()?;
         let source_matcher = spec
             .source
@@ -801,6 +856,21 @@ impl Storage {
         }
         let mut filter = String::from("deleted=?");
         let mut values = vec![Value::Integer(i64::from(trash))];
+        match opts.used.as_str() {
+            "used" => filter.push_str(" AND last_used_at IS NOT NULL"),
+            "pasted" => filter.push_str(" AND pasted_at>0"),
+            "" | "all" => (),
+            _ => return Err(AppError::new(ErrorCode::InvalidInput)),
+        }
+        if !opts.tag.is_empty() {
+            filter.push_str(" AND EXISTS(SELECT 1 FROM json_each(clips.labels,'$.tags') WHERE value=? COLLATE NOCASE)");
+            values.push(Value::Text(opts.tag.clone()));
+        }
+        match opts.kind.as_str() {
+            "links"=>filter.push_str(" AND kind='text' AND (ltrim(text) LIKE 'http://%' OR ltrim(text) LIKE 'https://%')"),
+            "text"|"image"|"files"=>{filter.push_str(" AND kind=?");values.push(Value::Text(opts.kind.clone()));}
+            ""|"all"=>(),_=>return Err(AppError::new(ErrorCode::InvalidInput))
+        }
         if let Some(pinned) = spec.pinned {
             filter.push_str(" AND pinned=?");
             values.push(Value::Integer(i64::from(pinned)));
@@ -902,8 +972,13 @@ impl Storage {
         } else {
             Cow::Borrowed("text")
         };
+        let recognized = if matcher.is_some() && spec.field.is_none() {
+            "(SELECT ocr FROM clip_formats WHERE id=clips.id)"
+        } else {
+            "NULL"
+        };
         let mut statement = connection.prepare(&format!(
-            "SELECT id,kind,{text_column},captured_at,last_used_at,width,height,file_count,revision,origin,pinned,collection,source_app,note,source_host
+            "SELECT id,kind,{text_column},captured_at,last_used_at,width,height,file_count,revision,origin,pinned,collection,source_app,note,source_host,labels,{recognized}
              FROM clips WHERE {filter} ORDER BY pinned DESC,{order} DESC,id {paging}"
         ))?;
         let mut rows = statement.query(params_from_iter(&values))?;
@@ -1008,7 +1083,21 @@ impl Storage {
                 !(matches_content
                     || searchable_note.is_some_and(|note| regex.is_match(note))
                     || (spec.field.is_none()
-                        && source_host.is_some_and(|host| regex.is_match(host))))
+                        && (source_host.is_some_and(|host| regex.is_match(host))
+                            || row
+                                .get_ref(16)
+                                .ok()
+                                .and_then(|r| r.as_str().ok())
+                                .is_some_and(|ocr| regex.is_match(ocr))
+                            || row
+                                .get_ref(15)
+                                .ok()
+                                .and_then(|r| r.as_str().ok())
+                                .and_then(|raw| crate::workflow::Labels::parse(Some(raw)).ok())
+                                .is_some_and(|labels| {
+                                    regex.is_match(&labels.title)
+                                        || labels.tags.iter().any(|tag| regex.is_match(tag))
+                                }))))
             }) {
                 continue;
             }
@@ -1077,7 +1166,10 @@ impl Storage {
                         preview
                     })
                     .map_or_else(|| (None, Vec::new()), |(text, ranges)| (Some(text), ranges));
+                let labels = crate::workflow::Labels::parse(row.get_ref(15)?.as_str().ok())?;
                 items.push(HistoryItem {
+                    custom_title: (!labels.title.is_empty()).then_some(labels.title),
+                    tags: (!labels.tags.is_empty()).then_some(labels.tags),
                     id: row.get(0)?,
                     kind,
                     manual: row.get::<_, String>(9)? == "manual",
@@ -2049,7 +2141,14 @@ impl Storage {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let revision = history_revision_number(&tx)?;
+        Self::promote_pasted_in(&tx, ids)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // The caller has already checked either selection limits or queue membership.
+    pub(crate) fn promote_pasted_in(tx: &Transaction<'_>, ids: &[String]) -> Result<(), AppError> {
+        let revision = history_revision_number(tx)?;
         let last_revision = revision
             .checked_add(ids.len() as i64)
             .ok_or_else(|| AppError::new(ErrorCode::LimitExceeded))?;
@@ -2087,7 +2186,6 @@ impl Storage {
             "UPDATE history_meta SET revision=?1 WHERE singleton=1",
             [last_revision],
         )?;
-        tx.commit()?;
         Ok(())
     }
 }
@@ -2429,6 +2527,7 @@ pub(crate) fn enforce_local_payload_budget(
             SELECT id FROM (
                 SELECT id, coalesce(sum(
                     length(CAST(text AS BLOB))+length(data)+coalesce((SELECT length(b.data) FROM clip_blobs b WHERE b.id=clips.id),0)
+                    +coalesce((SELECT f.bytes FROM clip_formats f WHERE f.id=clips.id),0)
                 ) OVER (
                     ORDER BY deleted DESC,sequence,id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
                 ),0) AS prior_bytes

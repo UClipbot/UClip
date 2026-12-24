@@ -46,7 +46,7 @@ fn targets() -> Result<Vec<String>, AppError> {
     })
 }
 
-pub fn read() -> Result<Option<ClipPayload>, AppError> {
+pub fn read() -> Result<Option<uclip_runtime::clipboard::Captured>, AppError> {
     let formats = targets()?;
     let buffer = |format: &str, limit: usize| {
         request(format, move |data| {
@@ -62,26 +62,48 @@ pub fn read() -> Result<Option<ClipPayload>, AppError> {
         return Ok(None);
     }
     let payload = linux_payload(&formats, buffer)?;
+    let rich = if matches!(payload, Some(ClipPayload::Text(_))) {
+        uclip_runtime::clipboard::rich_formats(&formats, buffer)
+    } else {
+        Default::default()
+    };
     if targets()? != formats {
         return Err(AppError::new(ErrorCode::Busy));
     }
-    Ok(payload)
+    Ok(payload.map(|payload| uclip_runtime::clipboard::Captured {
+        payload,
+        source_app: None,
+        formats: rich,
+    }))
 }
 
 // Without data control, GTK can still publish the user's explicit copy while
 // UClip owns keyboard focus. It cannot monitor selections from other windows.
 pub fn write(payload: ClipPayload, format: &str, marker: &[u8]) -> Result<(), AppError> {
-    publish(payload, format, marker, true)
+    publish(payload, format, marker, true, Default::default())
 }
 
 // GTK implements the X11 INCR handshake. A single ChangeProperty request
 // cannot hold a 16 MiB item's Base64 text on typical X servers.
-pub fn write_linux(
+pub fn write_rich(
     context: &uclip_runtime::clipboard::Context,
     payload: ClipPayload,
     format: &str,
     marker: &[u8],
+    rich: uclip_core::workflow::Formats,
 ) -> Result<(), AppError> {
+    if rich.html.is_some() || rich.rtf.is_some() {
+        if let uclip_runtime::clipboard::Context::Wayland(w) = context {
+            return w.write_rich(payload, format, marker, rich);
+        }
+        return publish(
+            payload,
+            format,
+            marker,
+            matches!(context, uclip_runtime::clipboard::Context::Foreground(_)),
+            rich,
+        );
+    }
     if let uclip_runtime::clipboard::Context::X11 {
         max_property_bytes, ..
     } = context
@@ -93,7 +115,7 @@ pub fn write_linux(
             ClipPayload::Files(_) => false,
         };
         if large {
-            return publish(payload, format, marker, false);
+            return publish(payload, format, marker, false, Default::default());
         }
     }
     uclip_runtime::clipboard::write(context, payload, format, marker)
@@ -104,8 +126,10 @@ fn publish(
     format: &str,
     marker: &[u8],
     require_focus: bool,
+    rich: uclip_core::workflow::Formats,
 ) -> Result<(), AppError> {
-    let data = uclip_runtime::clipboard_wayland::source_data(payload, format, marker)?;
+    let mut data = uclip_runtime::clipboard_wayland::source_data(payload, format, marker)?;
+    uclip_runtime::clipboard_wayland::add_formats(&mut data, rich);
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let (tx, rx) = mpsc::sync_channel(1);
     glib::MainContext::default().invoke(move || {

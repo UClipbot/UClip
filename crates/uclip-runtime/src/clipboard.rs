@@ -59,6 +59,7 @@ pub const CLI_MARKER: &str = "application/x-uclip-cli-transient";
 
 #[derive(Clone)]
 pub struct Captured {
+    pub formats: uclip_core::workflow::Formats,
     pub payload: ClipPayload,
     pub source_app: Option<String>,
 }
@@ -195,6 +196,67 @@ pub fn write(
     validate_write(&payload)?;
     context.write(payload, format, marker)
 }
+/// Optional representations are read from the same clipboard generation.
+pub fn rich_formats(
+    names: &[String],
+    read: impl Fn(&str, usize) -> Result<Vec<u8>, AppError>,
+) -> uclip_core::workflow::Formats {
+    let get = |types: &[&str]| {
+        names
+            .iter()
+            .find(|name| {
+                types.iter().any(|ty| {
+                    name.split(';')
+                        .next()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(ty))
+                })
+            })
+            .and_then(|name| read(name, uclip_core::MAX_TEXT_BYTES).ok())
+            .filter(|bytes| !bytes.is_empty() && bytes.len() <= uclip_core::MAX_TEXT_BYTES)
+    };
+    let html = get(&["text/html", "public.html", "HTML Format"])
+        .and_then(|v| String::from_utf8(v).ok())
+        .map(|s| {
+            let mut html = s.trim_end_matches('\0');
+            if html.starts_with("Version:") {
+                let field = |k: &str| {
+                    html.lines()
+                        .take(12)
+                        .find_map(|line| line.strip_prefix(k)?.trim().parse::<usize>().ok())
+                };
+                if let (Some(a), Some(b)) = (field("StartFragment:"), field("EndFragment:")) {
+                    html = html.get(a..b).unwrap_or("");
+                }
+            }
+            html.to_owned()
+        })
+        .filter(|s| !s.is_empty());
+    let rtf = get(&[
+        "text/rtf",
+        "application/rtf",
+        "public.rtf",
+        "Rich Text Format",
+    ])
+    .filter(|v| v.starts_with(b"{\\rtf"));
+    uclip_core::workflow::Formats { html, rtf }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn write_rich(
+    context: &Context,
+    payload: ClipPayload,
+    format: &str,
+    marker: &[u8],
+    rich: uclip_core::workflow::Formats,
+) -> Result<RichWrite, AppError> {
+    validate_write(&payload)?;
+    context.write_rich(payload, format, marker, rich)
+}
+#[cfg(target_os = "windows")]
+type RichWrite = ClipboardWrite;
+#[cfg(target_os = "macos")]
+type RichWrite = ();
+
 fn validate_write(payload: &ClipPayload) -> Result<(), AppError> {
     payload.validate()?;
     if let ClipPayload::Files(paths) = payload {
@@ -288,4 +350,59 @@ pub fn linux_payload(
         });
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_markers_override_other_formats_and_unreadable_flags_fail_closed() {
+        for name in [
+            "org.nspasteboard.ConcealedType",
+            "org.nspasteboard.TransientType",
+            "application/x-kde-passwordManagerHint",
+            "KeePassXC",
+            "ExcludeClipboardContentFromMonitorProcessing",
+        ] {
+            assert!(sensitive(
+                &["text/plain".into(), name.into()],
+                |_| unreachable!()
+            ));
+        }
+        for name in ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
+            let formats = [name.into()];
+            assert!(sensitive(&formats, |_| Err(error())));
+            assert!(sensitive(&formats, |_| Ok(vec![0; 4])));
+            assert!(!sensitive(&formats, |_| Ok(vec![1, 0, 0, 0])));
+        }
+    }
+
+    #[test]
+    fn html_uses_byte_offsets_and_invalid_fragments_do_not_discard_rtf() {
+        let fragment = "<b>中文</b>";
+        let header = |start: usize, end: usize| {
+            format!("Version:1.0\r\nStartFragment:{start:010}\r\nEndFragment:{end:010}\r\n")
+        };
+        let start = header(0, 0).len();
+        let rtf = br"{\rtf1 document}";
+        for offset in [0, 4] {
+            let rich = rich_formats(
+                &["HTML Format".into(), "Rich Text Format".into()],
+                |key, _| {
+                    if key == "HTML Format" {
+                        Ok(format!(
+                            "{}{fragment}\0",
+                            header(start + offset, start + fragment.len())
+                        )
+                        .into_bytes())
+                    } else {
+                        Ok(rtf.to_vec())
+                    }
+                },
+            );
+            assert_eq!(rich.rtf.as_deref(), Some(rtf.as_slice()));
+            assert_eq!(rich.html.as_deref(), (offset == 0).then_some(fragment));
+        }
+    }
 }

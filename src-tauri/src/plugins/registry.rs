@@ -12,6 +12,8 @@ use std::{
 };
 use uclip_core::KeyChord;
 
+const OCR_MANIFEST: &[u8] = include_bytes!("../../plugin-market/ocr.json");
+pub(super) const OCR_PLUGIN_ID: &str = "app.uclip.ocr";
 const CATALOG: &[u8] = include_bytes!("../../plugin-market/index.json");
 pub(crate) const TRANSLATE_PLUGIN_ID: &str = "app.uclip.translate";
 const MAX_STATE: usize = 16 * 1024 * 1024;
@@ -70,7 +72,8 @@ impl Manifest {
 pub(super) struct Package {
     pub manifest: Manifest,
     sha256: String,
-    wasm: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wasm: Option<String>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -98,8 +101,24 @@ impl Label {
 }
 
 impl Package {
+    // This built-in capability is shipped by the host. No imported or
+    // downloaded package can supply native code or choose a local command.
+    fn native_ocr() -> Result<Self, Error> {
+        Ok(Self {
+            manifest: serde_json::from_slice(OCR_MANIFEST).map_err(|_| Error::Invalid)?,
+            sha256: format!("{:x}", Sha256::digest(OCR_MANIFEST)),
+            wasm: None,
+        })
+    }
+
+    pub(super) fn is_native_ocr(&self) -> bool {
+        self.wasm.is_none() && self.manifest.id == OCR_PLUGIN_ID
+    }
+
     pub fn bytes(&self) -> Result<Vec<u8>, Error> {
-        let bytes = STANDARD.decode(&self.wasm).map_err(|_| Error::Invalid)?;
+        let bytes = STANDARD
+            .decode(self.wasm.as_ref().ok_or(Error::Invalid)?)
+            .map_err(|_| Error::Invalid)?;
         if bytes.len() > MAX_MODULE {
             return Err(Error::Limit);
         }
@@ -111,7 +130,13 @@ impl Package {
 
     pub(super) fn validate(&self) -> Result<(), Error> {
         self.manifest.validate()?;
-        self.bytes()?;
+        if self.is_native_ocr() {
+            if self.digest() != Self::native_ocr()?.digest() {
+                return Err(Error::Invalid);
+            }
+        } else {
+            self.bytes()?;
+        }
         Ok(())
     }
 
@@ -208,7 +233,14 @@ impl Installation {
     }
 
     fn install(package: Arc<Package>, bundled: bool) -> Result<Self, Error> {
-        engine::validate(&package.bytes()?)?;
+        if package.is_native_ocr() {
+            if !bundled {
+                return Err(Error::Restricted);
+            }
+            package.validate()?;
+        } else {
+            engine::validate(&package.bytes()?)?;
+        }
         Ok(Self {
             package,
             bundled,
@@ -338,7 +370,8 @@ impl Registry {
 
     pub fn open(dir: &Path) -> Result<Self, Error> {
         let path = dir.join("plugins.json");
-        let catalog: Catalog = serde_json::from_slice(CATALOG).map_err(|_| Error::Invalid)?;
+        let mut catalog: Catalog = serde_json::from_slice(CATALOG).map_err(|_| Error::Invalid)?;
+        catalog.packages.push(Package::native_ocr()?);
         if catalog.schema != 1 || catalog.packages.len() > MAX_PACKAGES {
             return Err(Error::Invalid);
         }
@@ -357,6 +390,14 @@ impl Registry {
         };
         if installed.len() > MAX_PACKAGES {
             return Err(Error::Limit);
+        }
+        // Native handlers only exist in the current build. An older grant must
+        // neither enable a changed handler nor prevent other plugins loading.
+        if installed.get(OCR_PLUGIN_ID).is_some_and(|entry| {
+            entry.package.is_native_ocr()
+                && entry.package.digest() != bundled[OCR_PLUGIN_ID].digest()
+        }) {
+            installed.remove(OCR_PLUGIN_ID);
         }
         for (id, entry) in &mut installed {
             entry.package.validate()?;
@@ -416,6 +457,9 @@ impl Registry {
 
     // Local imports never opt into a publisher's update stream, even on ID collisions.
     fn offer(&self, id: &str) -> Option<&market::Offer> {
+        if id == OCR_PLUGIN_ID {
+            return None;
+        }
         let offer = self.market.as_ref()?.offers.get(id)?;
         let installed = self.installed.get(id);
         if installed.is_some_and(|entry| !entry.bundled && entry.release.is_none()) {
@@ -592,6 +636,29 @@ mod tests {
 
     const ENCODER: &str = "app.uclip.clip-item-encode";
     const SCANNER: &str = "app.uclip.qr-scanner";
+
+    #[test]
+    fn changed_native_ocr_requires_a_new_grant_without_breaking_other_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::open(dir.path()).unwrap();
+        let ocr = registry.bundled[OCR_PLUGIN_ID].digest();
+        let scanner = registry.bundled[SCANNER].digest();
+        registry.change(SCANNER, &scanner, Change::Install).unwrap();
+        registry
+            .change(OCR_PLUGIN_ID, &ocr, Change::Install)
+            .unwrap();
+        let mut old = Package::native_ocr().unwrap();
+        old.manifest.version = "0.9.0".into();
+        registry.installed.get_mut(OCR_PLUGIN_ID).unwrap().package = Arc::new(old);
+        registry.persist().unwrap();
+        let mut registry = Registry::open(dir.path()).unwrap();
+        assert!(registry.entry(SCANNER, &scanner).unwrap().enabled);
+        assert!(!registry.allows_transform(OCR_PLUGIN_ID, &ocr, "recognize"));
+        registry
+            .change(OCR_PLUGIN_ID, &ocr, Change::Install)
+            .unwrap();
+        assert!(registry.allows_transform(OCR_PLUGIN_ID, &ocr, "recognize"));
+    }
 
     #[test]
     fn bundled_plugins_round_trip_in_host_after_restart() {

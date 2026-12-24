@@ -245,6 +245,7 @@ pub async fn history_query(
     webview: tauri::Webview,
     state: State<'_, AppState>,
     request: uclip_core::HistoryQuery,
+    options: Option<uclip_core::workflow::SearchOptions>,
     trash: Option<bool>,
     count: Option<u32>,
     search_sequence: Option<u64>,
@@ -295,16 +296,23 @@ pub async fn history_query(
                 let _ = channel.send(page);
             }
         });
-        core.search_history_excluding(request, trash, count, excluded, publish, move || {
-            latest.load(Ordering::Relaxed) == sequence
-        })
-        .await
-    } else if excluded.is_some() {
-        core.search_history_excluding(
+        core.search_with_options(
             request,
             trash,
             count,
             excluded,
+            options.unwrap_or_default(),
+            publish,
+            move || latest.load(Ordering::Relaxed) == sequence,
+        )
+        .await
+    } else if excluded.is_some() || options.is_some() {
+        core.search_with_options(
+            request,
+            trash,
+            count,
+            excluded,
+            options.unwrap_or_default(),
             None::<fn(uclip_core::HistoryPage)>,
             || true,
         )

@@ -42,6 +42,7 @@ struct Session {
     active: Arc<AtomicBool>,
     focused: bool,
     executing: bool,
+    returning: bool,
     published: bool,
 }
 
@@ -728,6 +729,7 @@ pub(crate) async fn activate(
         active: Arc::new(AtomicBool::new(true)),
         focused: false,
         executing: false,
+        returning: false,
         published: false,
     });
     // Notify the pre-warmed WebView before showing so ready items can paint on first frame.
@@ -925,6 +927,7 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
                 return;
             }
             WindowEvent::CloseRequested { api, .. } => api.prevent_close(),
+            WindowEvent::Focused(false) if session.returning => return,
             WindowEvent::Focused(false) if session.focused && !session.view.feedback_only => {}
             WindowEvent::Destroyed => {}
             _ => return,
@@ -1063,7 +1066,9 @@ pub async fn select_quick_paste(
     slot: usize,
     search: Option<u32>,
     paste: Option<bool>,
+    continuous: Option<bool>,
 ) -> Result<CopyResult, AppError> {
+    let continuous = continuous.unwrap_or(false);
     let app = window.app_handle();
     let clipboard = app
         .state::<AppState>()
@@ -1089,13 +1094,87 @@ pub async fn select_quick_paste(
         } else {
             None
         };
+        if continuous && (search.is_some() || target.is_none()) {
+            return Err(target_lost());
+        }
         session.executing = true;
+        session.returning = continuous;
         (id, revision, target, session.active.clone())
     };
     let result = clipboard
         .quick_paste(id, revision, target, active.clone())
         .await;
     let _transition = TRANSITION.lock().await;
+    if continuous
+        && active.load(Ordering::Acquire)
+        && result
+            .as_ref()
+            .is_ok_and(|r| r.paste_requested && r.warning.is_none())
+    {
+        // Give the receiver time to request the clipboard before the next publication.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let resumed = async {
+            let original = target.ok_or_else(target_lost)?;
+            let receiver = clipboard.clone();
+            let next = tauri::async_runtime::spawn_blocking(move || receiver.rearm(original))
+                .await
+                .map_err(|_| unavailable())?
+                .ok_or_else(target_lost)?;
+            if !active.load(Ordering::Acquire) {
+                return Err(target_lost());
+            }
+            // Wayland and the Windows foreground fallback hide the panel to
+            // release focus. Map it again only after confirming the receiver.
+            if !window.is_visible().map_err(|_| target_lost())? {
+                window.show().map_err(|_| target_lost())?;
+            }
+            // On X11, use one activation request:
+            // GTK present() can otherwise race the foreground check during the
+            // brief interval in which the WM clears _NET_ACTIVE_WINDOW.
+            #[cfg(target_os = "linux")]
+            if desktop::wayland() {
+                window.set_focus().map_err(|_| target_lost())?;
+            } else {
+                crate::window_activation::Activation::prepare()?.request(&window)?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            window.set_focus().map_err(|_| target_lost())?;
+            // A WebView focus event can arrive before the window manager
+            // reports this panel as active. Do not dequeue another item yet.
+            for _ in 0..60 {
+                if window.is_focused().unwrap_or(false) && clipboard.paste_window_ready() {
+                    let state = app.state::<QuickPasteState>();
+                    let mut guard = state.session.lock().map_err(|_| unavailable())?;
+                    let session = guard
+                        .as_mut()
+                        .filter(|s| s.view.token == token && s.active.load(Ordering::Acquire))
+                        .ok_or_else(target_lost)?;
+                    // mark_used increments exactly once. Never silently adopt an edit.
+                    let row = session.slots.get_mut(slot).ok_or_else(target_lost)?;
+                    row.revision = row
+                        .revision
+                        .parse::<i64>()
+                        .ok()
+                        .and_then(|r| r.checked_add(1))
+                        .ok_or_else(target_lost)?
+                        .to_string();
+                    session.target = Some(next);
+                    session.executing = false;
+                    session.returning = false;
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(target_lost())
+        }
+        .await;
+        if let Err(error) = resumed {
+            close_locked(app, &token)?;
+            report(app, &error);
+            return Err(error);
+        }
+        return result;
+    }
     let unfocused = !active.load(Ordering::Acquire) || !window.is_focused().unwrap_or(false);
     let copied_with_warning = result
         .as_ref()
@@ -1103,6 +1182,9 @@ pub async fn select_quick_paste(
         .filter(|result| result.copied)
         .and_then(|result| result.warning.as_ref());
     let feedback_only = unfocused && copied_with_warning.is_some();
+    if continuous && unfocused && active.load(Ordering::Acquire) {
+        report(app, &target_lost());
+    }
     if !feedback_only
         && (unfocused
             || result
@@ -1119,6 +1201,7 @@ pub async fn select_quick_paste(
             return result;
         };
         session.executing = false;
+        session.returning = false;
         session.published = result.is_ok();
         session.view.result = result.as_ref().ok().cloned();
         session.view.error = result.as_ref().err().cloned();
@@ -1581,6 +1664,7 @@ mod tests {
             active: Arc::new(AtomicBool::new(true)),
             focused: true,
             executing: false,
+            returning: false,
             published: false,
         }
     }

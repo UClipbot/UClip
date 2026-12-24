@@ -512,6 +512,15 @@ impl CoreService {
     ) -> Result<oneshot::Receiver<Result<Option<String>, AppError>>, AppError> {
         self.submit_operation(move |s| s.capture_with_source(payload, source_app))
     }
+    pub fn submit_formatted(
+        &self,
+        payload: crate::ClipPayload,
+        source: Option<String>,
+        formats: crate::workflow::Formats,
+    ) -> Result<oneshot::Receiver<Result<Option<String>, AppError>>, AppError> {
+        self.submit_operation(move |s| s.capture_formatted(payload, source, formats))
+    }
+
     pub async fn history(
         &self,
         request: crate::HistoryQuery,
@@ -603,6 +612,29 @@ impl CoreService {
         on_first_page: Option<impl FnOnce(crate::HistoryPage) + Send + 'static>,
         is_current: impl Fn() -> bool + Send + 'static,
     ) -> Result<crate::HistoryPage, AppError> {
+        self.search_with_options(
+            request,
+            trash,
+            count,
+            excluded,
+            Default::default(),
+            on_first_page,
+            is_current,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_with_options(
+        &self,
+        request: crate::HistoryQuery,
+        trash: bool,
+        count: Option<u32>,
+        excluded: Option<Arc<std::collections::HashSet<String>>>,
+        options: crate::workflow::SearchOptions,
+        on_first_page: Option<impl FnOnce(crate::HistoryPage) + Send + 'static>,
+        is_current: impl Fn() -> bool + Send + 'static,
+    ) -> Result<crate::HistoryPage, AppError> {
         self.history_read_only(move |conn| {
             Storage::search_history_excluding_on(
                 conn,
@@ -610,6 +642,7 @@ impl CoreService {
                 trash,
                 count,
                 excluded,
+                options,
                 on_first_page,
                 is_current,
             )

@@ -7,6 +7,7 @@ import tkinter as tk
 def run(invoke, invoke_current, execute, click, wait, switch, close_settings, capture):
     encoder = 'app.uclip.clip-item-encode'
     scanner = 'app.uclip.qr-scanner'
+    ocr = 'app.uclip.ocr'
     text = 'UClip · 选中的文本\nhttps://example.org/qr'
 
     def call(command, **args):
@@ -63,8 +64,18 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     def row_count():
         return execute('''return document.querySelectorAll('[data-testid^="plugin-card-"]').length''')
     initial = row_count()
-    assert initial >= 23
+    assert initial >= 24
     assert execute('''return document.querySelectorAll('[data-testid^="plugin-icon-"]').length''') == initial
+    assert info(ocr)['bundled'] and not info(ocr)['installed']
+    filter_market('OCR')
+    click(button(f'plugin-install-{ocr}'))
+    wait(lambda: info(ocr)['enabled'], 'install offline OCR')
+    assert not info(ocr)['screenAvailable']
+    assert not execute('return !!document.querySelector(arguments[0])', [f'[data-testid="plugin-screen-shortcut-{ocr}"]'])
+    click(button(f'plugin-uninstall-{ocr}'))
+    click(button(f'plugin-confirm-uninstall-{ocr}'))
+    wait(lambda: not info(ocr)['installed'], 'uninstall offline OCR')
+    print('PASS optional offline OCR in marketplace, selected image only')
     filter_market('app.uclip.qr-scanner')
     wait(lambda: row_count() == 1, 'market search by id')
     click(button(f'plugin-expand-{scanner}'))

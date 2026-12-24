@@ -2,6 +2,7 @@
 mod copied;
 mod engine;
 mod market;
+mod ocr;
 mod registry;
 mod screen;
 pub(crate) mod shortcuts;
@@ -77,6 +78,8 @@ pub(crate) enum PluginError {
     Limit,
     Failed,
     NoCode,
+    NoText,
+    OcrUnavailable,
     Multiple,
     Screen,
     Clipboard,
@@ -629,7 +632,7 @@ pub(crate) async fn run_plugin(
         .ok_or(Error::Invalid)?;
     let output_kind = action.output;
     let input_kind = action_input_kind(meta, action);
-    let input = if let Some(clip) = clip {
+    let input = if let Some(clip) = clip.clone() {
         let core = state.core.as_ref().map_err(|_| Error::Storage)?.clone();
         read_clip_input(core, input_kind, clip).await?
     } else {
@@ -642,8 +645,24 @@ pub(crate) async fn run_plugin(
     if !host.snapshot()?.entry(&id, &digest)?.enabled {
         return Err(Error::Disabled);
     }
-    let (cached_output, result_kind, value) =
-        worker(move || execute_package(&package, index, input, output_kind)).await?;
+    let (cached_output, result_kind, value) = if package.is_native_ocr() {
+        let text = ocr::extract(
+            &host,
+            state.core.as_ref().map_err(|_| Error::Storage)?,
+            clip.ok_or(Error::Restricted)?,
+            &digest,
+            input,
+        )
+        .await?;
+        let _ = app.emit_to("main", "history-changed", ());
+        (
+            Content::Pending(ExecutionOutput::Text(text)),
+            ResultKind::Text,
+            String::new(),
+        )
+    } else {
+        worker(move || execute_package(&package, index, input, output_kind)).await?
+    };
     let token = Uuid::new_v4().to_string();
     host.remember(
         Cached {

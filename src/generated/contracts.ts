@@ -113,7 +113,7 @@ shortTextFilter: ShortTextFilter | null, excludePattern: string, maxItems: numbe
 
 export type HistoryQuery = { query: string, regex: boolean, kind: ClipKind | null, pinnedOnly: boolean, collectionId: string | null, offset: number, expectedRevision: string | null, };
 
-export type HistoryItem = { sourceHost: string | null, manual: boolean, sourceApp: string | null, note: string | null, pinned: boolean, collectionId: string | null, id: string, kind: ClipKind, preview: string, capturedAt: string, lastUsedAt: string | null, width: number | null, height: number | null, fileCount: number, revision: string,
+export type HistoryItem = { customTitle?: string | null, tags?: Array<string>, sourceHost: string | null, manual: boolean, sourceApp: string | null, note: string | null, pinned: boolean, collectionId: string | null, id: string, kind: ClipKind, preview: string, capturedAt: string, lastUsedAt: string | null, width: number | null, height: number | null, fileCount: number, revision: string,
 /**
  * Context around a search match in the content or note.
  */

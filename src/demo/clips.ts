@@ -6,6 +6,8 @@ export type View = 'all' | 'pinned' | 'trash' | Collection;
 export interface Clip {
   native?: boolean;
   revision?: string;
+  customTitle?: string;
+  tags?: string[];
   savedAt?: string;
   matchPreview?: string;
   matchRanges?: [number, number][];

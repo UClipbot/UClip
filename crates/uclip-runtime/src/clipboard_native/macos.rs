@@ -69,11 +69,29 @@ impl Context {
             Ok(None)
         })
     }
+    pub fn rich(&self) -> uclip_core::workflow::Formats {
+        autoreleasepool(|_| {
+            let board = NSPasteboard::generalPasteboard();
+            crate::clipboard::rich_formats(
+                &["public.html".into(), "public.rtf".into()],
+                |name, size| buffer(&board, name, size),
+            )
+        })
+    }
     pub fn write(
         &self,
         payload: ClipPayload,
         marker_format: &str,
         marker: &[u8],
+    ) -> Result<(), AppError> {
+        self.write_rich(payload, marker_format, marker, Default::default())
+    }
+    pub fn write_rich(
+        &self,
+        payload: ClipPayload,
+        marker_format: &str,
+        marker: &[u8],
+        rich: uclip_core::workflow::Formats,
     ) -> Result<(), AppError> {
         autoreleasepool(|_| {
             let representations = match payload {
@@ -96,6 +114,18 @@ impl Context {
             let mut items = Vec::with_capacity(representations.len());
             for (name, bytes) in representations {
                 let item = NSPasteboardItem::new();
+                for (key, value) in [
+                    ("public.html", rich.html.as_ref().map(|s| s.as_bytes())),
+                    ("public.rtf", rich.rtf.as_deref()),
+                ] {
+                    if let Some(data) = value {
+                        if !item
+                            .setData_forType(&NSData::with_bytes(data), &NSString::from_str(key))
+                        {
+                            return Err(error());
+                        }
+                    }
+                }
                 if !item.setData_forType(&NSData::with_bytes(&bytes), &NSString::from_str(name))
                     || !item.setData_forType(
                         &NSData::with_bytes(marker),

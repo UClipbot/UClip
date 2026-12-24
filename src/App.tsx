@@ -121,6 +121,8 @@ import { HistoryDisplaySettings } from './components/HistoryDisplaySettings';
 import { HoverPluginButtons } from './components/HoverPluginButtons';
 import { Highlighted } from './components/Highlighted';
 import { HistoryViewport } from './components/HistoryViewport';
+import { useHistoryTools } from './platform/historyTools';
+import { HistoryTools } from './components/HistoryTools';
 import { HoverPreview } from './components/HoverPreview';
 import {
   DEFAULT_KEYS,
@@ -202,7 +204,13 @@ const viewTitles: Record<View, string> = {
   trash: 'trash',
   ...collectionNames,
 };
-export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
+export function App({
+  historyKeymap,
+  shortcutFeedback,
+}: {
+  historyKeymap?: HistoryKeymap;
+  shortcutFeedback?: { copied: boolean };
+}) {
   const appearance = useAppearance();
   const [clips, setClips] = useState<Clip[]>(() => initialClips.map((clip) => ({ ...clip })));
   const [historyView, setView] = useState<AppView>('all');
@@ -211,8 +219,6 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const [searchOverride, setSearchOverride] = useState<boolean | null>(null);
   const prevShowSearchDefault = useRef(appearance.showSearchByDefault);
   const searchVisible = searchOverride ?? appearance.showSearchByDefault;
-  const filtersActive = historyView !== 'all' || historyType !== 'all';
-  const searchToggleLabel = t(filtersActive ? 'toggle_search_filtered' : 'toggle_search');
   const [historyRegex, setRegex] = useState(false);
   const [oldest, setOldest] = useState(false);
   const [grid, setGrid] = useState(false);
@@ -286,6 +292,15 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const [trashPurge, setTrashPurge] = useState<PurgeTrash | null>(null);
   const [trashPurgeError, setTrashPurgeError] = useState('');
   const [toast, setToast] = useState<Toast | null>(null);
+  useEffect(() => {
+    if (shortcutFeedback) {
+      setToast({
+        message: shortcutFeedback.copied
+          ? t('ht_copied')
+          : safeError({ code: 'target_lost' }).message,
+      });
+    }
+  }, [shortcutFeedback]);
   const [remoteFileBusy, setRemoteFileBusy] = useState(false);
   const remoteFileBusyRef = useRef(remoteFileBusy);
   remoteFileBusyRef.current = remoteFileBusy;
@@ -374,10 +389,26 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       }),
     [rowPreferences.display.hoverPlugins, pluginsState.plugins],
   );
+  const tools = useHistoryTools(
+    appearance.native && !settingsWindow,
+    os === 'windows',
+    query,
+    regex,
+    (q, r) => {
+      setQuery(q);
+      setRegex(r);
+      setSearchOverride(true);
+    },
+    () => desktop.openSettings(),
+    (message) => setToast({ message }),
+  );
+  const filtersActive = tools.filtered || historyView !== 'all' || historyType !== 'all';
+  const searchToggleLabel = t(filtersActive ? 'toggle_search_filtered' : 'toggle_search');
   const desktop = useDesktop(
     appearance.native,
     !!(
       modal ||
+      tools.panel ||
       menu ||
       detailTabActive ||
       remoteFileBusy ||
@@ -465,12 +496,14 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const canExclude =
     !aiTrashActive &&
     (!!aiSearch ||
+      tools.filtered ||
       !!query.trim() ||
       type !== 'all' ||
       view === 'pinned' ||
       view.startsWith('collection:'));
   const localScope = JSON.stringify([
     'local',
+    tools.options,
     searchVisible ? searchQuery : '',
     historyRegex,
     historyType,
@@ -500,6 +533,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     settingsWindow,
     aiSearch,
     mask,
+    aiSearch ? undefined : tools.options,
   );
   const metadata = useRowMetadata(live.visibleRows, rowPreferences.display);
   const wayland = os === 'linux' && appearance.snapshot?.platform.sessionHint === 'wayland';
@@ -1892,6 +1926,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     }
   }
   function clearFilters() {
+    void tools.run('reset');
     setView('all');
     setType('all');
     setQuery('');
@@ -2099,7 +2134,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   }, [searchVisible, settingsWindow, desktopReady, viMode]);
   const [pendingQuick, setPendingQuick] = useState<QuickPasteOpen | null>(null);
   const onQuickRequest = useEffectEvent((request: QuickPasteOpen) => {
-    if (modalRef.current || batchLock.current) {
+    if (modalRef.current || tools.panel || batchLock.current) {
       setToast({ message: t('quick_paste_unavailable') });
       return;
     }
@@ -2417,7 +2452,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   });
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (settingsWindow || event.defaultPrevented || menu) return;
+      if (settingsWindow || tools.panel || event.defaultPrevented || menu) return;
       if (event.isComposing || event.keyCode === 229 || event.key === 'Process') {
         clearViPrefix();
         return;
@@ -2662,6 +2697,25 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
         });
         return;
       }
+      if (
+        appearance.native &&
+        event.shiftKey &&
+        event.key === 'Enter' &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.metaKey &&
+        view !== 'trash' &&
+        selectedClips.length <= 1
+      ) {
+        const clip =
+          focusedPosition === undefined ? selected : itemsByPosition.get(focusedPosition);
+        if (clip && !clip.deleted && (clip.type === 'text' || clip.type === 'link')) {
+          event.preventDefault();
+          if (!event.repeat && ready && !pendingTargetRef.current)
+            void tools.run('plain', undefined, clip);
+          return;
+        }
+      }
       if (isHistoryAction('copy')) {
         clearViPrefix();
         event.preventDefault();
@@ -2733,6 +2787,23 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
           });
           return;
         }
+      }
+      if (
+        !viMode &&
+        appearance.native &&
+        inList &&
+        !aiSearch &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.defaultPrevented &&
+        event.key.length === 1 &&
+        event.key.trim()
+      ) {
+        event.preventDefault();
+        openOrFocusSearch();
+        setQuery((q) => (searchVisible ? q : '') + event.key);
+        return;
       }
       if (!viMode) return;
       if (
@@ -2983,6 +3054,20 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
       >
         .*
       </button>
+      {appearance.native && !settingsWindow && (
+        <button
+          type="button"
+          className={`ht-search-filter-btn ${tools.filtered ? 'is-active' : ''}`}
+          data-testid="search-filters-button"
+          aria-label={t('history_tools_search_filters')}
+          title={t('history_tools_search_filters')}
+          aria-pressed={tools.filtered}
+          onClick={() => tools.open('search')}
+        >
+          <Icon name="sort" size={13} />
+          <span>{t('history_tools_filters_short')}</span>
+        </button>
+      )}
     </div>
   );
 
@@ -2994,7 +3079,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
 
   // With custom decorations the toolbar lives outside the main content.
   const contentGuard = {
-    inert: modal || settingsWindow ? true : undefined,
+    inert: modal || tools.panel || settingsWindow ? true : undefined,
   };
   const toolbar = (
     <header
@@ -3571,6 +3656,17 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                     <button
                       className="row-main"
                       data-row-main
+                      draggable={
+                        appearance.native &&
+                        !clip.deleted &&
+                        (clip.type === 'text' || clip.type === 'link')
+                      }
+                      onMouseDownCapture={(e) => tools.prepareDrag(e, clip)}
+                      onMouseMove={(e) => tools.moveDrag(e, clip)}
+                      onPointerCancel={tools.clearDrag}
+                      onMouseUpCapture={tools.clearDrag}
+                      onDragStart={(e) => tools.drag(e, clip)}
+                      onDragEnd={tools.clearDrag}
                       aria-pressed={selectedIds.has(clip.id)}
                       aria-keyshortcuts={
                         !clip.deleted && index < 9 ? `Shift+${index + 1}` : undefined
@@ -3645,6 +3741,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                           (clip.image ? (
                             <img
                               className="row-thumbnail"
+                              draggable={false}
                               src={clip.image}
                               width={54}
                               height={38}
@@ -3660,22 +3757,34 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                               <Icon name="image" size={18} />
                             </span>
                           ))}
-                        <span
-                          className={`clip-excerpt ${clip.matchPreview ? 'clip-excerpt--matched' : ''} ${clip.language ? 'clip-excerpt--code' : ''} ${clip.type === 'link' ? 'clip-excerpt--link' : ''}`}
-                        >
-                          {clip.matchPreview ? (
-                            <Highlighted text={clip.matchPreview} ranges={clip.matchRanges} />
-                          ) : clip.type === 'image' ? (
-                            clip.size || clip.title || t('image')
-                          ) : appearance.native ? (
-                            <Highlighted
-                              text={clip.type === 'file' ? clip.title : clip.content}
-                              ranges={clip.matchRanges}
-                            />
-                          ) : clip.type === 'file' ? (
-                            clip.title
-                          ) : (
-                            clip.content.replace(/\n\s*\n/g, '\n')
+                        <span className="row-body-stack">
+                          {clip.customTitle && (
+                            <span className="clip-custom-title" title={clip.customTitle}>
+                              {clip.customTitle}
+                            </span>
+                          )}
+                          <span
+                            className={`clip-excerpt ${clip.matchPreview ? 'clip-excerpt--matched' : ''} ${clip.language ? 'clip-excerpt--code' : ''} ${clip.type === 'link' ? 'clip-excerpt--link' : ''}`}
+                          >
+                            {clip.matchPreview ? (
+                              <Highlighted text={clip.matchPreview} ranges={clip.matchRanges} />
+                            ) : clip.type === 'image' ? (
+                              clip.size || clip.title || t('image')
+                            ) : appearance.native ? (
+                              <Highlighted
+                                text={clip.type === 'file' ? clip.title : clip.content}
+                                ranges={clip.matchRanges}
+                              />
+                            ) : clip.type === 'file' ? (
+                              clip.title
+                            ) : (
+                              clip.content.replace(/\n\s*\n/g, '\n')
+                            )}
+                          </span>
+                          {clip.tags && clip.tags.length > 0 && (
+                            <span className="clip-tags" title={clip.tags.join(' · ')}>
+                              {clip.tags.join(' · ')}
+                            </span>
                           )}
                         </span>
                       </span>
@@ -3793,13 +3902,13 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                 <div className="empty-state">
                   <Icon name={view === 'trash' ? 'trash' : 'search'} size={26} />
                   <strong>
-                    {view === 'trash' && !query && type === 'all'
+                    {view === 'trash' && !query && type === 'all' && !tools.filtered
                       ? t('trash_is_empty')
-                      : aiSearch || query || type !== 'all'
+                      : aiSearch || query || type !== 'all' || tools.filtered
                         ? t('no_matching_records')
                         : t('no_history_yet')}
                   </strong>
-                  {(query || view !== 'all' || type !== 'all') && (
+                  {(query || view !== 'all' || type !== 'all' || tools.filtered) && (
                     <button className="text-button" onClick={clearFilters}>
                       {t('clear_filters')}
                     </button>
@@ -4291,6 +4400,35 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                     </button>
                   </>
                 )}
+                {appearance.native && !settingsWindow && !menuClip.deleted && (
+                  <>
+                    <button
+                      role="menuitem"
+                      hidden={selectedClips.length > 1}
+                      data-testid="clip-tools"
+                      disabled={!ready || live.mutating}
+                      onClick={() => {
+                        setMenu(null);
+                        tools.open('item', menuClip);
+                      }}
+                    >
+                      <Icon name="edit" size={15} />
+                      {t('clip_tools')}
+                    </button>
+                    <button
+                      role="menuitem"
+                      data-testid="add-to-queue"
+                      disabled={!ready || live.mutating}
+                      onClick={() => {
+                        setMenu(null);
+                        tools.add(selectedIds.has(menuClip.id) ? selectedClips : [menuClip]);
+                      }}
+                    >
+                      <Icon name="plus" size={15} />
+                      {t('add_to_paste_queue')}
+                    </button>
+                  </>
+                )}
               </ClipMenuActions>
               {appearance.native && menuClip.deleted && (
                 <button
@@ -4333,6 +4471,32 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                     {t('new_collection')}
                   </button>
                   {currentCollection && collectionActions(currentCollection, true)}
+                </>
+              )}
+              {appearance.native && !settingsWindow && (
+                <>
+                  <button
+                    role="menuitem"
+                    data-testid="history-tools"
+                    onClick={() => {
+                      setMenu(null);
+                      tools.open('search');
+                    }}
+                  >
+                    <Icon name="history" size={15} />
+                    {t('history_tools')}
+                  </button>
+                  <button
+                    role="menuitem"
+                    data-testid="paste-queue"
+                    onClick={() => {
+                      setMenu(null);
+                      tools.open('queue');
+                    }}
+                  >
+                    <Icon name="list" size={15} />
+                    {t('paste_queue_count_0', { 0: tools.queue.length })}
+                  </button>
                 </>
               )}
               {appearance.native && view === 'pinned' && (
@@ -5541,6 +5705,7 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
           onClose={closeModal}
         />
       )}
+      {appearance.native && !settingsWindow && tools.panel && <HistoryTools tools={tools} />}
     </>
   );
 }

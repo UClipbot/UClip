@@ -241,6 +241,23 @@ impl PasteService {
         None
     }
 
+    /// Reacquire only the original receiver after a Quick Paste dispatch.
+    pub fn rearm(&self, original: InvocationTarget) -> Option<InvocationTarget> {
+        #[cfg(target_os = "linux")]
+        if let LinuxTarget::Wayland(id) = original.window {
+            self.wayland.as_ref()?.rearm(id)?;
+            return Some(original);
+        }
+        let now = self.invocation_target()?;
+        #[cfg(target_os = "linux")]
+        if let (LinuxTarget::X11((a, p, _)), LinuxTarget::X11((b, q, _))) =
+            (original.window, now.window)
+        {
+            return (a == b && p == q).then_some(now);
+        }
+        (original == now).then_some(now)
+    }
+
     pub fn prepare_invocation(
         &self,
         original: InvocationTarget,

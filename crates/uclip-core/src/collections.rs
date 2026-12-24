@@ -285,13 +285,18 @@ impl Storage {
                 }
                 let id = uuid::Uuid::new_v4().to_string();
                 let previous_bytes = history_payload_bytes(&tx)?;
-                tx.execute("INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,origin,pinned,deleted,collection,captured_at,last_used_at,sequence,revision,note,source_host)
-                    SELECT ?1,kind,text,X'',width,height,file_count,fingerprint,'manual',0,0,?2,?3,NULL,(SELECT revision+1 FROM history_meta WHERE singleton=1),0,note,source_host FROM clips WHERE id=?4", params![id,request.collection_id,now(),request.id])?;
+                tx.execute("INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,origin,pinned,deleted,collection,captured_at,last_used_at,sequence,revision,note,source_host,labels)
+                    SELECT ?1,kind,text,X'',width,height,file_count,fingerprint,'manual',0,0,?2,?3,NULL,(SELECT revision+1 FROM history_meta WHERE singleton=1),0,note,source_host,labels FROM clips WHERE id=?4", params![id,request.collection_id,now(),request.id])?;
                 tx.execute(
                     "INSERT INTO clip_blobs(id,data)
                      SELECT ?1,coalesce((SELECT b.data FROM clip_blobs b WHERE b.id=c.id),c.data)
                      FROM clips c
                      WHERE c.id=?2 AND length(coalesce((SELECT b.data FROM clip_blobs b WHERE b.id=c.id),c.data))>0",
+                    params![id, request.id],
+                )?;
+                tx.execute(
+                    "INSERT INTO clip_formats(id,html,rtf,ocr)
+                     SELECT ?1,html,rtf,ocr FROM clip_formats WHERE id=?2",
                     params![id, request.id],
                 )?;
                 crate::replica::copy_file_reference(&tx, &request.id, &id)?;

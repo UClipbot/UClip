@@ -734,7 +734,13 @@ function Capabilities({
         <span className="pm-permission-icon" aria-hidden="true">
           <Icon name="shield" size={14} />
         </span>
-        <span>{t(translate ? 'plugin_permission_translate' : pluginPermissionKey(manifest))}</span>
+        <span>
+          {t(
+            translate
+              ? 'plugin_permission_translate'
+              : pluginPermissionKey(manifest, plugin.bundled),
+          )}
+        </span>
       </div>
       <div className="pm-actions-section">
         <span className="pm-section-label">
@@ -746,7 +752,7 @@ function Capabilities({
               <span>{pluginActionLabel(plugin, action, getLocale())}</span>
               {!translate && (
                 <span className="pm-action-io">
-                  {t(pluginActionDescriptionKey(manifest, action))}
+                  {t(pluginActionDescriptionKey(manifest, action, plugin.bundled))}
                 </span>
               )}
             </span>

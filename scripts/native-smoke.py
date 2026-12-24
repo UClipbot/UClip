@@ -46,6 +46,7 @@ def main():
     parser.add_argument('--plugins-only', action='store_true', help='Offline plugins, shortcuts and isolated screen scan.')
     parser.add_argument('--translation-only', action='store_true', help='Selection, item and plugin actions with a local model fixture.')
     parser.add_argument('--ai-only', action='store_true', help='AI tools with an isolated local model fixture.')
+    parser.add_argument('--workflow-only', action='store_true', help='First-run guide, history tools and paste queue.')
     parser.add_argument('--quick-paste-only', action='store_true', help='Quick Paste panel, bindings and real X11 paste.')
     parser.add_argument('--multiselect-only', action='store_true', help='Multi-selection native copy, deletion and undo.')
     parser.add_argument('--filters-only', action='store_true', help='Filter popup focus, keyboard selection and external blur auto-hide.')
@@ -71,6 +72,8 @@ def main():
         parser.error('Run the plugin checks through scripts/isolated-copy-paste.py --plugins-only.')
     if args.translation_only and os.environ.get('UCLIP_FIXTURE_DISPLAY') != '1':
         parser.error('Run the translation checks through scripts/isolated-copy-paste.py --translation-only.')
+    if args.workflow_only and os.environ.get('UCLIP_FIXTURE_DISPLAY') != '1':
+        parser.error('Run the workflow checks through scripts/isolated-copy-paste.py --workflow-only.')
     if args.ai_only and os.environ.get('UCLIP_FIXTURE_DISPLAY') != '1':
         parser.error('Run the AI checks through scripts/isolated-copy-paste.py --ai-only.')
     if args.vi_mode_only and os.environ.get('UCLIP_FIXTURE_DISPLAY') != '1':
@@ -109,6 +112,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix='uclip-native-') as directory:
         env = os.environ.copy()
         # Existing fixtures address Chinese labels explicitly; do not depend on host language.
+        if args.workflow_only:
+            env.pop('UCLIP_SKIP_WELCOME', None)
+        else:
+            env['UCLIP_SKIP_WELCOME'] = '1'
         env['LANGUAGE'] = 'zh_CN:zh'
         env['LC_ALL'] = 'zh_CN.UTF-8'
         if args.ai_only:
@@ -263,6 +270,10 @@ def main():
                     run(invoke, wait_for, env, directory, args.wayland_clipboard, args.wayland_cli)
                     from wayland_native_check import paste
                     paste(invoke, invoke_current, switch_window, wait_for, env, args.wayland_clipboard, binary)
+                    return
+                if args.workflow_only:
+                    from workflow_native_check import run
+                    run(invoke, execute, click, wait_for)
                     return
                 if args.plugins_only:
                     from plugin_native_check import run

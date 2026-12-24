@@ -99,6 +99,7 @@ To skip short copies, enable **Filter short text** in **Settings → Capture** a
 | Action | Default Shortcut |
 | --- | --- |
 | Paste selected record (falls back to copy) | <kbd>Enter</kbd> |
+| Paste a text record as plain text | <kbd>Shift</kbd>+<kbd>Enter</kbd> |
 | Copy selected records | <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>⌘</kbd>+<kbd>C</kbd> |
 | View full content | <kbd>Space</kbd> |
 | Show or hide search & filters | <kbd>Ctrl</kbd>+<kbd>F</kbd> / <kbd>⌘</kbd>+<kbd>F</kbd> |
@@ -113,6 +114,26 @@ To skip short copies, enable **Filter short text** in **Settings → Capture** a
 - **File references**: File records store paths rather than copies; the original files must still exist when reused.
 - **Search bar visibility**: Search and filters are visible by default and can be toggled in **Settings → Appearance**.
 - **Single instance**: Launching UClip again focuses the running window. A development build (`npm run tauri:dev`) can run alongside an installed release. On Linux, single-instance detection requires a session D-Bus.
+
+### Continuous paste and history tools
+
+- Open Quick Paste from a text field and select **Continuous**. Press <kbd>2</kbd>, <kbd>1</kbd>, <kbd>2</kbd> to reuse the original slot numbers. Press <kbd>Esc</kbd> to stop. A changed target or a failed paste cancels the remaining requests. Check the result in apps that read the clipboard slowly.
+- To prepare a sequence, select records in the main window and right-click **Add to paste queue**. Open **More → Paste queue** to reorder them, paste the next item or merge text into one paste. The queue survives restarts. Items stay in place if UClip cannot send the paste request.
+- Drag a record from the main window into another app. Text offers plain text and available HTML and RTF. Images offer a PNG file and, on Linux, PNG data. Files and folders use path references. The receiving app chooses a format. Cancelled and rejected drops leave history intact. Restore missing source files before dragging them.
+- Right-click **Item tools** to set a title and tags, convert to Markdown, save a file or bind a shortcut to a pinned or collected record. Install **Offline OCR** in **Settings → Plugin Market** to extract text from images.
+- Open **More → History tools** to save filters and revisit recent searches. Titles and tags sync with history. The queue, shortcuts, OCR and views stay on this device.
+
+#### Privacy and cleanup
+
+Under **Privacy**, skip the next capture or ignore specific apps. High-risk credentials are blocked by default. With blocking disabled, a positive retention time holds one sensitive text in memory. Zero discards it. Allowlisted apps can save and sync credentials. Automatic cleanup moves unused, unorganized captures to Trash and skips queued items.
+
+#### Live clipboard
+
+Enable receiving on a device in the same sync group. On the sender, turn on live sending or choose a single target under **Item tools**. Automatic delivery keeps only the latest captured text or image for up to five minutes offline. Direct file delivery transfers file contents. Both features use the LAN and work independently of automatic history sync.
+
+#### Encrypted backup
+
+In **Backup**, enter a password to export history. To restore, preview the file before confirming the merge. The archive includes stored rich text, OCR and labels. File references retain their original paths, so back up the source files separately.
 
 ### History list appearance
 
@@ -164,7 +185,7 @@ Normal capture and search do not call a model. Check that you trust the configur
 
 ### Plugin Market
 
-Open **Settings → Plugin Market** on the desktop to install, disable, or uninstall plugins. UClip includes an offline catalog and accepts local `.uclip-plugin` packages. Check the author, input scope, and actions before installing a package from a trusted source. Plugins run locally in a WebAssembly sandbox without network or history browsing access.
+Open **Settings → Plugin Market** on the desktop to install, disable, or uninstall plugins. UClip includes an offline catalog and accepts local `.uclip-plugin` packages. Check the author, input scope, and actions before installing a package from a trusted source. WebAssembly packages run locally in a sandbox without network or history browsing access. The built-in OCR plugin uses a local recognition engine.
 
 Search for a plugin by name or action, or filter the list by installed plugins and available updates. Expand a row to review its permissions and actions. After installation, click the gear to configure the plugin. Changes are saved automatically.
 
@@ -186,10 +207,11 @@ For these eight tools choose local processing or AI in the menu on a text item. 
 - **Privacy Redactor** masks common phones, ID numbers, email addresses and credentials locally. Check the preview before copying it or sending it for AI review. Rules can miss sensitive information.
 - **Image Toolkit** compresses images to JPEG, halves dimensions to transparent PNG, converts to high-quality JPEG or makes a one-page PDF. JPEG and PDF flatten transparency onto white. Limit of 4,194,304 pixels and 16 MiB of PNG data. AI receives only dimensions, whether transparency is present and your stated goal. Confirm the suggested preset to generate the file locally.
 - **Base64 Codec** encodes text or a PNG as Base64, Base64URL or a data URL. Decoding copies text, an image or a file immediately. You can also request text or a file explicitly. Raw UTF-8, PNG and decoded data are limited to 16 MiB. Encoded text including headers and line breaks can occupy up to 22 MiB. Use the notification to preview, copy as a file or save the original bytes. Dismissing it leaves the clipboard intact. Results stay out of history.
+- **Offline OCR** is an optional built-in plugin. After installation, right-click an image and choose **Extract text (OCR)**. It copies the recognized text and makes the image searchable locally. Windows uses Windows OCR and macOS uses Vision. On Linux, install Tesseract and the appropriate language packs. Disabling or uninstalling the plugin stops new recognition and preserves existing search results. The AI assistant’s `/ocr` command is separate.
 - **Clip Item Encode** generates a QR code from one selected text record. Choose **Generate QR Code** from its menu. Oversized text triggers an error without truncation.
 - **QR Scanner** reads an image record from its menu. To scan the display under the pointer, open **More → Screen · Scan QR Code**. UClip briefly hides its main window. Wayland uses the system screenshot dialog. Keep one QR code in view.
 
-You can copy QR results or save them as new records. URLs appear as plain text. Each plugin card lets you record or clear a shortcut for a single selected record in the main list. Image plugins also support a global screen shortcut. Shortcuts start unassigned. Disabling a plugin releases its shortcuts until you enable it again.
+You can copy QR results or save them as new records. URLs appear as plain text. Each plugin card lets you record or clear a shortcut for a single selected record in the main list. QR Scanner also supports a global screen shortcut. Shortcuts start unassigned. Disabling a plugin releases its shortcuts until you enable it again.
 
 The sibling project `../uclip-plugin-market` contains the plugin sources and build scripts. To refresh the catalog, run `npm run build && npm test` there and copy `market/index.json` to `src-tauri/plugin-market/index.json` here before rebuilding the desktop app. The app builds independently from the checked-in snapshot.
 

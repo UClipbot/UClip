@@ -1367,3 +1367,33 @@ test('market renders local and online plugins as collapsed, localized rows', () 
   }
   setLocale('en');
 });
+
+test('offline OCR only accepts a selected image and cannot scan the screen', () => {
+  const plugin: PluginInfo = {
+    ...qrScanner,
+    screenShortcut: null,
+    manifest: {
+      ...qrScanner.manifest,
+      id: 'app.uclip.ocr',
+      apiVersion: 2,
+      input: 'item',
+      actions: [
+        { id: 'recognize', name: { zh: '识别', en: 'OCR' }, input: 'image', output: 'bytes' },
+      ],
+    },
+  };
+  const [action] = enabledActionsForClip(plugin, imageClip);
+  expect(action?.id).toBe('recognize');
+  expect(enabledActionsForClip(plugin, textClip)).toEqual([]);
+  expect(enabledActionsForClip({ ...plugin, enabled: false }, imageClip)).toEqual([]);
+  expect(enabledActionsForClip({ ...plugin, installed: false }, imageClip)).toEqual([]);
+  expect(isDirectCopyPlugin(plugin)).toBe(true);
+  expect(supportsScreenShortcut(plugin)).toBe(false);
+  expect(pluginPermissionKey(plugin.manifest, true)).toBe('plugin_permission_ocr');
+  // Before the native plugin existed, an imported Wasm module could have this ID.
+  expect(pluginPermissionKey(plugin.manifest, false)).toBe('plugin_permission_image_copy');
+  expect(pluginActionDescriptionKey(plugin.manifest, action!, false)).toBe(
+    'plugin_action_v2_image_to_bytes',
+  );
+  expect(pluginActionDescriptionKey(plugin.manifest, action!, true)).toBe('plugin_action_ocr');
+});

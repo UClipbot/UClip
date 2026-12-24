@@ -2249,6 +2249,7 @@ mod tests {
                 source_host: None,
                 file: None,
                 note: None,
+                labels: None,
             }),
         }
     }

@@ -38,6 +38,7 @@
     "allow-delete-remote-file",
     "allow-set-ui-language",
     "allow-history-query",
+    "allow-history-tools",
     "allow-text-line-counts",
     "allow-source-icons",
     "allow-set-ai-panel-open",

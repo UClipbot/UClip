@@ -1,4 +1,6 @@
-import { StrictMode } from 'react';
+import { StrictMode, useEffect, useState } from 'react';
+import { isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { createRoot } from 'react-dom/client';
 import { t, setLocale } from './i18n';
 import { transformClient } from './platform/transforms';
@@ -32,6 +34,52 @@ if (route === 'translate-button') {
 }
 if (route === 'tray-menu') document.body.classList.add('tray-menu-window');
 
+// Release the history tree, preview textures, virtual rows and their subscriptions
+// only after native visibility has settled. Preserve open forms and conversations.
+function MainSession() {
+  const [sleeping, sleep] = useState(false);
+  const [feedback, setFeedback] = useState<{ copied: boolean }>();
+  useEffect(() => {
+    if (route || !isTauri()) return;
+    let active = true;
+    const wake = () => sleep(false);
+    // This listener stays mounted while the history tree is asleep.
+    const messages = listen<string>('workflow-feedback', ({ payload }) => {
+      if (!active) return;
+      wake();
+      setFeedback({ copied: payload === 'copied' });
+    });
+    const off = listen<boolean>('workflow-sleep', ({ payload }) => {
+      if (!active) return;
+      if (!payload) {
+        wake();
+        return;
+      }
+      if (
+        !document.hasFocus() &&
+        !document.querySelector('[data-preserve-session=true]') &&
+        !Array.from(
+          document.querySelectorAll(
+            '[role=dialog], [role=menu], [aria-busy=true], #ai-assistant-panel, textarea',
+          ),
+        ).some((element) => !element.closest('[hidden]')) &&
+        !document.querySelector<HTMLInputElement>('#history-search')?.value
+      ) {
+        setFeedback(undefined);
+        sleep(true);
+      }
+    });
+    window.addEventListener('focus', wake);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', wake);
+      void off.then((f) => f());
+      void messages.then((f) => f());
+    };
+  }, []);
+  return sleeping ? null : <App shortcutFeedback={feedback} />;
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     {route === 'translate-button' ? (
@@ -49,7 +97,7 @@ createRoot(document.getElementById('root')!).render(
     ) : route === 'tray-menu' ? (
       <TrayMenuWindow />
     ) : (
-      <App />
+      <MainSession />
     )}
   </StrictMode>,
 );

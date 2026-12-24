@@ -443,11 +443,17 @@ impl Wayland {
         let Some(payload) = linux_payload(&formats, buffer)? else {
             return Ok(None);
         };
+        let rich = if matches!(payload, ClipPayload::Text(_)) {
+            crate::clipboard::rich_formats(&formats, buffer)
+        } else {
+            Default::default()
+        };
         if self.generation()? != expected {
             return Ok(None);
         }
         payload.validate()?;
         Ok(Some(Captured {
+            formats: rich,
             payload,
             source_app: None,
         }))
@@ -455,7 +461,17 @@ impl Wayland {
 
     /// Publishes `payload` plus a `format` entry carrying `marker`.
     pub fn write(&self, payload: ClipPayload, format: &str, marker: &[u8]) -> Result<(), AppError> {
-        let data = source_data(payload, format, marker)?;
+        self.write_rich(payload, format, marker, Default::default())
+    }
+    pub fn write_rich(
+        &self,
+        payload: ClipPayload,
+        format: &str,
+        marker: &[u8],
+        rich: uclip_core::workflow::Formats,
+    ) -> Result<(), AppError> {
+        let mut data = source_data(payload, format, marker)?;
+        add_formats(&mut data, rich);
         let mut guard = self.inner.borrow_mut();
         let inner = &mut *guard;
         inner.state.next_token += 1;
@@ -504,6 +520,14 @@ impl Wayland {
     }
 }
 
+pub fn add_formats(data: &mut HashMap<String, Arc<Vec<u8>>>, rich: uclip_core::workflow::Formats) {
+    if let Some(html) = rich.html {
+        data.insert("text/html".into(), Arc::new(html.into_bytes()));
+    }
+    if let Some(rtf) = rich.rtf {
+        data.insert("text/rtf".into(), Arc::new(rtf));
+    }
+}
 pub fn source_data(
     payload: ClipPayload,
     format: &str,

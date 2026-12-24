@@ -145,6 +145,15 @@ const OFFICIAL_ICONS: Readonly<Record<string, PluginIconSpec>> = {
       </Svg>
     ),
   },
+  'app.uclip.ocr': {
+    tone: 'green',
+    render: () => (
+      <Svg>
+        <path d="M4 8.5V5.5A1.5 1.5 0 0 1 5.5 4h3M15.5 4h3A1.5 1.5 0 0 1 20 5.5v3M20 15.5v3a1.5 1.5 0 0 1-1.5 1.5h-3M8.5 20h-3A1.5 1.5 0 0 1 4 18.5v-3" />
+        <path d="M7.5 8.5h9M7.5 12h9M7.5 15.5h5.5" />
+      </Svg>
+    ),
+  },
   'app.uclip.path': {
     tone: 'peach',
     render: () => (

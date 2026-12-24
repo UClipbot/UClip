@@ -15,8 +15,13 @@ import type {
 export const readQuickPaste = () => invoke<QuickPasteSnapshot | null>('quick_paste_snapshot');
 export const searchQuickPaste = (token: string, request: number, query: string) =>
   invoke<QuickPasteItem[]>('search_quick_paste', { token, request, query });
-export const selectQuickPaste = (token: string, slot: number, search?: number, paste?: boolean) =>
-  invoke<CopyResult>('select_quick_paste', { token, slot, search, paste });
+export const selectQuickPaste = (
+  token: string,
+  slot: number,
+  search?: number,
+  paste?: boolean,
+  continuous?: boolean,
+) => invoke<CopyResult>('select_quick_paste', { token, slot, search, paste, continuous });
 export const pinQuickPasteImage = (
   token: string,
   slot: number,

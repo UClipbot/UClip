@@ -1,0 +1,20 @@
+{
+  "apiVersion": 2,
+  "id": "app.uclip.ocr",
+  "version": "1.0.0",
+  "author": "UClip",
+  "name": { "zh": "离线文字识别 (OCR)", "en": "Offline OCR" },
+  "description": {
+    "zh": "提取选中图片的文字，复制结果并加入本机搜索。使用 Windows OCR 或 macOS Vision。Linux 需安装 Tesseract 和对应语言包。",
+    "en": "Copy text from a selected image and index it locally. Uses Windows OCR or macOS Vision. Linux requires Tesseract and the relevant language packs."
+  },
+  "input": "item",
+  "actions": [
+    {
+      "id": "recognize",
+      "name": { "zh": "提取图片文字 (OCR)", "en": "Extract text (OCR)" },
+      "input": "image",
+      "output": "bytes"
+    }
+  ]
+}

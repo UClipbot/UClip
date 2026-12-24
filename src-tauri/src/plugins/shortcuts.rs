@@ -136,6 +136,7 @@ pub(super) fn validate(
                 || main == Some(k)
                 || quick == Some(k)
                 || crate::translation::binding(app) == Some(k)
+                || crate::tools::reserved(app, k)
                 || window_keys(keys)
                     .chain(assigned(registry, id))
                     .any(|other| k == other)

@@ -77,8 +77,9 @@ function cacheRows(
   return new Map([...rows].sort(([a], [b]) => a - b));
 }
 
+type SearchOptions = import('./historyTools').SearchOptions;
 async function readHistory(
-  request: HistoryQuery,
+  { options, ...request }: HistoryQuery & { options?: SearchOptions },
   trash: boolean,
   exclusions: ResultMask | undefined,
   aiSearchId?: string,
@@ -91,6 +92,7 @@ async function readHistory(
     return await Promise.race([
       invoke<HistoryPage>('history_query', {
         request,
+        options,
         trash,
         exclusions,
         aiSearchId,
@@ -128,6 +130,7 @@ export function useHistory(
   settingsOnly = false,
   aiSearch?: HistoryPage & { requestId: string },
   exclusions?: ResultMask,
+  options?: SearchOptions,
 ) {
   const aiSearchId = aiSearch?.requestId;
   const filterScope = JSON.stringify([
@@ -136,6 +139,7 @@ export function useHistory(
     collectionId,
     trash,
     aiSearchId,
+    options,
     exclusions?.generation,
   ]);
   const queryScope = JSON.stringify([filterScope, query, regex]);
@@ -213,11 +217,12 @@ export function useHistory(
     () => ({
       query,
       regex,
+      options,
       pinnedOnly,
       collectionId,
       kind: type === 'all' ? null : type === 'image' ? 'image' : type === 'file' ? 'files' : 'text',
     }),
-    [query, regex, pinnedOnly, collectionId, type],
+    [query, regex, pinnedOnly, collectionId, type, options],
   );
   const runRefresh = useCallback(
     async (force = false) => {
@@ -639,6 +644,8 @@ export function useHistory(
           item.kind === 'image'
             ? t('image_0_1', { 0: item.width ?? 0, 1: item.height ?? 0 })
             : item.preview,
+        customTitle: item.customTitle ?? undefined,
+        tags: item.tags ?? undefined,
         sourceHost: item.sourceHost ?? undefined,
         sourceApp: item.manual ? undefined : (item.sourceApp ?? undefined),
         source: item.manual ? t('manually_created') : (item.sourceApp ?? t('unknown_source')),

@@ -108,6 +108,8 @@ export const PLUGIN_ERROR_CODES = [
   'limit',
   'failed',
   'noCode',
+  'ocrUnavailable',
+  'noText',
   'multiple',
   'screen',
   'clipboard',
@@ -211,7 +213,8 @@ export function clipMatchesInput(clipType: Clip['type'], input: PluginInputKind)
   return clipType === input;
 }
 
-export function pluginPermissionKey(manifest: Manifest): string {
+export function pluginPermissionKey(manifest: Manifest, bundled = false): string {
+  if (bundled && manifest.id === 'app.uclip.ocr') return 'plugin_permission_ocr';
   if (manifest.apiVersion === 2) {
     if (
       manifest.actions.length > 0 &&
@@ -224,7 +227,12 @@ export function pluginPermissionKey(manifest: Manifest): string {
   return manifest.input === 'image' ? 'plugin_permission_image' : 'plugin_permission_text';
 }
 
-export function pluginActionDescriptionKey(manifest: Manifest, action: PluginAction): string {
+export function pluginActionDescriptionKey(
+  manifest: Manifest,
+  action: PluginAction,
+  bundled = false,
+): string {
+  if (bundled && manifest.id === 'app.uclip.ocr') return 'plugin_action_ocr';
   if (manifest.apiVersion === 2) {
     const input = action.input ?? 'item';
     if (action.output === 'bytes') {

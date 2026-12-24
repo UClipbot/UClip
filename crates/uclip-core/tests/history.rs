@@ -370,6 +370,7 @@ fn local_payload_budget_evicts_old_captures_and_preserves_oversized_libraries_on
          DROP TRIGGER clip_blobs_usage_insert;
          DROP TRIGGER clip_blobs_usage_update;
          DROP TRIGGER clip_blobs_usage_delete;
+         DROP TRIGGER formats_insert; DROP TRIGGER formats_delete; DROP TRIGGER formats_update;
          DROP TABLE history_usage;
          INSERT INTO clips(id,kind,text,data,fingerprint,captured_at,sequence,revision)
          VALUES('00000000-0000-4000-8000-000000000001','text','legacy overflow',X'',zeroblob(32),0,0,0);

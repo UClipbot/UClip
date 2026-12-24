@@ -239,7 +239,27 @@ impl Lan {
         key: [u8; 32],
         discovery_ports: [u16; 2],
     ) -> Result<Self, AppError> {
+        Self::listen(core, device, key, discovery_ports, None)
+    }
+
+    fn listen(
+        core: CoreService,
+        device: Uuid,
+        key: [u8; 32],
+        discovery_ports: [u16; 2],
+        direct: Option<Arc<direct::Inbox>>,
+    ) -> Result<Self, AppError> {
         let discovery = discovery_sockets(discovery_ports).map_err(|_| unavailable())?;
+        Self::serve_on(core, device, key, discovery, direct)
+    }
+
+    fn serve_on(
+        core: CoreService,
+        device: Uuid,
+        key: [u8; 32],
+        discovery: Vec<(UdpSocket, SocketAddrV4)>,
+        direct: Option<Arc<direct::Inbox>>,
+    ) -> Result<Self, AppError> {
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|_| unavailable())?;
         listener.set_nonblocking(true).map_err(|_| unavailable())?;
         let port = listener.local_addr().map_err(|_| unavailable())?.port();
@@ -306,7 +326,7 @@ impl Lan {
                             .peers
                             .retain(|_, peer| now.saturating_duration_since(peer.seen) < LEASE);
                         let uptime = now.saturating_duration_since(started);
-                        if uptime >= DISCOVERY {
+                        if direct.is_none() && uptime >= DISCOVERY {
                             let leader = elect(current.peers.values(), session, host, uptime, now);
                             host = leader == session;
                             current.role = if host {
@@ -321,7 +341,7 @@ impl Lan {
                                 .cloned();
                         }
                     }
-                    if now >= next_announce {
+                    if now >= next_announce && direct.as_ref().is_none_or(|d| d.receiving) {
                         // Legacy peers accept only the original packet size.
                         for paste_order in [false, true] {
                             if let Ok(frame) = announce(
@@ -351,10 +371,15 @@ impl Lan {
                         let state = state.clone();
                         let stop = stop.clone();
                         let device = device.to_string();
+                        let inbox = direct.clone();
                         let _ = thread::Builder::new()
                             .name("uclip-lan-session".into())
                             .spawn(move || {
                                 let _permit = permit;
+                                if let Some(inbox) = inbox {
+                                    let _ = inbox.accept(stream, &key, &device, &stop);
+                                    return;
+                                }
                                 if serve(stream, &key, &device, &core, &stop)
                                     .is_ok_and(|exchanged| exchanged)
                                 {
@@ -790,3 +815,5 @@ mod tests {
         block(b.shutdown()).unwrap();
     }
 }
+
+pub(super) mod direct;

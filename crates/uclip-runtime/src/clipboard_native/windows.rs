@@ -76,7 +76,8 @@ impl Context {
     pub fn read(&self, marker: &[u8]) -> Result<Option<Captured>, AppError> {
         let guard = self.open()?;
         let owner = clipboard_owner();
-        let Some(payload) = self.read_payload(marker, guard)? else {
+        let mut rich = Default::default();
+        let Some(payload) = self.read_payload(marker, guard, &mut rich)? else {
             return Ok(None);
         };
         // Resolve metadata after releasing the clipboard lock. The caller also checks its sequence.
@@ -85,6 +86,7 @@ impl Context {
             (clipboard_owner() == Some(owner)).then_some(name)
         });
         Ok(Some(Captured {
+            formats: rich,
             payload,
             source_app,
         }))
@@ -93,6 +95,7 @@ impl Context {
         &self,
         marker: &[u8],
         guard: OpenGuard,
+        rich: &mut uclip_core::workflow::Formats,
     ) -> Result<Option<ClipPayload>, AppError> {
         let formats = formats()?;
         if crate::clipboard::sensitive(&formats, |name| buffer(register(name)?, 16)) {
@@ -145,6 +148,9 @@ impl Context {
             }
         }
         if has(13) {
+            *rich = crate::clipboard::rich_formats(&formats, |name, size| {
+                buffer(register(name)?, size)
+            });
             return utf16_text(&buffer(13, MAX_TEXT_BYTES * 2 + 64)?);
         }
         Ok(None)
@@ -154,6 +160,15 @@ impl Context {
         payload: ClipPayload,
         marker_format: &str,
         marker: &[u8],
+    ) -> Result<ClipboardWrite, AppError> {
+        self.write_rich(payload, marker_format, marker, Default::default())
+    }
+    pub fn write_rich(
+        &self,
+        payload: ClipPayload,
+        marker_format: &str,
+        marker: &[u8],
+        rich: uclip_core::workflow::Formats,
     ) -> Result<ClipboardWrite, AppError> {
         let mut representations = match payload {
             ClipPayload::Text(value) => {
@@ -194,6 +209,23 @@ impl Context {
                 ]
             }
         };
+        if let Some(html) = rich.html {
+            let header = |a: usize, b: usize, c: usize, d: usize| {
+                format!("Version:1.0\r\nStartHTML:{a:010}\r\nEndHTML:{b:010}\r\nStartFragment:{c:010}\r\nEndFragment:{d:010}\r\n")
+            };
+            let pre = "<html><body><!--StartFragment-->";
+            let post = "<!--EndFragment--></body></html>";
+            let start = header(0, 0, 0, 0).len();
+            let end = start + pre.len() + html.len();
+            let prefix = header(start, end + post.len(), start + pre.len(), end);
+            representations.push((
+                register("HTML Format")?,
+                format!("{prefix}{pre}{html}{post}\0").into_bytes(),
+            ));
+        }
+        if let Some(rtf) = rich.rtf {
+            representations.push((register("Rich Text Format")?, rtf));
+        }
         representations.push((register(marker_format)?, marker.to_vec()));
         // Allocate every representation before clearing the original clipboard.
         let mut prepared = representations

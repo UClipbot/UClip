@@ -10,6 +10,7 @@ mod keyboard;
 mod replica;
 mod service;
 mod storage;
+pub mod workflow;
 
 pub use contracts::*;
 pub use desktop::{AuxiliaryWindow, AuxiliaryWindowSize, WindowPlacement};

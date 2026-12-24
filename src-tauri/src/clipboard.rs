@@ -16,13 +16,13 @@ use uclip_core::{
 };
 
 #[cfg(target_os = "linux")]
-use crate::clipboard_foreground::write_linux as write;
+use crate::clipboard_foreground::write_rich as write;
 use tokio::sync::oneshot;
 pub use uclip_runtime::clipboard::normalize_files;
 #[cfg(target_os = "linux")]
 use uclip_runtime::clipboard::sensitive;
 #[cfg(not(target_os = "linux"))]
-use uclip_runtime::clipboard::write;
+use uclip_runtime::clipboard::write_rich as write;
 use uclip_runtime::clipboard::{Captured, Context as ClipboardContext, MARKER};
 type Reply<T> = oneshot::Sender<Result<T, AppError>>;
 enum Request {
@@ -38,6 +38,7 @@ enum Request {
 }
 enum CopyRequest {
     Generated(ClipPayload),
+    PasteOutput(ClipPayload),
     PluginFile(crate::plugins::PluginTempFile),
     History {
         ids: Vec<String>,
@@ -52,6 +53,22 @@ enum CopyRequest {
         target: Option<crate::paste::InvocationTarget>,
         active: Arc<AtomicBool>,
     },
+}
+
+// Run before publishing anything. A failed file paste must not replace the
+// clipboard with a path that the receiving desktop cannot use.
+fn check_paste_support(
+    _context: &ClipboardContext,
+    _payload: &ClipPayload,
+) -> Result<(), AppError> {
+    #[cfg(target_os = "linux")]
+    if matches!(_context, ClipboardContext::Foreground(_))
+        || (matches!(_context, ClipboardContext::Wayland(_))
+            && !matches!(_payload, ClipPayload::Text(_)))
+    {
+        return Err(AppError::new(ErrorCode::Restricted));
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -188,6 +205,9 @@ impl CaptureQueue {
             ClipPayload::Image { rgba, .. } => rgba.len(),
             ClipPayload::Files(paths) => paths.iter().map(String::len).sum(),
         };
+        let bytes = bytes
+            + snapshot.formats.html.as_ref().map_or(0, String::len)
+            + snapshot.formats.rtf.as_ref().map_or(0, Vec::len);
         if self.pending.len() >= MAX_PENDING_CAPTURES
             || self.bytes + bytes > MAX_PENDING_CAPTURE_BYTES
         {
@@ -198,7 +218,11 @@ impl CaptureQueue {
         Ok(())
     }
 
-    fn advance(&mut self, core: &CoreService) -> Option<CaptureResult> {
+    fn advance(
+        &mut self,
+        core: &CoreService,
+        app: &Option<tauri::AppHandle>,
+    ) -> Option<CaptureResult> {
         let snapshot = &self.pending.front()?.0;
         let outcome = if let Some(reply) = &mut self.in_flight {
             match reply.try_recv() {
@@ -212,7 +236,11 @@ impl CaptureQueue {
             if self.retry_at.is_some_and(|retry| Instant::now() < retry) {
                 return None;
             }
-            match core.submit_capture(snapshot.payload.clone(), snapshot.source_app.clone()) {
+            match core.submit_formatted(
+                snapshot.payload.clone(),
+                snapshot.source_app.clone(),
+                snapshot.formats.clone(),
+            ) {
                 Ok(reply) => {
                     self.in_flight = Some(reply);
                     return None;
@@ -227,7 +255,10 @@ impl CaptureQueue {
             .is_some_and(|error| !capture_rejected(error))
         {
             self.retry_at = Some(Instant::now() + CAPTURE_RETRY);
-        } else if let Some((_, bytes)) = self.pending.pop_front() {
+        } else if let Some((captured, bytes)) = self.pending.pop_front() {
+            if matches!(&outcome, Ok(Some(_))) {
+                crate::tools::captured(app, captured.payload)
+            }
             self.bytes -= bytes;
             self.retry_at = None;
         }
@@ -244,7 +275,7 @@ impl CaptureQueue {
         }
         for (snapshot, _) in pending {
             if let Err(error) =
-                block(core.capture_with_source(snapshot.payload, snapshot.source_app))
+                block(core.capture_formats(snapshot.payload, snapshot.source_app, snapshot.formats))
             {
                 if !capture_rejected(&error) {
                     return Err(error);
@@ -378,6 +409,15 @@ impl ClipboardService {
                             let response = (|| {
                                 let mut plugin_file = None;
                                 let (ids, payload, prepared, active) = match request {
+                                    CopyRequest::PasteOutput(payload) => {
+                                        check_paste_support(&context, &payload)?;
+                                        (
+                                            Vec::new(),
+                                            payload,
+                                            Some(paste.prepare_history_shortcut()?),
+                                            None,
+                                        )
+                                    }
                                     CopyRequest::Generated(payload) => {
                                         (Vec::new(), payload, None, None)
                                     }
@@ -400,13 +440,7 @@ impl ClipboardService {
                                             replacements,
                                         ))?;
                                         let prepare = || {
-                                            #[cfg(target_os = "linux")]
-                                            if matches!(context, ClipboardContext::Foreground(_))
-                                                || (matches!(context, ClipboardContext::Wayland(_))
-                                                    && !matches!(&payload, ClipPayload::Text(_)))
-                                            {
-                                                return Err(AppError::new(ErrorCode::Restricted));
-                                            }
+                                            check_paste_support(&context, &payload)?;
                                             if wait_for_modifiers {
                                                 paste.prepare_history_shortcut()
                                             } else {
@@ -446,6 +480,12 @@ impl ClipboardService {
                                         (vec![id], payload, prepared, Some(active))
                                     }
                                 };
+                                let rich = match (&payload, ids.as_slice()) {
+                                    (ClipPayload::Text(text), [id]) => {
+                                        block(core.formats(id.clone(), text.clone()))?
+                                    }
+                                    _ => Default::default(),
+                                };
                                 let valid = || {
                                     active
                                         .as_ref()
@@ -457,9 +497,9 @@ impl ClipboardService {
                                 #[cfg(any(target_os = "windows", target_os = "linux"))]
                                 let is_text = matches!(&payload, ClipPayload::Text(_));
                                 #[cfg(target_os = "windows")]
-                                let publication = write(&context, payload, MARKER, &marker)?;
+                                let publication = write(&context, payload, MARKER, &marker, rich)?;
                                 #[cfg(not(target_os = "windows"))]
-                                write(&context, payload, MARKER, &marker)?;
+                                write(&context, payload, MARKER, &marker, rich)?;
                                 if let Some(staged) = &mut staged {
                                     staged.preserve();
                                 }
@@ -509,7 +549,11 @@ impl ClipboardService {
                                     match dispatched {
                                         Ok(()) => {
                                             result.paste_requested = true;
-                                            match block(core.promote_pasted(ids)) {
+                                            match if ids.is_empty() {
+                                                Ok(())
+                                            } else {
+                                                block(core.promote_pasted(ids))
+                                            } {
                                                 Ok(()) => notify_main(&app),
                                                 Err(error) => {
                                                     result.usage_saved = false;
@@ -530,13 +574,24 @@ impl ClipboardService {
                                 if !enabled || !matches!(context, ClipboardContext::Foreground(_)) {
                                     return Err(AppError::new(ErrorCode::Restricted));
                                 }
-                                let Some(payload) = crate::clipboard_foreground::read()? else {
+                                let Some(Captured {
+                                    payload, formats, ..
+                                }) = crate::clipboard_foreground::read()?
+                                else {
                                     return Ok(false);
                                 };
-                                if pairing_code(&payload, sync.as_ref()) {
+                                if pairing_code(&payload, sync.as_ref())
+                                    || !crate::tools::accepted(&app, &payload, None)
+                                {
                                     return Ok(false);
                                 }
-                                block(core.capture(payload)).map(|id| id.is_some())
+                                let saved =
+                                    block(core.capture_formats(payload.clone(), None, formats))?
+                                        .is_some();
+                                if saved {
+                                    crate::tools::captured(&app, payload)
+                                }
+                                Ok(saved)
                             })();
                             let _ = reply.send(result);
                         }
@@ -555,7 +610,7 @@ impl ClipboardService {
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
-                    if let Some(outcome) = captures.advance(&core) {
+                    if let Some(outcome) = captures.advance(&core, &app) {
                         let mut notify = outcome.is_err();
                         if let Ok(mut s) = state.lock() {
                             let had_error = s.error.is_some();
@@ -597,7 +652,13 @@ impl ClipboardService {
                             let Some(snapshot) = snapshot else {
                                 return Ok(false);
                             };
-                            if pairing_code(&snapshot.payload, sync.as_ref()) {
+                            if pairing_code(&snapshot.payload, sync.as_ref())
+                                || !crate::tools::accepted(
+                                    &app,
+                                    &snapshot.payload,
+                                    snapshot.source_app.as_deref(),
+                                )
+                            {
                                 return Ok(false);
                             }
                             captures.push(snapshot)?;
@@ -611,7 +672,7 @@ impl ClipboardService {
                             // rejections visible if the clipboard changes without a new save.
                             if queued {
                                 // Submit to storage immediately instead of waiting for the next poll tick.
-                                if let Some(outcome) = captures.advance(&core) {
+                                if let Some(outcome) = captures.advance(&core, &app) {
                                     let mut notify = outcome.is_err();
                                     if let Ok(mut s) = state.lock() {
                                         let had_error = s.error.is_some();
@@ -690,7 +751,7 @@ impl ClipboardService {
     pub fn capture_target(&self) {
         self.paste.capture_target();
     }
-    async fn stage_files(
+    pub(crate) async fn stage_files(
         &self,
         ids: Vec<String>,
     ) -> Result<Option<crate::sync::StagedFiles>, AppError> {
@@ -709,6 +770,11 @@ impl ClipboardService {
     }
 
     // Use UClip's clipboard marker to keep a copied answer out of capture history.
+    pub async fn paste_output(&self, payload: ClipPayload) -> Result<CopyResult, AppError> {
+        let (tx, rx) = oneshot::channel();
+        self.submit(Request::Copy(CopyRequest::PasteOutput(payload), None, tx))?;
+        rx.await.map_err(|_| error())?
+    }
     pub async fn copy_generated(&self, text: String) -> Result<(), AppError> {
         self.copy_output(ClipPayload::Text(text)).await
     }
@@ -759,6 +825,10 @@ impl ClipboardService {
         ))?;
         rx.await.map_err(|_| error())?
     }
+    pub(crate) fn paste_window_ready(&self) -> bool {
+        self.paste.prepare().is_ok()
+    }
+
     pub fn invocation_target(&self) -> Option<crate::paste::InvocationTarget> {
         if self.available() {
             self.paste.invocation_target()
@@ -772,6 +842,13 @@ impl ClipboardService {
         self.paste
             .prepare()
             .is_ok_and(|prepared| prepared.restore_focus(target))
+    }
+
+    pub fn rearm(
+        &self,
+        target: crate::paste::InvocationTarget,
+    ) -> Option<crate::paste::InvocationTarget> {
+        self.paste.rearm(target)
     }
 
     pub async fn quick_paste(
@@ -829,6 +906,11 @@ fn stable_read(
         let payload = context.read(marker)?;
         let source_app = payload.as_ref().and_then(|_| source.finish());
         payload.map(|payload| Captured {
+            formats: if matches!(payload, ClipPayload::Text(_)) {
+                context.rich()
+            } else {
+                Default::default()
+            },
             payload,
             source_app,
         })
@@ -911,6 +993,11 @@ fn stable_read(
     }
     let payload = reader.payload(&formats)?;
     let source_app = payload.as_ref().and_then(|_| reader.source_app(owner));
+    let rich = if matches!(payload, Some(ClipPayload::Text(_))) {
+        uclip_runtime::clipboard::rich_formats(&formats, |name, size| reader.buffer(name, size))
+    } else {
+        Default::default()
+    };
     if before != watch.generation()? || owner != reader.owner()? {
         return Err(AppError::new(ErrorCode::Busy));
     }
@@ -918,6 +1005,7 @@ fn stable_read(
         payload.validate()?;
     }
     Ok(payload.map(|payload| Captured {
+        formats: rich,
         payload,
         source_app,
     }))
@@ -926,6 +1014,21 @@ fn stable_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn foreground_clipboard_rejects_paste_before_publication() {
+        let context = ClipboardContext::Foreground(|_, _, _| panic!("unexpected publication"));
+        for payload in [
+            ClipPayload::Text("transformed".into()),
+            ClipPayload::Files(vec!["/tmp/clip.txt".into()]),
+        ] {
+            assert_eq!(
+                check_paste_support(&context, &payload).unwrap_err().code,
+                ErrorCode::Restricted
+            );
+        }
+    }
 
     #[test]
     fn an_empty_clipboard_clears_transient_errors_and_keeps_content_rejections() {

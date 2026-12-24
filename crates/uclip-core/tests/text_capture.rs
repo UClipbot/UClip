@@ -295,7 +295,7 @@ fn existing_imported_variants_prefer_the_exact_id_and_protect_manual_items() {
     ]
     .map(|(id, text, captured_at)| {
         Ok(ArchiveItem::Clip(
-            ArchiveClip {
+            Box::new(ArchiveClip {
                 id,
                 captured_at,
                 collection: None,
@@ -306,7 +306,11 @@ fn existing_imported_variants_prefer_the_exact_id_and_protect_manual_items() {
                 pinned: false,
                 deleted: false,
                 note: None,
-            },
+                labels: None,
+                html: None,
+                rtf: None,
+                ocr: None,
+            }),
             ClipPayload::Text(text.into()),
         ))
     });

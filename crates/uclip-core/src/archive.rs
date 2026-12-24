@@ -48,13 +48,22 @@ pub struct ArchiveClip {
     pub deleted: bool,
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtf: Option<serde_bytes::ByteBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr: Option<String>,
 }
 
 const MAX_TIMESTAMP: i64 = 8_640_000_000_000_000;
 
+#[derive(Serialize, Deserialize)]
 pub enum ArchiveItem {
     Collection(ArchiveCollection),
-    Clip(ArchiveClip, ClipPayload),
+    Clip(Box<ArchiveClip>, ClipPayload),
 }
 
 #[derive(Default, Serialize)]
@@ -193,8 +202,8 @@ pub fn export_history(
     let mut clips = tx.prepare_cached(
         "SELECT c.kind,c.text,coalesce(b.data,c.data),c.width,c.height,
              (SELECT id FROM collections WHERE id=c.collection),
-             c.captured_at,c.last_used_at,c.source_app,c.origin='manual',c.pinned,c.deleted,c.note,c.source_host
-         FROM clips c LEFT JOIN clip_blobs b ON b.id=c.id WHERE c.id=?1",
+             c.captured_at,c.last_used_at,c.source_app,c.origin='manual',c.pinned,c.deleted,c.note,c.source_host,c.labels,f.html,f.rtf,f.ocr
+         FROM clips c LEFT JOIN clip_blobs b ON b.id=c.id LEFT JOIN clip_formats f ON f.id=c.id WHERE c.id=?1",
     )?;
     let mut rows = ids.query([])?;
     while let Some(row) = rows.next()? {
@@ -228,7 +237,7 @@ pub fn export_history(
             _ => return Err(AppError::new(ErrorCode::Storage)),
         };
         emit(ArchiveItem::Clip(
-            ArchiveClip {
+            Box::new(ArchiveClip {
                 id: uuid(id)?,
                 collection: entry.get::<_, Option<String>>(5)?.map(uuid).transpose()?,
                 captured_at: entry.get(6)?,
@@ -238,8 +247,12 @@ pub fn export_history(
                 pinned: entry.get(10)?,
                 deleted: entry.get(11)?,
                 note: entry.get(12)?,
+                labels: entry.get(14)?,
+                html: entry.get(15)?,
+                rtf: entry.get::<_, Option<Vec<u8>>>(16)?.map(Into::into),
+                ocr: entry.get(17)?,
                 source_host: entry.get(13)?,
-            },
+            }),
             payload,
         ))?;
     }
@@ -447,6 +460,7 @@ fn insert_clip(
     let source_app = clip.source_app.as_deref().filter(|name| {
         !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
     });
+    crate::workflow::Labels::parse(clip.labels.as_deref())?;
     let note = crate::history::normalize_note(clip.note.as_deref())?;
     let (kind, text, data, width, height, count) = match payload {
         ClipPayload::Text(text) => ("text", Cow::Borrowed(text.as_str()), &[][..], None, None, 0),
@@ -476,16 +490,42 @@ fn insert_clip(
     let fingerprint = payload.fingerprint();
     tx.execute(
         "INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,origin,pinned,deleted,collection,
-         captured_at,last_used_at,sequence,revision,source_app,note,source_host)
+         captured_at,last_used_at,sequence,revision,source_app,note,source_host,labels)
          VALUES(?1,?2,?3,X'',?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,
-            (SELECT revision+1 FROM history_meta WHERE singleton=1),0,?14,?15,?16)",
+            (SELECT revision+1 FROM history_meta WHERE singleton=1),0,?14,?15,?16,?17)",
         params![id, kind, text.as_ref(), width, height, count, fingerprint,
             if clip.manual { "manual" } else { "capture" }, clip.pinned, clip.deleted, collection,
-            clip.captured_at, clip.last_used_at, source_app, note, clip.source_host.as_deref().filter(|h| crate::history::valid_host(h))],
+            clip.captured_at, clip.last_used_at, source_app, note, clip.source_host.as_deref().filter(|h| crate::history::valid_host(h)),clip.labels],
     )?;
     if kind == "text" && !clip.manual {
         let key = crate::history::capture::text_key(&text, &fingerprint);
         crate::history::capture::set_text_key(tx, id, &key)?;
+    }
+    if clip.html.is_some() || clip.rtf.is_some() || clip.ocr.is_some() {
+        if clip
+            .html
+            .as_ref()
+            .is_some_and(|s| kind != "text" || s.len() > crate::MAX_TEXT_BYTES)
+            || clip
+                .rtf
+                .as_ref()
+                .is_some_and(|s| kind != "text" || s.len() > crate::MAX_TEXT_BYTES)
+            || clip
+                .ocr
+                .as_ref()
+                .is_some_and(|s| kind != "image" || s.len() > 1024 * 1024)
+        {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        tx.execute(
+            "INSERT INTO clip_formats(id,html,rtf,ocr) VALUES(?,?,?,?)",
+            params![
+                id,
+                clip.html,
+                clip.rtf.as_ref().map(|b| b.as_slice()),
+                clip.ocr
+            ],
+        )?;
     }
     crate::history::set_clip_blob(tx, id, data)?;
     changed(tx, revision)?;

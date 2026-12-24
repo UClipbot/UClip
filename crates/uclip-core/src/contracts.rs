@@ -255,6 +255,13 @@ pub struct HistoryQuery {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryItem {
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[ts(optional = nullable)]
+    pub custom_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[ts(optional)]
+    pub tags: Option<Vec<String>>,
+
     pub source_host: Option<String>,
     pub manual: bool,
     pub source_app: Option<String>,

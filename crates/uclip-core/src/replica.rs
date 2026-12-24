@@ -106,6 +106,8 @@ pub enum ReplicaBody {
         file: Option<Box<FileTicket>>,
         #[serde(default)]
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        labels: Option<Box<str>>,
         #[serde(default)]
         source_host: Option<String>,
     },
@@ -272,6 +274,23 @@ fn install_latest_triggers(
     local_history: bool,
     track_note: bool,
 ) -> Result<(), AppError> {
+    let labels = tx
+        .prepare("SELECT 1 FROM pragma_table_info('clips') WHERE name='labels'")?
+        .exists([])?;
+    let note_change = if track_note {
+        " OR NEW.note IS NOT OLD.note"
+    } else {
+        ""
+    };
+    let label_change = if labels && track_note {
+        " OR NEW.labels IS NOT OLD.labels"
+    } else {
+        ""
+    };
+    let clip_changes=format!("AND (NEW.kind IS NOT OLD.kind OR NEW.fingerprint IS NOT OLD.fingerprint OR
+        NEW.pinned IS NOT OLD.pinned OR NEW.deleted IS NOT OLD.deleted OR
+        NEW.collection IS NOT OLD.collection OR NEW.captured_at IS NOT OLD.captured_at OR
+        NEW.sequence IS NOT OLD.sequence OR NEW.source_app IS NOT OLD.source_app{note_change}{label_change})");
     for (table, kind) in [("collections", 0), ("clips", 1)] {
         for (action, index, removed, changes) in [
             ("INSERT", "NEW", 0, ""),
@@ -281,17 +300,8 @@ fn install_latest_triggers(
                 0,
                 if kind == 0 {
                     "AND (NEW.name IS NOT OLD.name OR NEW.deleted IS NOT OLD.deleted OR NEW.sequence IS NOT OLD.sequence)"
-                } else if track_note {
-                    "AND (NEW.kind IS NOT OLD.kind OR NEW.fingerprint IS NOT OLD.fingerprint OR
-                      NEW.pinned IS NOT OLD.pinned OR NEW.deleted IS NOT OLD.deleted OR
-                      NEW.collection IS NOT OLD.collection OR NEW.captured_at IS NOT OLD.captured_at OR
-                      NEW.sequence IS NOT OLD.sequence OR NEW.source_app IS NOT OLD.source_app OR
-                      NEW.note IS NOT OLD.note)"
                 } else {
-                    "AND (NEW.kind IS NOT OLD.kind OR NEW.fingerprint IS NOT OLD.fingerprint OR
-                      NEW.pinned IS NOT OLD.pinned OR NEW.deleted IS NOT OLD.deleted OR
-                      NEW.collection IS NOT OLD.collection OR NEW.captured_at IS NOT OLD.captured_at OR
-                      NEW.sequence IS NOT OLD.sequence OR NEW.source_app IS NOT OLD.source_app)"
+                    clip_changes.as_str()
                 },
             ),
             ("DELETE", "OLD", 1, ""),
@@ -405,10 +415,12 @@ pub(crate) fn enrolled(tx: &rusqlite::Connection) -> Result<bool, AppError> {
 
 fn sync_payload_bytes(connection: &rusqlite::Connection) -> Result<i64, AppError> {
     // Apply the same budget to shared clips and to the bodies tracked by replication.
+    // Rich formats and OCR are only stored on this device, even on shared clips.
     // SQLite reads octet_length on a column from the record header without loading the body.
     Ok(connection.query_row(
         "SELECT max(
             (SELECT payload_bytes FROM history_usage WHERE singleton=1) -
+              (SELECT coalesce(sum(bytes),0) FROM clip_formats) -
               (SELECT coalesce(sum(octet_length(c.text)+octet_length(c.data)+coalesce(octet_length(b.data),0)),0)
                  FROM replica_local_clips l JOIN clips c USING(id) LEFT JOIN clip_blobs b ON b.id=c.id),
             (SELECT coalesce(sum(payload_bytes),0) FROM replica_heads) +
@@ -697,10 +709,12 @@ impl ReplicaEntry {
                     source_host,
                     file,
                     note,
+                    labels,
                     ..
                 }),
             ) => {
-                if collection.as_deref().is_some_and(|id| !canonical_uuid(id))
+                if crate::workflow::Labels::parse(labels.as_deref()).is_err()
+                    || collection.as_deref().is_some_and(|id| !canonical_uuid(id))
                     || !(*captured_at >= 0 && (0..i64::MAX).contains(sequence))
                     || source_host
                         .as_deref()
@@ -844,13 +858,13 @@ fn entry_for_stamp(
             )?,
             ReplicaType::Clip => {
                 let mut body = conn.query_row(
-                    "SELECT c.kind,c.text,coalesce(b.data,c.data),c.width,c.height,c.origin='manual',c.pinned,c.deleted,c.collection,c.captured_at,c.sequence,c.source_app,c.note,c.source_host
+                    "SELECT c.kind,c.text,coalesce(b.data,c.data),c.width,c.height,c.origin='manual',c.pinned,c.deleted,c.collection,c.captured_at,c.sequence,c.source_app,c.note,c.source_host,c.labels
                      FROM clips c LEFT JOIN clip_blobs b ON b.id=c.id WHERE c.id=?1",
                     [&stamp.id.id], |r| Ok(ReplicaBody::Clip {
                         kind: r.get(0)?, text: r.get(1)?, data: r.get(2)?, width: r.get(3)?, height: r.get(4)?,
                         manual: r.get(5)?, pinned: r.get(6)?, deleted: r.get(7)?, collection: r.get(8)?,
                         captured_at: r.get(9)?, sequence: r.get(10)?, source_app: r.get(11)?, file: None,
-                        note: r.get(12)?, source_host: r.get(13)?,
+                        note: r.get(12)?, source_host: r.get(13)?,labels:r.get::<_,Option<String>>(14)?.map(String::into_boxed_str),
                     }),
                 )?;
                 if let ReplicaBody::Clip { kind, text, file, .. } = &mut body {
@@ -1060,6 +1074,7 @@ fn project_entry(
             source_host,
             file,
             note,
+            labels,
         }) => {
             let (fingerprint, count) = match kind.as_str() {
                 "text" => (crate::history::capture::text_fingerprint(text), 0),
@@ -1096,15 +1111,15 @@ fn project_entry(
                 ClipProjectionSchema::Current => {
                     tx.execute(
                         "INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,origin,pinned,
-                                deleted,collection,captured_at,sequence,revision,source_app,note,source_host)
-                         VALUES(?1,?2,?3,X'',?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?15,?14,?16,?17)
+                                deleted,collection,captured_at,sequence,revision,source_app,note,source_host,labels)
+                         VALUES(?1,?2,?3,X'',?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?15,?14,?16,?17,?18)
                          ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,text=excluded.text,data=X'',
                            width=excluded.width,height=excluded.height,file_count=excluded.file_count,
                            fingerprint=excluded.fingerprint,origin=excluded.origin,pinned=excluded.pinned,
                            deleted=excluded.deleted,collection=excluded.collection,captured_at=excluded.captured_at,
-                           sequence=excluded.sequence,source_app=excluded.source_app,source_host=excluded.source_host,note=excluded.note,revision=clips.revision+1",
+                           sequence=excluded.sequence,source_app=excluded.source_app,source_host=excluded.source_host,note=excluded.note,labels=excluded.labels,revision=clips.revision+1",
                         params![id,kind,text,width,height,count,fingerprint,if *manual { "manual" } else { "capture" },
-                            pinned,deleted,collection,captured_at,sequence,source_app,revision,note,source_host],
+                            pinned,deleted,collection,captured_at,sequence,source_app,revision,note,source_host,labels.as_deref()],
                     )?;
                     if kind == "text" && !manual {
                         let key = crate::history::capture::text_key(text, &fingerprint);

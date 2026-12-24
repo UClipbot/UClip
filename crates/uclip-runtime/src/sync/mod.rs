@@ -10,6 +10,7 @@ mod gws_drive;
 #[cfg(test)]
 mod gws_tests;
 mod lan;
+pub use lan::direct::Direct;
 mod one_drive;
 mod pairing;
 mod qr;

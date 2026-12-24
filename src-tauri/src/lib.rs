@@ -24,6 +24,7 @@ mod source_icons;
 #[cfg(target_os = "linux")]
 mod status_notifier;
 mod sync_qr;
+mod tools;
 mod translation;
 mod tray_menu;
 #[cfg(target_os = "linux")]
@@ -203,6 +204,7 @@ pub fn run() {
             commands::update_settings,
             commands::set_ui_language,
             commands::history_query,
+            tools::history_tools,
             commands::create_text,
             commands::text_line_counts,
             source_icons::source_icons,
@@ -282,6 +284,7 @@ pub fn run() {
                     })
                     .await
                     .map_err(|_| uclip_core::AppError::new(uclip_core::ErrorCode::Unavailable))??;
+                    handle.manage(tools::Tools::load(directory.clone())?);
                     let core = CoreService::open_with_host(
                         directory.join(uclip_runtime::paths::DATABASE),
                         uclip_runtime::source_host(),
@@ -382,6 +385,7 @@ pub fn run() {
                     .preferences()
                     .is_none_or(|p| p.native_titlebar);
                 let window = window_frame::builder(&handle, "main", "index.html", native_titlebar)
+                    .disable_drag_drop_handler()
                     .title("UClip")
                     .always_on_top(true)
                     .inner_size(640.0, 650.0)
@@ -393,6 +397,7 @@ pub fn run() {
                     window_frame::prepare(&window, native_titlebar).await?;
                     window_frame::wait_for_theme(&window).await?;
                     let _ = desktop::restore(&handle).await;
+                    tools::start(&handle);
                     #[cfg(not(target_os = "macos"))]
                     window
                         .show()
@@ -450,6 +455,7 @@ pub fn run() {
                         .and_then(|_| window.set_focus())
                         .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?;
                     plugins::shortcuts::restore(&handle).await;
+                    tools::start_shortcuts(&handle);
                     Ok::<(), AppError>(())
                 }
                 .await;

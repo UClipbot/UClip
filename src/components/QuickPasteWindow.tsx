@@ -81,6 +81,9 @@ export function QuickPasteWindow() {
   const [view, setView] = useState<QuickPasteSnapshot | null>(null);
   const [error, setError] = useState('');
   const [refreshError, setRefreshError] = useState('');
+  const [continuous, setContinuous] = useState(false);
+  const [queuedCount, setQueuedCount] = useState(0);
+  const series = useRef<{ token: string; slots: number[] } | null>(null);
   const [busy, setBusy] = useState(false);
   const [itemMenu, setItemMenu] = useState<ItemMenu | null>(null);
   const [search, setSearch] = useState<SearchState | null>(null);
@@ -181,6 +184,9 @@ export function QuickPasteWindow() {
         const next = await readQuickPaste();
         if (disposed || request !== refreshGeneration.current) return;
         if (current.current?.token !== next?.token) {
+          series.current = null;
+          setContinuous(false);
+          setQueuedCount(0);
           if (next) main.current?.focus({ preventScroll: true });
           clearViPrefix();
           pressedKeysRef.current.clear();
@@ -352,6 +358,7 @@ export function QuickPasteWindow() {
   }
 
   function openSearch(token: string) {
+    setContinuous(false);
     clearViPrefix();
     composingRef.current = false;
     updateSearch(token, '');
@@ -363,6 +370,38 @@ export function QuickPasteWindow() {
     setItemMenu(null);
     setMatches(null);
     setSearch({ token, query: nextQuery, request, immediate });
+  }
+
+  function enqueueSlot(session: QuickPasteSnapshot, index: number) {
+    const pending = series.current;
+    if (pending?.token === session.token) {
+      if (pending.slots.length < 64) pending.slots.push(index);
+      setQueuedCount(pending.slots.length);
+      return;
+    }
+    if (!canActivateSlot(session, index)) return;
+    const queue = { token: session.token, slots: [index] };
+    series.current = queue;
+    void act(session, async () => {
+      try {
+        // Keep quick key bursts in the panel while the receiver takes focus.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        while (series.current === queue && queue.slots.length) {
+          const slot = queue.slots.shift()!;
+          setQueuedCount(queue.slots.length);
+          const delivered = await selectQuickPaste(queue.token, slot, undefined, true, true);
+          if (!delivered.pasteRequested || delivered.warning) break;
+        }
+      } catch (e) {
+        setContinuous(false);
+        throw e;
+      } finally {
+        if (series.current === queue) {
+          series.current = null;
+          setQueuedCount(0);
+        }
+      }
+    });
   }
 
   async function act(session: QuickPasteSnapshot, action: () => Promise<unknown>) {
@@ -527,7 +566,14 @@ export function QuickPasteWindow() {
         clearViPrefix();
         event.preventDefault();
         if (!isRepeat) {
-          if (session.result) {
+          if (continuous) {
+            series.current = null;
+            setContinuous(false);
+            setQueuedCount(0);
+            void cancelQuickPaste(session.token).catch((failure) =>
+              setError(safeError(failure).message),
+            );
+          } else if (session.result) {
             void act(session, () => cancelQuickPaste(session.token));
           } else if (viMode && typingInSearch) {
             if (items.length > 0) focusRow(0);
@@ -554,7 +600,9 @@ export function QuickPasteWindow() {
       if (slot !== null) {
         clearViPrefix();
         event.preventDefault();
-        if (!isRepeat && canActivateSlot(session, slot)) {
+        if (continuous && !searchOpen && !isRepeat && items[slot]) {
+          enqueueSlot(session, slot);
+        } else if (!isRepeat && canActivateSlot(session, slot)) {
           void act(session, () => selectQuickPaste(session.token, slot, found?.request));
         }
         return;
@@ -709,6 +757,7 @@ export function QuickPasteWindow() {
   }, [
     os,
     view?.token,
+    continuous,
     items,
     found?.request,
     found?.error,
@@ -778,6 +827,14 @@ export function QuickPasteWindow() {
                 {t('quick_paste_copy_only')}
               </span>
             )}
+            {view && !feedbackOnly && !view.copyOnly && continuous && (
+              <span
+                className="quick-panel-pill quick-panel-pill--accent"
+                data-testid="quick-continuous-count"
+              >
+                {t('quick_paste_queued_0', { 0: queuedCount })}
+              </span>
+            )}
             {view && !feedbackOnly && !loading && items.length > 0 && (
               <span className="quick-panel-pill">{items.length}</span>
             )}
@@ -785,6 +842,29 @@ export function QuickPasteWindow() {
         </div>
         {view && !feedbackOnly && (
           <div className="quick-panel-header-actions">
+            {!view.copyOnly && !searchOpen && (
+              <button
+                className="quick-panel-tool"
+                type="button"
+                data-testid="quick-continuous"
+                aria-pressed={continuous}
+                title={t('quick_paste_continuous_hint')}
+                disabled={busy || !!loading || !!result}
+                style={
+                  continuous
+                    ? {
+                        background: 'var(--accent-soft)',
+                        color: 'var(--accent)',
+                        borderColor: 'var(--accent-border)',
+                      }
+                    : undefined
+                }
+                onClick={() => setContinuous(!continuous)}
+              >
+                <Icon name="list" size={14} />
+                <span>{t('quick_paste_continuous')}</span>
+              </button>
+            )}
             <button
               ref={searchToggle}
               className="quick-panel-tool"
@@ -935,7 +1015,9 @@ export function QuickPasteWindow() {
                     disabled={busy || !!result}
                     onClick={() => {
                       if (canActivateSlot(view, index)) {
-                        void act(view, () => selectQuickPaste(view.token, index, found?.request));
+                        if (continuous && !searchOpen) enqueueSlot(view, index);
+                        else
+                          void act(view, () => selectQuickPaste(view.token, index, found?.request));
                       }
                     }}
                     onKeyDown={(event) => {
@@ -1207,19 +1289,27 @@ export function QuickPasteWindow() {
       )}
       {view && !feedbackOnly && (
         <footer className="quick-panel-footer">
-          <span>
-            {t('quick_paste_open_main_0', {
-              0:
-                searchOpen || quickPasteFinalKeyCollidesWithVi(view.finalKey, viMode)
-                  ? view.mainShortcut
-                  : finalKey,
-            })}
-          </span>
-          {searchOpen && items.length > 0 && <span>{t('quick_paste_ctrl_paste')}</span>}
-          {items.some((item) => item.kind === 'image') && (
-            <span>{t(pinByNumber ? 'quick_paste_number_pin' : 'quick_paste_shift_pin')}</span>
+          {continuous && !view.copyOnly ? (
+            <span>{t('quick_paste_continuous_footer')}</span>
+          ) : (
+            <>
+              <span>
+                {t('quick_paste_open_main_0', {
+                  0:
+                    searchOpen || quickPasteFinalKeyCollidesWithVi(view.finalKey, viMode)
+                      ? view.mainShortcut
+                      : finalKey,
+                })}
+              </span>
+              {searchOpen && items.length > 0 && <span>{t('quick_paste_ctrl_paste')}</span>}
+              {items.some((item) => item.kind === 'image') && (
+                <span>{t(pinByNumber ? 'quick_paste_number_pin' : 'quick_paste_shift_pin')}</span>
+              )}
+              <span>
+                {t(searchOpen && viMode ? 'quick_paste_vi_esc' : 'quick_paste_esc_close')}
+              </span>
+            </>
           )}
-          <span>{t(searchOpen && viMode ? 'quick_paste_vi_esc' : 'quick_paste_esc_close')}</span>
         </footer>
       )}
     </main>
