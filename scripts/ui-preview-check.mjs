@@ -30,7 +30,7 @@ const rowMenu = async (id, name) => {
 };
 const copyRow = async (id) => {
   await page.locator(`[data-clip-id="${id}"] [data-row-main]`).click();
-  await page.keyboard.press('Control+c');
+  await page.keyboard.press('ControlOrMeta+c');
 };
 const selected = () => page.locator('.clip-row.selected').getAttribute('data-clip-id');
 const rows = page.locator('.clip-row');

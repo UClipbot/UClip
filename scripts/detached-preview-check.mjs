@@ -98,7 +98,10 @@ createRoot(document.getElementById('root')).render(<StrictMode>{new URLSearchPar
   const request = await showAfterDelay(row);
   assert.equal(await page.locator('.hover-preview').count(), 0);
   assert.equal(request.id, await page.evaluate(() => fixture.id));
-  assert.equal(request.anchor.height, 54);
+  assert.equal(
+    request.anchor.height,
+    await row.evaluate((el) => el.getBoundingClientRect().height),
+  );
   assert.doesNotMatch(JSON.stringify(request), /PRIVATE SUMMARY/);
   await otherRow.hover();
   await page.clock.runFor(180);

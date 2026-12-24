@@ -35,16 +35,16 @@ try {
       document.documentElement.dataset.theme = theme;
     }, theme);
     await rows.nth(0).click();
-    await rows.nth(1).click({ modifiers: ['Control'] });
+    await rows.nth(1).click({ modifiers: ['ControlOrMeta'] });
     assert.equal(await page.locator('[data-row-main][aria-pressed=true]').count(), 2);
-    await rows.nth(1).click({ modifiers: ['Control'] });
+    await rows.nth(1).click({ modifiers: ['ControlOrMeta'] });
     assert.equal(await page.locator('[data-row-main][aria-pressed=true]').count(), 1);
     await rows.nth(3).click({ modifiers: ['Shift'] });
     assert.equal(await page.locator('[data-row-main][aria-pressed=true]').count(), 3);
     await rows.nth(0).click();
     await page.keyboard.press('Shift+ArrowDown');
     assert.equal(await page.locator('[data-row-main][aria-pressed=true]').count(), 2);
-    await page.keyboard.press('Control+a');
+    await page.keyboard.press('ControlOrMeta+a');
     assert.equal(
       await page.locator('[data-row-main][aria-pressed=true]').count(),
       await rows.count(),
@@ -52,10 +52,10 @@ try {
   }
   const textRows = page.locator('[data-clip-type=text] [data-row-main]');
   await textRows.nth(0).click();
-  await textRows.nth(1).click({ modifiers: ['Control'] });
+  await textRows.nth(1).click({ modifiers: ['ControlOrMeta'] });
   const expected = await page.locator('.clip-row.selected .clip-excerpt').allTextContents();
   assert.equal(await page.locator('.selection-toolbar').count(), 0);
-  await page.keyboard.press('Control+c');
+  await page.keyboard.press('ControlOrMeta+c');
   const copied = (await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, '\n');
   assert.equal(copied.replace(/\n\s*\n/g, '\n'), expected.join('\n'));
   assert.ok(copied.includes('\n\n'), 'original blank lines are preserved');
@@ -76,7 +76,7 @@ try {
     before,
   );
   await rows.nth(0).click();
-  await rows.nth(1).click({ modifiers: ['Control'] });
+  await rows.nth(1).click({ modifiers: ['ControlOrMeta'] });
   // Blank space clears every selected row, and Delete then does nothing.
   await page.locator('.history-scroll').evaluate((element) => element.click());
   assert.equal(await page.locator('.clip-row.selected').count(), 0);
@@ -89,37 +89,37 @@ try {
   await page.locator('.detail-panel').waitFor();
   await page.keyboard.press('Escape');
   await page.locator('.detail-panel').waitFor({ state: 'detached' });
-  await rows.nth(0).click({ modifiers: ['Control'] });
+  await rows.nth(0).click({ modifiers: ['ControlOrMeta'] });
   assert.equal(await page.locator('.clip-row.selected').count(), 0);
   const search = page.locator('#history-search');
   const toolbar = page.locator('#history-search-panel');
   assert.equal(await toolbar.isVisible(), true);
-  await page.keyboard.press('Control+f');
+  await page.keyboard.press('ControlOrMeta+f');
   await toolbar.waitFor({ state: 'hidden' });
   assert.equal(await page.locator('.filter-bar').count(), 0);
-  await page.keyboard.press('Control+f');
+  await page.keyboard.press('ControlOrMeta+f');
   await search.waitFor();
   await page.waitForFunction(() => document.activeElement?.id === 'history-search');
   await search.fill('no-such-item-123');
   await rows.first().waitFor({ state: 'detached' });
   assert.equal(await toolbar.getByRole('button', { name: 'Clear search' }).count(), 1);
-  await page.keyboard.press('Control+f');
+  await page.keyboard.press('ControlOrMeta+f');
   await toolbar.waitFor({ state: 'hidden' });
   assert.equal(await page.locator('.filter-bar').count(), 0);
   await page.waitForFunction(() => document.activeElement?.matches('.history-scroll'));
   await rows.first().waitFor();
-  await page.keyboard.press('Control+f');
+  await page.keyboard.press('ControlOrMeta+f');
   await search.waitFor();
   assert.equal(await search.inputValue(), '');
   // Ctrl+C in the search field retains the browser's normal text-copy behavior.
   await page.locator('#history-search').fill('search text');
   await page.locator('#history-search').selectText();
-  await page.keyboard.press('Control+c');
+  await page.keyboard.press('ControlOrMeta+c');
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'search text');
   await page.locator('#history-search').fill('');
   await rows.first().waitFor();
   await textRows.nth(0).click();
-  await textRows.nth(1).click({ modifiers: ['Control'] });
+  await textRows.nth(1).click({ modifiers: ['ControlOrMeta'] });
   await textRows.nth(0).click({ button: 'right' });
   assert.equal(await page.locator('.clip-row.selected').count(), 2);
   assert.equal(await page.getByTestId('copy-history-item').count(), 1);
@@ -168,7 +168,7 @@ try {
   await search.fill('');
   await rows.first().waitFor();
   await rows.nth(0).click();
-  await rows.nth(1).click({ modifiers: ['Control'] });
+  await rows.nth(1).click({ modifiers: ['ControlOrMeta'] });
   await page.locator('#history-search').fill('no-such-item-123');
   await page.waitForFunction(() => !document.querySelector('.clip-row.selected'));
   await page.getByTestId('footer-settings').click();
@@ -188,7 +188,7 @@ try {
   await toolbar.waitFor();
   assert.deepEqual(errors, []);
   console.log(
-    'PASS multi-selection: light/dark, toggle/range/arrows/select-all, Ctrl+C merged copy, consecutive Delete/focus/undo, minimal context menu, blank deselection, native input copy, query reset',
+    'PASS multi-selection: light/dark, toggle/range/arrows/select-all, merged copy shortcut, consecutive Delete/focus/undo, minimal context menu, blank deselection, native input copy, query reset',
   );
 } finally {
   await browser.close();

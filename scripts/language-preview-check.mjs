@@ -39,6 +39,9 @@ try {
     await page.locator('#language').selectOption('system');
     await page.waitForFunction((locale) => document.documentElement.lang === locale, systemLocale);
     await page.locator('.modal-heading .icon-button').click();
+    if (!(await page.locator('#history-search').isVisible())) {
+      await page.locator('.search-toggle').click();
+    }
     await page.locator('#history-search').fill('[');
     await page
       .getByRole('button', {

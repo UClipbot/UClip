@@ -45,6 +45,9 @@ try {
     );
     await page.reload();
     await page.locator('.row-main').first().waitFor();
+    if (!(await page.locator('#history-search').isVisible())) {
+      await page.locator('.search-toggle').click();
+    }
     await page.locator('#history-search').focus();
     await hover(page, 'note-1');
     assert.equal(await page.evaluate(() => document.activeElement.id), 'history-search');
