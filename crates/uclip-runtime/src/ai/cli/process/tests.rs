@@ -74,6 +74,97 @@ fn maps_codex_vendor_targets_by_platform_and_arch() {
     assert_eq!(codex_vendor_target("freebsd", "x86_64"), None);
 }
 
+#[cfg(windows)]
+mod windows {
+    use super::super::{
+        discovery::{codex_vendor_target, resolve_with, Env, Protocol},
+        AiError, AiProvider,
+    };
+    use std::{env, fs, path::Path};
+
+    fn copy_exe(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(env::current_exe().unwrap(), path).unwrap();
+    }
+
+    #[test]
+    fn broken_npm_codex_does_not_mask_the_desktop_cli() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let npm = home.join("AppData/Roaming/npm");
+        let Some((pkg, target)) = codex_vendor_target("windows", env::consts::ARCH) else {
+            return;
+        };
+        let vendor = npm
+            .join("node_modules/@openai/codex/node_modules/@openai")
+            .join(pkg)
+            .join("vendor")
+            .join(target)
+            .join("bin/codex.exe");
+        fs::create_dir_all(vendor.parent().unwrap()).unwrap();
+        // Keep a real PE header but truncate the executable in the middle of a section.
+        let mut header = [0; 4096];
+        fs::File::open(env::current_exe().unwrap())
+            .unwrap()
+            .read_exact(&mut header)
+            .unwrap();
+        fs::write(&vendor, header).unwrap();
+        let env = Env {
+            home: Some(home.to_owned()),
+            data_dir: Some(home.join("AppData/Roaming")),
+            ..Env::default()
+        };
+        assert_eq!(
+            resolve_with(AiProvider::Codex, "", &env),
+            Err(AiError::CliNotFound)
+        );
+        let desktop = home.join(".codex/packages/app-server-daemon/current/bin/codex.exe");
+        copy_exe(&desktop);
+        let launch = resolve_with(AiProvider::Codex, "", &env).unwrap();
+        assert_eq!(launch.executable, desktop);
+        assert_eq!(launch.protocol, Protocol::Legacy);
+        // Never silently replace a user-selected path.
+        assert_eq!(
+            resolve_with(AiProvider::Codex, vendor.to_str().unwrap(), &env),
+            Err(AiError::CliNotFound)
+        );
+
+        copy_exe(&vendor);
+        assert_eq!(
+            resolve_with(AiProvider::Codex, "", &env)
+                .unwrap()
+                .executable,
+            vendor
+        );
+    }
+
+    #[test]
+    fn codex_honors_custom_home_and_preserves_launcher_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let bin = home.join("bin");
+        let custom = home.join("custom codex");
+        let desktop = custom.join("packages/app-server-daemon/current/bin/codex.exe");
+        copy_exe(&desktop);
+        let env = Env {
+            home: Some(home.to_owned()),
+            codex_home: Some(custom.into_os_string()),
+            path: Some(bin.clone().into_os_string()),
+            ..Env::default()
+        };
+        let resolve = || resolve_with(AiProvider::Codex, "", &env).unwrap();
+        assert_eq!(resolve().executable, desktop);
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("codex.exe"), b"invalid").unwrap();
+        let launcher = bin.join("codex.cmd");
+        fs::write(&launcher, b"@echo off").unwrap();
+        assert_eq!(resolve().executable, launcher);
+        fs::write(bin.join("codex-acp.bat"), b"@echo off").unwrap();
+        assert_eq!(resolve().protocol, Protocol::Acp);
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     use super::super::{

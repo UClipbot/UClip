@@ -99,6 +99,15 @@ impl Env {
         Some(home.join(dir.strip_prefix("~").ok()?))
     }
 
+    fn codex_root(&self) -> Option<PathBuf> {
+        self.dir(&self.codex_home).or_else(|| {
+            self.home
+                .as_deref()
+                .filter(|h| h.is_absolute())
+                .map(|h| h.join(".codex"))
+        })
+    }
+
     fn install_dirs(&self, provider: AiProvider) -> Vec<PathBuf> {
         let home = self.home.as_deref().filter(|p| p.is_absolute());
         let mut dirs = Vec::new();
@@ -106,10 +115,7 @@ impl Env {
             if let Some(install) = self.dir(&self.codex_install_dir) {
                 dirs.extend([install.clone(), install.join("bin")]);
             }
-            if let Some(root) = self
-                .dir(&self.codex_home)
-                .or_else(|| home.map(|h| h.join(".codex")))
-            {
+            if let Some(root) = self.codex_root() {
                 let current = root.join("packages/standalone/current");
                 dirs.extend([current.join("bin"), current]);
             }
@@ -191,6 +197,10 @@ pub(super) fn resolve_with(provider: AiProvider, path: &str, env: &Env) -> Resul
         if !exe.is_absolute() || !executable(&exe) {
             return None;
         }
+        #[cfg(windows)]
+        if provider == AiProvider::Codex && invalid_windows_image(&exe) {
+            return None;
+        }
 
         let node = if cfg!(windows) { "node.exe" } else { "node" };
         let mut path = None;
@@ -266,7 +276,48 @@ pub(super) fn resolve_with(provider: AiProvider, path: &str, env: &Env) -> Resul
             }
         }
     }
+    // Codex Desktop can maintain its own CLI without installing a PATH launcher.
+    // Prefer a working standalone or npm CLI over the desktop-managed version.
+    #[cfg(windows)]
+    if provider == AiProvider::Codex {
+        if let Some(root) = env.codex_root() {
+            let exe = root.join("packages/app-server-daemon/current/bin/codex.exe");
+            return prepare(exe, protocol).ok_or(AiError::CliNotFound);
+        }
+    }
     Err(AiError::CliNotFound)
+}
+
+#[cfg(windows)]
+fn invalid_windows_image(path: &Path) -> bool {
+    use windows::{
+        core::{HRESULT, HSTRING},
+        Win32::{
+            Foundation::{ERROR_BAD_EXE_FORMAT, ERROR_EXE_MACHINE_TYPE_MISMATCH},
+            Storage::FileSystem::GetBinaryTypeW,
+            System::WindowsProgramming::{SCS_32BIT_BINARY, SCS_64BIT_BINARY},
+        },
+    };
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return false;
+    }
+    // An interrupted npm install may leave an EXE with a valid header but missing
+    // sections. Reject only definite format errors: app execution aliases may
+    // be launchable even when Windows cannot inspect their contents.
+    let name = HSTRING::from(path.as_os_str());
+    let mut kind = 0;
+    // SAFETY: name is NUL-terminated and kind is writable for the duration of the call.
+    match unsafe { GetBinaryTypeW(&name, &mut kind) } {
+        // Windows also reports success for short, malformed files classified as DOS.
+        Ok(()) => !matches!(kind, SCS_32BIT_BINARY | SCS_64BIT_BINARY),
+        Err(error) => {
+            error.code() == HRESULT::from_win32(ERROR_BAD_EXE_FORMAT.0)
+                || error.code() == HRESULT::from_win32(ERROR_EXE_MACHINE_TYPE_MISMATCH.0)
+        }
+    }
 }
 
 fn executable(path: &Path) -> bool {
