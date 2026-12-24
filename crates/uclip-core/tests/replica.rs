@@ -845,6 +845,7 @@ fn restores_in_an_enrolled_library_use_the_shared_capacity() {
     let policy = store.capture_policy().unwrap();
     store
         .update_capture_policy(uclip_core::UpdateCapturePolicy {
+            short_text_filter: None,
             enabled: true,
             exclude_pattern: String::new(),
             max_items: 1,
@@ -1474,4 +1475,29 @@ fn server_upload_requires_a_current_shared_local_reference() {
             expected_revision: "2".into()
         })
         .is_err());
+}
+
+#[test]
+fn received_capture_keys_follow_remote_edits_without_merging_independent_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = storage(&dir.path().join("a"));
+    let mut b = storage(&dir.path().join("b"));
+    let capture =
+        |s: &mut Storage, text: &str| s.capture(ClipPayload::Text(text.into())).unwrap().unwrap();
+    let first = capture(&mut a, " remote ");
+    let second = capture(&mut b, "remote");
+    transfer(&mut a, &mut b);
+    assert_ne!(first, second);
+    assert_eq!(history_items(&b, false).len(), 2);
+    a.edit_clip(EditClip {
+        clip: ClipVersion {
+            id: first.clone(),
+            expected_revision: "0".into(),
+        },
+        content: EditableContent::Text("other\r\ntext".into()),
+    })
+    .unwrap();
+    transfer(&mut a, &mut b);
+    assert_eq!(capture(&mut b, "other\ntext"), first);
+    assert_eq!(capture(&mut b, " remote\n"), second);
 }

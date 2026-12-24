@@ -78,11 +78,28 @@ impl AiService {
         count: usize,
         progress: impl Fn(u32, u32, Option<(&Filters, HistoryPage)>),
     ) -> Result<TextScan, AiError> {
+        self.advance_text(core, request_id, &mut scan, count, progress)
+            .await?;
+        Ok(scan)
+    }
+
+    /// Keep validated batches and the frozen remaining versions on interruption.
+    pub async fn advance_text(
+        &self,
+        core: &CoreService,
+        request_id: String,
+        state: &mut TextScan,
+        count: usize,
+        progress: impl Fn(u32, u32, Option<(&Filters, HistoryPage)>),
+    ) -> Result<(), AiError> {
+        let scan = &mut *state;
         if count == 0 || count > scan.remaining() {
             return Err(AiError::Config);
         }
         let criterion = scan.filters.semantic().ok_or(AiError::Config)?.to_owned();
-        self.run_reserved(
+        let mut completed = 0;
+        let checkpoint = &mut completed;
+        let reserved = self.run_reserved(
             request_id,
             scan.revision.clone(),
             std::future::ready(Ok(criterion)),
@@ -125,6 +142,7 @@ impl AiService {
                     let changed = !marks.is_empty();
                     scan.filters.mark_items(marks);
                     checked += batch.len();
+                    *checkpoint = checked;
                     let preview = if changed && checked < count {
                         let (page, versions) = core
                             .filter_history_snapshot(scan.filters.history_filter()?, 100)
@@ -137,11 +155,13 @@ impl AiService {
                     };
                     progress(checked as u32, 0, preview);
                 }
-                scan.candidates.drain(..count);
-                Ok(scan)
+                Ok(())
             },
-        )
-        .await
+        );
+        let outcome = reserved.await;
+        // A cancelled future does not run cleanup inside the reservation.
+        state.candidates.drain(..completed);
+        outcome
     }
 }
 

@@ -1,3 +1,4 @@
+pub(crate) mod capture;
 mod format;
 
 pub use format::HistoryContentFormat;
@@ -189,10 +190,7 @@ impl ClipPayload {
     pub fn fingerprint(&self) -> Vec<u8> {
         let mut hash = Sha256::new();
         match self {
-            Self::Text(text) => {
-                hash.update(b"text\0");
-                hash.update(text.as_bytes());
-            }
+            Self::Text(text) => return capture::text_fingerprint(text),
             Self::Image {
                 width,
                 height,
@@ -266,7 +264,8 @@ pub(crate) fn read_capture_policy(
     connection: &rusqlite::Connection,
 ) -> Result<CapturePolicy, AppError> {
     Ok(connection.query_row(
-        "SELECT enabled,exclude_pattern,max_items,revision FROM capture_policy WHERE singleton=1",
+        "SELECT enabled,exclude_pattern,max_items,revision,filter_short_text,min_chars,min_word_chars
+         FROM capture_policy WHERE singleton=1",
         [],
         |row| {
             Ok(CapturePolicy {
@@ -274,6 +273,11 @@ pub(crate) fn read_capture_policy(
                 exclude_pattern: row.get(1)?,
                 max_items: row.get(2)?,
                 revision: row.get::<_, i64>(3)?.to_string(),
+                short_text_filter: crate::ShortTextFilter {
+                    enabled: row.get(4)?,
+                    min_chars: row.get(5)?,
+                    min_word_chars: row.get(6)?,
+                },
             })
         },
     )?)
@@ -313,6 +317,10 @@ impl Storage {
         request: UpdateCapturePolicy,
     ) -> Result<CapturePolicy, AppError> {
         pattern(&request.exclude_pattern, false)?;
+        let filter = request.short_text_filter;
+        if filter.is_some_and(|f| f.min_chars > 1000 || f.min_word_chars > 1000) {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
         let max_items = request.max_items.clamp(1, MAX_HISTORY_ITEMS_PER_TAB);
         let revision: i64 = request
             .expected_revision
@@ -325,7 +333,14 @@ impl Storage {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tx.execute("UPDATE capture_policy SET enabled=?1,exclude_pattern=?2,max_items=?3,revision=revision+1 WHERE singleton=1 AND revision=?4", params![request.enabled, request.exclude_pattern, max_items, revision])?;
+        let changed = tx.execute(
+            "UPDATE capture_policy SET enabled=?1,exclude_pattern=?2,max_items=?3,revision=revision+1,
+                filter_short_text=coalesce(?5,filter_short_text),
+                min_chars=coalesce(?6,min_chars),min_word_chars=coalesce(?7,min_word_chars)
+             WHERE singleton=1 AND revision=?4",
+            params![request.enabled, request.exclude_pattern, max_items, revision,
+                filter.map(|f| f.enabled), filter.map(|f| f.min_chars), filter.map(|f| f.min_word_chars)],
+        )?;
         if changed != 1 {
             return Err(AppError::new(ErrorCode::Conflict));
         }
@@ -423,18 +438,39 @@ impl Storage {
             ),
         };
         let fingerprint = payload.fingerprint();
+        let text_key = match &payload {
+            ClipPayload::Text(text) if captured => Some(capture::text_key(text, &fingerprint)),
+            _ => None,
+        };
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let policy = read_capture_policy(&tx)?;
-        if (captured && !policy.enabled) || !allowed_by_capture_policy(&payload, &policy)? {
+        if (captured
+            && (!policy.enabled
+                || matches!(&payload, ClipPayload::Text(text) if policy.short_text_filter.excludes(text))))
+            || !allowed_by_capture_policy(&payload, &policy)?
+        {
             return Ok(None);
         }
         // Fingerprints are not identities. Only the unclassified, unpinned capture scope deduplicates.
         if let Some(id) = &collection_id {
             crate::collections::ensure_collection(&tx, id)?;
         }
-        let existing: Option<String> = if captured {
+        let existing: Option<String> = if let Some(key) = &text_key {
+            // A library can already contain multiple variants. Prefer an exact
+            // match, then the most recent capture, without deleting other IDs.
+            tx.query_row(
+                "SELECT c.id FROM capture_text_keys k JOIN clips c ON c.id=k.id
+                 WHERE k.key=?1 AND c.kind='text' AND c.origin='capture'
+                   AND c.pinned=0 AND c.deleted=0 AND c.collection IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM replica_local_clips l WHERE l.id=c.id)
+                 ORDER BY c.fingerprint=?2 DESC,c.captured_at DESC,c.sequence DESC,c.id LIMIT 1",
+                params![key.as_ref(), fingerprint],
+                |row| row.get(0),
+            )
+            .optional()?
+        } else if captured {
             tx.query_row("SELECT id FROM clips WHERE fingerprint=?1 AND origin='capture' AND pinned=0 AND deleted=0 AND collection IS NULL
                 AND NOT EXISTS (SELECT 1 FROM replica_local_clips l WHERE l.id=clips.id)
                 AND NOT EXISTS (SELECT 1 FROM replica_files f,replica_state s WHERE f.id=clips.id AND f.device<>s.device) LIMIT 1", [&fingerprint], |r| r.get(0)).optional()?
@@ -452,12 +488,16 @@ impl Storage {
         let revision: i64 = tx.query_row(
             "INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,captured_at,sequence,origin,collection,revision,source_app,source_host)
              VALUES(?1,?2,?3,X'',?4,?5,?6,?7,?8,?9,?10,?11,0,?12,?13)
-             ON CONFLICT(id) DO UPDATE SET captured_at=excluded.captured_at,sequence=excluded.sequence,revision=clips.revision+1,source_app=excluded.source_app,source_host=excluded.source_host
+             ON CONFLICT(id) DO UPDATE SET text=excluded.text,fingerprint=excluded.fingerprint,
+                captured_at=excluded.captured_at,sequence=excluded.sequence,revision=clips.revision+1,source_app=excluded.source_app,source_host=excluded.source_host
              RETURNING revision",
             params![id, kind_name(kind), text, width, height, count, fingerprint, now(), sequence, if captured {"capture"} else {"manual"}, collection_id, source_app, self.source_host],
             |row| row.get(0),
         )?;
         if is_new {
+            if let Some(key) = text_key {
+                capture::set_text_key(&tx, &id, &key)?;
+            }
             set_clip_blob(&tx, &id, &data)?;
         }
         if let Some(collection) = collection_id.as_deref() {
@@ -1317,12 +1357,19 @@ impl Storage {
             return Err(AppError::new(ErrorCode::Excluded));
         }
         let id = request.clip.id;
+        let fingerprint = payload.fingerprint();
         let previous_bytes = history_payload_bytes(&tx)?;
         if tx.execute(
             "UPDATE clips SET text=?1,file_count=?2,fingerprint=?3,captured_at=?4,revision=revision+1 WHERE id=?5 AND deleted=0 AND revision=?6",
-            params![text, count as u32, payload.fingerprint(), now(), id, mutation_revision(&request.clip.expected_revision)?],
+            params![text, count as u32, fingerprint, now(), id, mutation_revision(&request.clip.expected_revision)?],
         )? != 1 {
             return Err(AppError::new(ErrorCode::Conflict));
+        }
+        if let ClipPayload::Text(text) = &payload {
+            tx.execute(
+                "UPDATE capture_text_keys SET key=?1 WHERE id=?2",
+                params![capture::text_key(text, &fingerprint).as_ref(), id],
+            )?;
         }
         prune(&tx, policy.max_items, Some(&id))?;
         enforce_local_payload_budget(&tx, previous_bytes, &id, "[]")?;
@@ -2751,6 +2798,7 @@ mod disk_tests {
         let mut storage = Storage::open(&directory.path().join("full.sqlite3")).unwrap();
         storage
             .update_capture_policy(UpdateCapturePolicy {
+                short_text_filter: None,
                 enabled: true,
                 exclude_pattern: String::new(),
                 max_items: 500,

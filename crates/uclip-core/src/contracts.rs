@@ -210,10 +210,19 @@ pub enum ClipKind {
     Files,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShortTextFilter {
+    pub enabled: bool,
+    pub min_chars: u32,
+    pub min_word_chars: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CapturePolicy {
     pub enabled: bool,
+    pub short_text_filter: ShortTextFilter,
     pub exclude_pattern: String,
     pub max_items: u32,
     pub revision: String,
@@ -223,6 +232,8 @@ pub struct CapturePolicy {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateCapturePolicy {
     pub enabled: bool,
+    /// Omitted or null when only toggling capture or updating older preferences.
+    pub short_text_filter: Option<ShortTextFilter>,
     pub exclude_pattern: String,
     pub max_items: u32,
     pub expected_revision: String,

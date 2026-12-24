@@ -35,6 +35,7 @@ fn pin(storage: &mut Storage, id: &str, pinned: bool) -> ClipPinSnapshot {
 fn policy(storage: &mut Storage, max_items: u32) {
     storage
         .update_capture_policy(UpdateCapturePolicy {
+            short_text_filter: None,
             enabled: true,
             exclude_pattern: String::new(),
             max_items,
@@ -210,6 +211,7 @@ fn pinned_capture_is_separate_from_new_capture_and_capacity_protects_pins() {
     assert_eq!(s.history_revision().unwrap(), before);
     assert_eq!(
         s.update_capture_policy(UpdateCapturePolicy {
+            short_text_filter: None,
             enabled: true,
             exclude_pattern: String::new(),
             max_items: 1,

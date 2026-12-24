@@ -1,16 +1,18 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type Ref } from 'react';
 import { t } from '../i18n';
-import { aiClient, type ImageInsight, type ScanOffer } from '../platform/ai';
+import { aiClient, aiErrorMessageKey, type ImageInsight, type ScanOffer } from '../platform/ai';
 import './aiImages.css';
 
 export function ImageScanOffer({
   offer,
   destination,
+  confirmRef,
   onConfirm,
   onSkip,
 }: {
   offer: ScanOffer;
   destination: string;
+  confirmRef: Ref<HTMLButtonElement>;
   onConfirm: (count: number) => void;
   onSkip: () => void;
 }) {
@@ -23,8 +25,40 @@ export function ImageScanOffer({
   const nextStart = checked + 1;
   const nextEnd = checked + selected;
   const isText = offer.kind === 'text';
+  const interrupted = offer.interrupted;
+  const isPaused = interrupted === 'cancelled';
+  const confirmKey = isText
+    ? interrupted
+      ? selected === 1
+        ? 'ai_text_scan_resume_confirm_one'
+        : 'ai_text_scan_resume_confirm'
+      : selected === 1
+        ? 'ai_text_scan_confirm_one'
+        : 'ai_text_scan_confirm'
+    : interrupted
+      ? selected === 1
+        ? 'ai_scan_resume_confirm_one'
+        : 'ai_scan_resume_confirm'
+      : selected === 1
+        ? 'ai_scan_confirm_one'
+        : 'ai_scan_confirm';
   return (
     <div className="ai-scan" data-testid={isText ? 'ai-text-scan' : 'ai-image-scan'}>
+      {interrupted && (
+        <div
+          className={
+            isPaused
+              ? 'ai-scan-interrupted ai-scan-interrupted--paused'
+              : 'ai-scan-interrupted ai-scan-interrupted--error'
+          }
+          role={isPaused ? 'status' : 'alert'}
+        >
+          <p className="ai-scan-interrupted-reason">
+            {isPaused ? t('ai_scan_paused') : t(aiErrorMessageKey(interrupted))}
+          </p>
+          <p className="ai-scan-interrupted-hint">{t('ai_scan_resume_hint')}</p>
+        </div>
+      )}
       <strong>
         {t(isText ? 'ai_text_scan_more' : 'ai_scan_more', { 0: checked, 1: total, 2: remaining })}
       </strong>
@@ -75,18 +109,10 @@ export function ImageScanOffer({
           className="primary-button ai-result-btn"
           type="button"
           data-testid="ai-scan-confirm"
+          ref={confirmRef}
           onClick={() => onConfirm(selected)}
         >
-          {t(
-            isText
-              ? selected === 1
-                ? 'ai_text_scan_confirm_one'
-                : 'ai_text_scan_confirm'
-              : selected === 1
-                ? 'ai_scan_confirm_one'
-                : 'ai_scan_confirm',
-            { 0: selected },
-          )}
+          {t(confirmKey, { 0: selected })}
         </button>
         <button
           className="secondary-button ai-result-btn"

@@ -101,9 +101,15 @@ export type ClipTransferBatch = { completed: Array<ClipTransferSnapshot>, failur
 
 export type ClipKind = "text" | "image" | "files";
 
-export type CapturePolicy = { enabled: boolean, excludePattern: string, maxItems: number, revision: string, };
+export type ShortTextFilter = { enabled: boolean, minChars: number, minWordChars: number, };
 
-export type UpdateCapturePolicy = { enabled: boolean, excludePattern: string, maxItems: number, expectedRevision: string, };
+export type CapturePolicy = { enabled: boolean, shortTextFilter: ShortTextFilter, excludePattern: string, maxItems: number, revision: string, };
+
+export type UpdateCapturePolicy = { enabled: boolean,
+/**
+ * Omitted or null when only toggling capture or updating older preferences.
+ */
+shortTextFilter: ShortTextFilter | null, excludePattern: string, maxItems: number, expectedRevision: string, };
 
 export type HistoryQuery = { query: string, regex: boolean, kind: ClipKind | null, pinnedOnly: boolean, collectionId: string | null, offset: number, expectedRevision: string | null, };
 

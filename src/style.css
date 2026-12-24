@@ -2360,9 +2360,44 @@ body.settings-window .modal > .settings-feedback {
 .settings-card--padded .policy-field {
   margin: 12px 0 0;
 }
-.settings-card--padded .policy-field + .policy-field {
+.settings-card--padded .policy-field + .policy-field,
+.settings-card--padded .policy-group + .policy-field {
   padding-top: 12px;
   border-top: 1px solid var(--border-subtle);
+}
+.settings-card--padded .policy-group {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+.policy-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 28px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  cursor: pointer;
+}
+.policy-toggle-row > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.policy-toggle-row input[type='checkbox'] {
+  flex-shrink: 0;
+  margin: 0;
+}
+.policy-toggle-row:has(input:disabled) {
+  cursor: default;
+  color: var(--muted);
+}
+.policy-number-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
+  gap: 10px;
+  margin-top: 10px;
 }
 .settings-content .setting-row {
   min-height: 44px;
@@ -2495,6 +2530,33 @@ body.settings-window .modal > .settings-feedback {
 .settings-content .policy-field input[type='number'],
 .settings-content .capture-settings .policy-field input {
   font-family: ui-monospace, 'Cascadia Code', 'SFMono-Regular', Menlo, monospace;
+}
+.settings-card--padded .policy-number-grid .policy-field {
+  margin: 0;
+  padding-top: 0;
+  border-top: 0;
+  justify-content: space-between;
+  min-width: 0;
+}
+.settings-content .policy-group .policy-group-hint {
+  margin: 6px 0 0;
+  line-height: 1.5;
+}
+.settings-content .policy-group .policy-field-error {
+  margin: 6px 0 0;
+  line-height: 1.45;
+  color: var(--danger);
+}
+.settings-content .policy-field input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+.settings-content .policy-field input[aria-invalid='true']:focus {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 2px var(--danger-background);
+}
+.policy-number-grid input:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 .settings-content .settings-feedback {
   margin-top: 8px;

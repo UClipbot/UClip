@@ -6,6 +6,7 @@ function sampleStatus(overrides: Partial<ClipboardStatus> = {}): ClipboardStatus
   return {
     policy: {
       enabled: true,
+      shortTextFilter: { enabled: false, minChars: 3, minWordChars: 5 },
       excludePattern: '',
       maxItems: 30000,
       revision: '0',
@@ -28,6 +29,12 @@ describe('sameClipboardStatus', () => {
     expect(sameClipboardStatus(base, sampleStatus({ historyRevision: '13' }))).toBe(false);
     expect(sameClipboardStatus(base, sampleStatus({ available: false }))).toBe(false);
     expect(sameClipboardStatus(base, sampleStatus({ pasteTarget: true }))).toBe(false);
+    for (const change of [{ enabled: true }, { minChars: 2 }, { minWordChars: 6 }]) {
+      const shortTextFilter = { ...base.policy.shortTextFilter, ...change };
+      expect(
+        sameClipboardStatus(base, sampleStatus({ policy: { ...base.policy, shortTextFilter } })),
+      ).toBe(false);
+    }
     expect(
       sameClipboardStatus(
         base,

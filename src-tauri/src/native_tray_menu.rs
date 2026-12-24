@@ -158,6 +158,7 @@ async fn toggle_capture(app: &AppHandle) -> Result<(), AppError> {
         app.clone(),
         app.state(),
         UpdateCapturePolicy {
+            short_text_filter: None,
             enabled: !policy.enabled,
             exclude_pattern: policy.exclude_pattern,
             max_items: policy.max_items,

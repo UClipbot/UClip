@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
 use crate::{AppError, ErrorCode, Language, SettingsSnapshot, Theme, UpdateSettings};
 
-pub const SCHEMA_VERSION: u32 = 31;
+pub const SCHEMA_VERSION: u32 = 32;
 pub(crate) const APPLICATION_ID: i64 = 0x434c4e58; // Stable database format ID (CLNX), independent of the product name.
 
 /// Owned by one dedicated worker. No Tauri handles or frontend state enter storage.
@@ -322,6 +322,20 @@ impl Storage {
                 [],
             )?;
             tx.pragma_update(None, "user_version", 31)?;
+        }
+        if version < 32 {
+            if !tx
+                .prepare("SELECT 1 FROM pragma_table_info('capture_policy') WHERE name='filter_short_text'")?
+                .exists([])?
+            {
+                tx.execute_batch(
+                    "ALTER TABLE capture_policy ADD COLUMN filter_short_text INTEGER NOT NULL DEFAULT 0 CHECK(filter_short_text IN (0,1));
+                     ALTER TABLE capture_policy ADD COLUMN min_chars INTEGER NOT NULL DEFAULT 3 CHECK(min_chars BETWEEN 0 AND 1000);
+                     ALTER TABLE capture_policy ADD COLUMN min_word_chars INTEGER NOT NULL DEFAULT 5 CHECK(min_word_chars BETWEEN 0 AND 1000);",
+                )?;
+            }
+            crate::history::capture::migrate_text_keys(&tx)?;
+            tx.pragma_update(None, "user_version", 32)?;
         }
         tx.commit()?;
         connection.pragma_update(None, "journal_mode", "WAL")?;

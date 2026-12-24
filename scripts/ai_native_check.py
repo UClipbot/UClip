@@ -31,7 +31,12 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                # The pause test cancels the HTTP request while this reply is held.
+                if not release_response.is_set():
+                    raise
 
     def action(command, **arguments):
         result = invoke(command, arguments)
@@ -140,26 +145,27 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
         cli.write_text("""#!/usr/bin/python3
 import json, sys
 prompt = sys.stdin.read()
+current = prompt.rsplit("User request:", 1)[-1]
 if 'Reply with OK.' not in prompt:
     assert sys.argv[sys.argv.index('--model') + 1] == 'fixture-model'
     assert 'model_reasoning_effort="high"' in sys.argv
 if 'Reply with OK.' in prompt:
     assert '--model' not in sys.argv and not any('model_reasoning_effort' in a for a in sys.argv)
     text = 'OK'
-elif '失败测试' in prompt:
+elif '失败测试' in current:
     sys.exit(1)
-elif '取消测试' in prompt:
+elif '取消测试' in current:
     import time
     time.sleep(15)
     text = json.dumps(dict(kind='text', text='late response'))
-elif '查找包含设计稿或周报的记录' in prompt:
+elif '查找包含设计稿或周报的记录' in current:
     assert 'regex' in prompt and 'base64' in prompt and '项目周报草稿' not in prompt
     assert '你有哪些功能？' in prompt and 'CLI reply' in prompt
     text = json.dumps(dict(kind='tool', name='search_history', arguments=dict(query='设计稿|周报', regex=True)))
-elif '帮我润色这份周报' in prompt:
+elif '帮我润色这份周报' in current:
     assert 'ask_user' in prompt and '项目周报草稿' in prompt and '会议链接' not in prompt
-    if '希望用哪种语气？' in prompt:
-        if '延迟回答测试' in prompt:
+    if '希望用哪种语气？' in current:
+        if '延迟回答测试' in current:
             import time
             time.sleep(15)
         assert '简明正式' in prompt
@@ -428,7 +434,8 @@ print(json.dumps(dict(type='turn.completed')))
             submit(prompt, {'content': 'trash_history({"query":"临时"})'}, '[data-testid=ai-result]')
             assert 'reasoning_effort' not in requests[-1][2]
             check_split('.history-panel')
-            assert '查找临时记录' not in str(requests[-1])
+            assert '查找临时记录' in str(requests[-1])
+            assert '上周的会议链接' not in str(requests[-1])
             assert not execute('return !!document.querySelector(".ai-matches")')
             submit(prompt, tool('trash_history', query=None), '[data-testid=ai-error]')
             assert not execute('return !!document.querySelector(".ai-confirm-trash")')
@@ -620,6 +627,7 @@ print(json.dumps(dict(type='turn.completed')))
             capture('ai-compact')
             submit('再问我一次', tool('ask_user', questions=[first]), '[data-testid=ai-questions]')
             before = len(requests)
+            execute('document.querySelector("[data-testid=ai-other]").scrollIntoView({block:"center"})')
             click('[data-testid=ai-other]')
             field('[data-testid=ai-answer-input]', '不发送的草稿')
             assert execute('''const log = document.querySelector(".ai-thread");
@@ -633,7 +641,9 @@ print(json.dumps(dict(type='turn.completed')))
             wait(lambda: long_reply in transcript(), 'long reply')
             check_split('.history-panel')
             assert '只看文本' in transcript() and 'Weekly report draft' not in transcript()
-            assert len(requests[-1][2]['messages']) == 2 and '不发送的草稿' not in str(requests[-1])
+            context = requests[-1][2]['messages']
+            assert len(context) == 4 and '不发送的草稿' not in str(context)
+            assert '只看文本' in context[1]['content'] and json.loads(context[2]['content'])['matches'] == 1
             # Providers can also ask simple questions without a structured tool call.
             listed = '你想要哪种格式？\n1. 表格\n2. 列表\n3. 其他'
             submit('先确定格式', {'content': listed}, '[data-testid=ai-questions]')
@@ -651,7 +661,7 @@ print(json.dumps(dict(type='turn.completed')))
             wait(lambda: '已收到日期' in transcript(), 'answer text question')
             messages = requests[-1][2]['messages']
             assert [m['content'] for m in messages[-3:]] == ['需要确认时间', '你要查哪一天？', '上周一']
-            assert [m['content'] for m in messages[1:3]] == ['长回复', long_reply]
+            assert [m['content'] for m in messages[3:5]] == ['长回复', long_reply]
             # A filtered window past the first 100 results must not fall back to ordinary history.
             execute("""window.fixtureRows = 'pending';
                 (async () => {
@@ -819,5 +829,85 @@ print(json.dumps(dict(type='turn.completed')))
             assert '15 cm' in execute('return document.querySelector(".ai-temp-preview-body").textContent')
             print('PASS image search approval, local object and OCR hits, unmatched-only rescan, separate AI notes and attached-image OCR', flush=True)
             print('PASS AI split view, interactive questions and retries, CLI and API settings, local search, main row actions, versioned Trash confirmation, explicit attachment, copy and save')
+            # A pause keeps completed batches, never auto-sends the remainder or
+            # replays clip contents into the next planning call.
+            click('[data-testid=ai-new]')
+            from datetime import date
+            for i in range(1, 14):
+                action('create_text', text=f'发版日志 {i:02} · ' + ('构建异常，已回滚' if i in (1, 13) else '构建成功'))
+            question = '帮我从发版日志里找出构建失败的记录'
+            plan = tool('search_history', query='发版日志', semantic='构建失败或回滚')
+            mark = {'content':'{"mark_items":[1]}'}
+            submit(question, plan, confirm)
+            select('.ai-scan select', '13')
+            before = len(requests)
+            release_response.clear()
+            answers.extend([mark, None])
+            click(confirm)
+            wait(lambda: len(requests) == before+2, 'last batch in flight')
+            shown(row)
+            click('[data-testid=ai-cancel]')
+            shown('.ai-scan-interrupted--paused')
+            release_response.set()
+            shown(confirm)
+            assert '12 / 13' in transcript() and '扫描已暂停' in transcript(), transcript()
+            capture('ai-scan-resume')
+            click('[data-testid=footer-ai]')
+            wait(lambda: not execute('return !!document.querySelector("#ai-assistant-panel")?.getClientRects().length'), 'hide paused scan')
+            click('[data-testid=footer-ai]')
+            shown(confirm)
+            for text in ['continue', '继续搜索', question]:
+                field('#ai-prompt-input', text)
+                click('[data-testid=ai-send]')
+                wait(lambda: execute('return document.activeElement.matches(arguments[0])', [confirm]), 'resume confirmation')
+                assert len(requests) == before+2
+            answers.append(mark)
+            click(confirm)
+            wait(lambda: len(requests) == before+3 and not execute('return !!document.querySelector("[data-testid=ai-cancel]")'), 'resume completed')
+            def excerpts(request):
+                return json.loads(request[2]['messages'][-1]['content'])['items']
+            first, cancelled, resumed = map(excerpts, requests[-3:])
+            assert len(first) == 12 and cancelled == resumed and len(resumed) == 1 and resumed[0] not in first
+            assert execute('return document.querySelectorAll(arguments[0]).length', [row]) == 2, transcript()
+            capture('ai-scan-completed')
+            click('[data-testid=ai-new]')
+            submit(question, plan, confirm)
+            select('.ai-scan select', '13')
+            answers.extend([mark, {'content':'{"mark_items":[99]}'}])
+            click(confirm)
+            shown('.ai-scan-interrupted--error')
+            assert '12 / 13' in transcript()
+            capture('ai-scan-interrupted')
+            # A provider may return only the added condition and omit scope.
+            action('create_text', text='其他任务 · 构建异常')
+            submit('再找出包含构建异常的', tool('search_history', query='构建异常'), row)
+            capture('ai-scan-refined')
+            messages = requests[-1][2]['messages']
+            assert 'has the previous result set locally (1 ' in messages[0]['content']
+            assert messages[-3]['content'] == question, messages
+            summary = json.loads(messages[-2]['content'])
+            assert summary['search_history']['semantic'] == '构建失败或回滚'
+            assert (summary['matches'], summary['status'], summary['checked'], summary['remaining']) == (1, 'interrupted', 12, 1)
+            assert '构建异常，已回滚' not in str(messages) and '发版日志 13' not in str(messages) and 'token' not in summary
+            assert execute('return document.querySelectorAll(arguments[0]).length', [row]) == 1, transcript()
+            # A question between two filters must not drop the local snapshot.
+            submit('刚才筛选了多少条？', {'content':'上次筛选有一条。'}, '[data-testid=ai-result]')
+            submit('只要今天的', tool('search_history', **{'from': date.today().isoformat()}), row)
+            assert execute('return document.querySelectorAll(arguments[0]).length', [row]) == 1, transcript()
+            submit('重新搜索所有构建异常', tool('search_history', query='构建异常'), row)
+            assert execute('return document.querySelectorAll(arguments[0]).length', [row]) == 3
+            submit(question, plan, confirm)
+            answers.append({'content':'{"mark_items":[]}'})
+            click(confirm)
+            wait(lambda: '12 / 13' in execute('return document.querySelector(".ai-scan strong")?.innerText || ""'), 'no matches yet')
+            answers.append({'content':'{"mark_items":[99]}'})
+            click(confirm)
+            shown('.ai-scan-interrupted--error')
+            submit('只看置顶的', tool('search_history', pinned=True), results)
+            messages = requests[-1][2]['messages']
+            assert 'has the previous result set locally (0 ' in messages[0]['content']
+            assert json.loads(messages[-2]['content'])['remaining'] == 1
+            assert execute('return document.querySelectorAll(arguments[0]).length', [row]) == 0
+            print('PASS paused scan, fresh approval, retry of only unfinished items and follow-up on partial hits', flush=True)
         finally:
             server.shutdown()

@@ -23,6 +23,8 @@ import {
   describeAttachedClips,
   describeAttachmentRejection,
   extractAiConversationHistory,
+  isAiContinuation,
+  summarizeAiSearch,
   mergeAiAttachments,
   getAiReadiness,
   listedAiQuestion,
@@ -230,6 +232,7 @@ export default function AiAssistantBar({
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const threadRef = useRef<HTMLDivElement>(null);
+  const scanConfirmRef = useRef<HTMLButtonElement>(null);
   const questionRef = useRef<HTMLDivElement>(null);
   const composingRef = useRef(false);
   const mountedRef = useRef(true);
@@ -243,6 +246,7 @@ export default function AiAssistantBar({
     pending: boolean;
     retry?: AiTurn;
     checked?: number;
+    scan?: 'running' | 'pausing';
     sentClips?: AttachedClip[];
   } | null>(null);
   const settingsRevision = useRef(settings.revision);
@@ -463,6 +467,10 @@ export default function AiAssistantBar({
         ),
       });
     }
+    revokeTrashApproval();
+  }
+
+  function revokeTrashApproval() {
     if (!history?.token) return;
     if (active.current?.id === history.requestId) releaseRequest();
     if (latest?.reply.kind === 'history' && !latest.reply.feedback)
@@ -493,6 +501,18 @@ export default function AiAssistantBar({
     }
   }
 
+  function stopRequest() {
+    const request = active.current;
+    if (!request?.pending) return;
+    if (!request.scan) return failRequest('ai_error_cancelled');
+    if (request.scan === 'pausing') return;
+    // The in-flight call returns the matches and a new offer after cancellation.
+    request.scan = 'pausing';
+    void aiClient.pauseScan(request.id).catch((error) => {
+      if (active.current === request) failRequest(aiErrorMessageKey(error));
+    });
+  }
+
   function skipQuestions() {
     if (!latest || latest.reply.kind !== 'questions' || active.current?.pending) return;
     if (latest.reply.originalText && active.current?.id === latest.id) {
@@ -509,14 +529,11 @@ export default function AiAssistantBar({
   function showHistory(id: string, output: HistoryResult, resultId = id) {
     const { filters, total, scan } = output;
     active.current = output.trash || scan ? { id, pending: false } : null;
-    // Keep search metadata, never clip contents, local IDs or approval tokens.
-    const searchSummary =
-      output.trash || (scan && !total)
-        ? undefined
-        : JSON.stringify({ search_history: filters, matches: total });
+    const searchSummary = summarizeAiSearch(output);
     finishTurn(id, { kind: 'history', resultId, filters, total, scan, searchSummary });
-    // Waiting for permission to check uncached images is not a new result.
-    if (scan && !total) return;
+    // Before consent, keep the prior view. Once a scan has run, even an
+    // empty partial result must not accidentally refine an older search.
+    if (scan && !total && !scan.interrupted && scan.remaining === scan.total) return;
     setExpandedId(undefined);
     onPreviewChange({ ...output, requestId: scan?.token ?? id, resultId });
   }
@@ -550,7 +567,7 @@ export default function AiAssistantBar({
         ' · ' +
         t('ai_step_found', { 0: hits }),
     });
-    active.current = { id, pending: true };
+    active.current = { id, pending: true, scan: 'running' };
     const activity = beginActivity(pending(0).progress);
     setTurns((current) => [
       ...current.slice(0, -1),
@@ -732,6 +749,25 @@ export default function AiAssistantBar({
     const turnAttachments = (retry?.attachedClips ?? (imageSearch ? [] : attachedClips)).filter(
       (clip) => !exclusions?.ids.includes(clip.id),
     );
+    if (!answers && !turnAttachments.length) {
+      const continuing = isAiContinuation(question);
+      if (
+        latest?.reply.kind === 'history' &&
+        latest.reply.scan &&
+        active.current?.id === latest.id &&
+        ((!imageSearch && continuing) ||
+          (latest.reply.scan.interrupted && prompt.trim() === latest.prompt))
+      ) {
+        // The user can continue locally without a fresh planning request. Sending
+        // the next batch still requires the separate, explicit confirmation.
+        inputHistory.submit(prompt);
+        setPrompt('');
+        setRecentOpen(false);
+        jumpToLatest();
+        scanConfirmRef.current?.focus();
+        return;
+      }
+    }
     const historyTurns =
       !answers && imageSearch
         ? []
@@ -901,7 +937,7 @@ export default function AiAssistantBar({
       const value = inputHistory.move(up ? -1 : 1, prompt);
       if (value === undefined) return;
       event.preventDefault();
-      revokeApproval();
+      revokeTrashApproval();
       setRecalling(true);
       updatePrompt(value);
       setCommandIndex(0);
@@ -1175,6 +1211,7 @@ export default function AiAssistantBar({
                               key={reply.scan.token}
                               offer={reply.scan}
                               destination={target.summary}
+                              confirmRef={scanConfirmRef}
                               onConfirm={(count) => void scanImages(count)}
                               onSkip={revokeApproval}
                             />
@@ -1309,7 +1346,7 @@ export default function AiAssistantBar({
             placeholder={t('ai_prompt_placeholder')}
             aria-label={t('ai_prompt_label')}
             onChange={(event) => {
-              if (!generating) revokeApproval();
+              if (!generating) revokeTrashApproval();
               setCommandIndex(0);
               setPrompt(event.target.value);
             }}
@@ -1328,7 +1365,7 @@ export default function AiAssistantBar({
               aria-label={t('ai_cancel')}
               title={t('ai_cancel')}
               data-testid="ai-cancel"
-              onClick={() => failRequest('ai_error_cancelled')}
+              onClick={stopRequest}
             >
               <Icon name="stop" size={13} />
               <span>{t('ai_cancel')}</span>

@@ -653,6 +653,7 @@ impl AiService {
             revision,
             prompt,
             history,
+            None,
             clarifications,
             selection,
             attachment,
@@ -669,6 +670,7 @@ impl AiService {
         revision: String,
         prompt: String,
         history: Vec<HistoryTurn>,
+        previous_matches: Option<usize>,
         clarifications: Vec<Clarification>,
         selection: Option<ModelOptions>,
         attachment: impl std::future::Future<Output = Result<Option<AssistantInput>, AiError>>,
@@ -683,7 +685,9 @@ impl AiService {
             selection,
             |target, prompt, clarifications| async move {
                 if let Some(send) = preview { send(StreamEvent::Stage("preparing")); }
-                let (user, images) = match attachment.await? {
+                let attachment = attachment.await?;
+                let previous_matches = previous_matches.filter(|_| attachment.is_none());
+                let (user, images) = match attachment {
                     Some(AssistantInput::Image(image)) => (prompt.trim().to_owned(),
                         vec![vision::encode(image, vision::ATTACHMENT_EDGE).await?]),
                     Some(AssistantInput::Images(images)) => {
@@ -709,14 +713,18 @@ impl AiService {
                     None => (prompt.trim().to_owned(), vec![]),
                 };
                 let (system, mode) = match images.len() {
-                    0 => (tools::instructions(), ChatMode::WithTools),
+                    0 => (tools::instructions(previous_matches), ChatMode::WithTools),
                     1 => (vision::ATTACHMENT_PROMPT.into(), ChatMode::PlainText),
                     n => (format!("{} There are {n} images in display order. Keep them distinct and refer to them by number, starting at 1.", vision::ATTACHMENT_PROMPT), ChatMode::PlainText),
                 };
                 let current_user_index = 1 + history.len() * 2;
                 let messages = build_generate_messages(system, &history, user, &clarifications);
                 if let Some(send) = preview { send(StreamEvent::Stage("waiting")); }
-                self.execute_target(&target, &messages, current_user_index, mode, &images, self.limits.request_timeout, preview).await
+                let mut reply = self.execute_target(&target, &messages, current_user_index, mode, &images, self.limits.request_timeout, preview).await?;
+                if let (Some(_), Reply::Search(filters)) = (previous_matches, &mut reply) {
+                    filters.infer_followup_scope(&prompt);
+                }
+                Ok(reply)
             },
         )
         .await

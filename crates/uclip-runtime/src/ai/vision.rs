@@ -258,12 +258,29 @@ impl AiService {
         count: usize,
         progress: impl Fn(u32, u32, Option<(&Filters, HistoryPage)>),
     ) -> Result<ImageScan, AiError> {
+        self.advance_images(core, request_id, &mut scan, count, progress)
+            .await?;
+        Ok(scan)
+    }
+
+    /// Keep validated batches and the frozen remaining versions on interruption.
+    pub async fn advance_images(
+        &self,
+        core: &CoreService,
+        request_id: String,
+        state: &mut ImageScan,
+        count: usize,
+        progress: impl Fn(u32, u32, Option<(&Filters, HistoryPage)>),
+    ) -> Result<(), AiError> {
+        let scan = &mut *state;
         if count == 0 || count > scan.candidates.len() {
             return Err(AiError::Config);
         }
         let (object, writing) = scan.filters.image_terms();
         let condition = serde_json::json!({"depicted":object, "visible_text":writing}).to_string();
-        self.run_reserved(
+        let mut completed = 0;
+        let checkpoint = &mut completed;
+        let reserved = self.run_reserved(
             request_id,
             scan.revision.clone(),
             std::future::ready(Ok(condition)),
@@ -277,7 +294,7 @@ impl AiService {
                     let images = encode_batch(core, batch).await?;
                     progress(scanned as u32, batch.len() as u32, None);
                     let hits = match self
-                        .scan_encoded_batch(core, &target, &condition, batch, &images, &scan)
+                        .scan_encoded_batch(core, &target, &condition, batch, &images, scan)
                         .await
                     {
                         Ok(hits) => hits,
@@ -291,6 +308,7 @@ impl AiService {
                         Err(err) => return Err(err),
                     };
                     scanned += batch.len();
+                    *checkpoint = scanned;
                     let changed = !hits.is_empty();
                     scan.filters.add_matches(hits);
                     // Publish a usable page only on new matches. The final response supplies its own.
@@ -307,11 +325,13 @@ impl AiService {
                     };
                     progress(scanned as u32, 0, preview);
                 }
-                scan.candidates.drain(..count);
-                Ok(scan)
+                Ok(())
             },
-        )
-        .await
+        );
+        let outcome = reserved.await;
+        // A cancelled future does not run cleanup inside the reservation.
+        state.candidates.drain(..completed);
+        outcome
     }
 
     async fn scan_encoded_batch(

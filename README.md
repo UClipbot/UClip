@@ -82,6 +82,12 @@ On Linux, install the `.deb` or `.rpm` with your package manager. To run the App
 3. **Summon UClip** — Press your main-window global shortcut from the target app (default on Linux X11: <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>).
 4. **Paste back** — Double-click a record or select it and press <kbd>Enter</kbd> to paste into the original app. On macOS, allow UClip in **System Settings → Privacy & Security → Accessibility**. Where automatic paste is unavailable, UClip copies the item to the clipboard for manual paste.
 
+### Text deduplication and short text
+
+Copying the same text again reuses an unpinned, unfiled capture and keeps the latest copy verbatim. Matching ignores outer whitespace and line ending differences while preserving indentation in multiline text and internal spacing. Existing duplicates stay in history.
+
+To skip short copies, enable **Filter short text** in **Settings → Capture** and save the rules. The filter is off by default. Once enabled, it skips text under 3 characters after trimming whitespace and single English words (A–Z or a–z only) under 5 letters. For example, it skips ` ok ` and `test` but keeps `123` and `hello`. Adjust either minimum or set it to 0 to disable that limit. Only new clipboard captures are filtered. Manual entries and existing history are unaffected.
+
 ### Wayland
 
 - **Capture and copy** work in the background with `ext-data-control` or `wlr-data-control`. These protocols support text, images, local file references and `uclip copy`. Without either protocol, focus the main window and choose **Import clipboard**, or select a record and press **Ctrl+C** to copy. Pausing capture disables import.
@@ -135,13 +141,15 @@ In the assistant, type `/` to open the command menu. Use **↑ / ↓** to choose
 
 - Use `/list` to browse clipboard history or `/search invoice` for a local keyword search. Click **Recent searches** or enter `/history` to reopen one of the last 12 distinct searches. UClip runs the saved filters against current records, including new matches. These actions work without a model call.
 - Use `/model` and `/effort` to open the selectors or enter `/model model-name` or `/effort high` directly. Use `/status` for current settings, `/clear` to clear this conversation and its input history, and `/help` for the menu.
-- Search filters and image scan progress stay on this device. Closing the assistant discards the conversation and input history. **Clear searches** removes saved filters and progress while keeping image notes and clipboard records.
+- Hiding the panel keeps the conversation and input history. Start a new conversation or enter `/clear` to clear both. **Clear searches** removes saved filters and progress while keeping image notes and clipboard records.
 
 Right-click a record or a group of selected records and choose **Add to AI**. Each record appears as a card above the input, with a text preview or an image thumbnail. The input keeps your draft. Add more records of the same type or click × on a card to remove it. Attachments go with the next chat message only. Local searches leave them in place. Answers to follow-up questions keep the original attachments for that task.
 
 - **Answer follow-up questions.** Try “Rewrite this text and let me pick the tone first.” When the assistant uses `ask_user`, choose an option or select **Other** to write your own answer. For open questions, type directly. Choose **Submit answers** to continue or **Skip** to end the follow-up. Submitting sends the original request, the attached text and the questions and answers for this task. A new prompt starts independently.
 - **Process text.** Add one or more text records to AI, then ask for a translation or a combined summary. You can attach up to 12 records totaling 64 KiB. When you submit, UClip sends your prompt and the full texts in attachment order in one request. A temporary preview appears at the top of the list on the left. The originals stay unchanged. Copy the answer or choose **Save as new record** to add it to your history with your normal sync settings.
 - **Find records.** Try “Find images copied from Firefox yesterday,” “Find Base64-encoded clips” or “Find notes containing an email address.” UClip checks for likely Base64 text and JSON objects or arrays locally. For other patterns the model can write a regular expression to match text, file paths or notes. Combine these searches with type, source app, collection, pinned state and local dates. Matches stay on your device. Use the same row menus, multi-selection and keyboard shortcuts as in the main list. Pinning, editing or deleting records refreshes the results locally.
+- **Narrow a search.** Try “Only show yesterday’s records” or “Among those matches, find errors.” UClip filters the last matches, respecting any exclusions. Ask for a new search to start from all records. Follow-ups can include earlier questions, filters, counts and scan progress. UClip does not automatically attach the matching records.
+- **Continue a scan.** If you stop a text or image scan or lose the connection, completed batches and their matches remain available in the current conversation. Enter `continue` to return to the confirmation button. Confirm within five minutes to resume at the unfinished batch.
 - **Move matches to Trash.** Try “Delete text records containing ‘temporary’.” Keywords match text or file paths by default. You can also specify notes alone or both content and notes. Review the filters and items before confirming. Each batch can contain up to 100 unpinned records. Submit again if history changes or the five-minute preview expires.
 
 #### Ask about an image or search by content

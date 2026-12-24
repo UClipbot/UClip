@@ -103,6 +103,7 @@ async fn reuses_process_with_isolated_threads_and_does_not_replay_failed_turns()
             revision.clone(),
             s.into(),
             vec![],
+            None,
             vec![],
             None,
             async { Ok(None) },

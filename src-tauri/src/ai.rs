@@ -101,6 +101,8 @@ pub(crate) struct ScanOffer {
     token: String,
     total: usize,
     remaining: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interrupted: Option<AiError>,
 }
 
 #[derive(Serialize)]
@@ -149,6 +151,19 @@ impl Assistant {
         preview: Option<StreamSink<'_>>,
         excluded: Option<Arc<std::collections::HashSet<String>>>,
     ) -> Result<Output, AiError> {
+        // Bind the snapshot once, before planning, so the model's context and the
+        // eventual refinement refer to exactly the same result, including exclusions.
+        let previous = match &request.previous_result {
+            Some(result) if result.generation.is_none() || excluded.is_some() => self
+                .searches
+                .lock()
+                .map_err(|_| AiError::Storage)?
+                .iter()
+                .find(|(key, _)| key == &result.id)
+                .map(|(_, filters)| filters.clone()),
+            _ => None,
+        };
+        let excluded = excluded.unwrap_or_default();
         let reply = if let Some(query) = request.image_search {
             if request.clip.is_some()
                 || request.clips.is_some()
@@ -185,6 +200,7 @@ impl Assistant {
                     request.revision.clone(),
                     request.prompt,
                     request.history.unwrap_or_default(),
+                    previous.as_ref().and_then(|p| p.match_count(&excluded)),
                     request.clarifications.unwrap_or_default(),
                     request.options.clone(),
                     attachment,
@@ -206,19 +222,7 @@ impl Assistant {
             ),
             Reply::Search(mut filters) => {
                 if filters.is_refinement() {
-                    let result = request
-                        .previous_result
-                        .as_ref()
-                        .ok_or(AiError::ScanChanged)?;
-                    if result.generation.is_some() && excluded.is_none() {
-                        return Err(AiError::ScanChanged);
-                    }
-                    let searches = self.searches.lock().map_err(|_| AiError::Storage)?;
-                    let (_, previous) = searches
-                        .iter()
-                        .find(|(key, _)| key == &result.id)
-                        .ok_or(AiError::ScanChanged)?;
-                    filters.refine(previous, &excluded.unwrap_or_default())?;
+                    filters.refine(previous.as_ref().ok_or(AiError::ScanChanged)?, &excluded)?;
                 }
                 Self::search(core, request.revision.clone(), request.options, filters).await?
             }
@@ -313,7 +317,11 @@ impl Assistant {
             ..
         } = &output
         {
-            if scan.is_none() || *total > 0 {
+            if *total > 0
+                || scan.as_ref().is_none_or(|offer| {
+                    offer.interrupted.is_some() || offer.remaining < offer.total
+                })
+            {
                 // Allow the previous and incoming views to overlap until the WebView
                 // releases one of them (including a cancellation racing this reply).
                 // Cached results remain browsable even if the user declines further scanning.
@@ -345,6 +353,7 @@ impl Assistant {
                 token: token.clone(),
                 total,
                 remaining,
+                interrupted: None,
             });
         }
         Ok((
@@ -365,7 +374,7 @@ impl Assistant {
         count: usize,
         progress: impl Fn(ScanProgress),
     ) -> Result<Output, AiError> {
-        let scan = {
+        let mut scan = {
             let mut slot = self.last.lock().map_err(|_| AiError::Storage)?;
             if !matches!(slot.as_ref(), Some((_, LastResult::Scan {token: expected, expires, scan}))
                 if expected == &token && Instant::now() < *expires && count > 0 && count <= scan.remaining())
@@ -402,19 +411,42 @@ impl Assistant {
                 preview,
             });
         };
-        let scan = match scan {
-            Scan::Images(s) => Scan::Images(
+        let outcome = match &mut scan {
+            Scan::Images(s) => {
                 self.service
-                    .scan_images(core, request_id.clone(), s, count, report)
-                    .await?,
-            ),
-            Scan::Text(s) => Scan::Text(
+                    .advance_images(core, request_id.clone(), s, count, report)
+                    .await
+            }
+            Scan::Text(s) => {
                 self.service
-                    .scan_text(core, request_id.clone(), s, count, report)
-                    .await?,
-            ),
+                    .advance_text(core, request_id.clone(), s, count, report)
+                    .await
+            }
         };
-        let (output, last) = Self::scan_results(core, scan).await?;
+        // Only a retryable interruption may offer the remaining frozen versions.
+        // scan_results rebuilds the view and issues a fresh, single-use approval.
+        let interrupted = match outcome {
+            Ok(()) => None,
+            Err(
+                error @ (AiError::Cancelled
+                | AiError::Network
+                | AiError::Timeout
+                | AiError::Rate
+                | AiError::Response
+                | AiError::Truncated
+                | AiError::CliFailed
+                | AiError::Vision
+                | AiError::Limit),
+            ) => Some(error),
+            Err(error) => return Err(error),
+        };
+        let (mut output, last) = Self::scan_results(core, scan).await?;
+        if let Output::History {
+            scan: Some(offer), ..
+        } = &mut output
+        {
+            offer.interrupted = interrupted;
+        }
         self.publish(request_id, &revision, output, last)
     }
 
@@ -827,8 +859,18 @@ pub(crate) async fn clear_image_insight(
 }
 
 #[tauri::command]
-pub(crate) fn cancel_ai(state: State<'_, AppState>, request_id: String) -> Result<(), AiError> {
-    assistant(&state)?.cancel(&request_id)
+pub(crate) fn cancel_ai(
+    state: State<'_, AppState>,
+    request_id: String,
+    pause_scan: Option<bool>,
+) -> Result<(), AiError> {
+    let ai = assistant(&state)?;
+    if pause_scan == Some(true) {
+        // Leave the request slot in place so the scan can publish its progress.
+        ai.service.cancel(&request_id)
+    } else {
+        ai.cancel(&request_id)
+    }
 }
 
 #[tauri::command]

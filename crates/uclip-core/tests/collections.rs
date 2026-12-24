@@ -34,6 +34,7 @@ fn transfer(
 }
 fn policy(s: &mut Storage, max: u32, exclude: &str) {
     s.update_capture_policy(UpdateCapturePolicy {
+        short_text_filter: None,
         enabled: true,
         exclude_pattern: exclude.into(),
         max_items: max,

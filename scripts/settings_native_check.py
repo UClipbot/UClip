@@ -5,6 +5,44 @@ import subprocess
 import time
 
 
+def check_short_text_filter(invoke_current, execute, click, wait, capture):
+    toggle = '.capture-settings .policy-toggle-row input'
+    save = '.capture-settings .primary-button'
+    def saved():
+        return invoke_current('clipboard_status')['value']['policy']['shortTextFilter']
+    def thresholds():
+        return execute("return Array.from(document.querySelectorAll('#short-text-filter-fields input'), e => e.value)")
+    def set_min(value):
+        execute("""
+            const input = document.querySelector('#short-text-filter-fields input');
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, arguments[0]);
+            input.dispatchEvent(new Event('input', {bubbles: true}));
+        """, [value])
+    defaults = dict(enabled=False, minChars=3, minWordChars=5)
+    assert saved() == defaults and thresholds() == []
+    click(toggle)
+    wait(lambda: thresholds() == ['3', '5'], 'default short text thresholds')
+    capture('capture-short-text')
+    for value in ['', '-1', '1.5', '1001']:
+        set_min(value)
+        wait(lambda: execute("return document.querySelector(arguments[0]).disabled && !!document.querySelector('#short-text-filter-error')", [save]), 'invalid threshold blocks save')
+    assert saved() == defaults
+    set_min('4')
+    click(save)
+    wait(lambda: saved() == dict(enabled=True, minChars=4, minWordChars=5), 'custom short text thresholds')
+    wait(lambda: execute('return !document.querySelector(arguments[0]).disabled', [toggle]), 'rules saved')
+    click(toggle)
+    click(save)
+    wait(lambda: saved() == dict(enabled=False, minChars=4, minWordChars=5), 'disable retains thresholds')
+    wait(lambda: execute('return !document.querySelector(arguments[0]).disabled', [toggle]), 'disabled state saved')
+    click(toggle)
+    assert thresholds() == ['4', '5']
+    set_min('3')
+    click(toggle)
+    click(save)
+    wait(lambda: saved() == defaults, 'restored default capture rules')
+
+
 def run(invoke, invoke_current, execute, execute_main, click, close_settings, switch_window, wait, capture, env, directory):
     wait(lambda: execute('return !!document.querySelector("#history-search-panel")?.hidden && !document.querySelector(".collection-sidebar, .detail-panel")'), 'panels collapsed by default')
     click('.search-toggle')
@@ -33,6 +71,7 @@ def run(invoke, invoke_current, execute, execute_main, click, close_settings, sw
         capture('settings-' + page)
     limit_input = '[aria-describedby="history-tab-capacity-hint"]'
     wait(lambda: execute('return document.querySelector(arguments[0])?.value === "30000"', [limit_input]), 'default local tab capacity')
+    check_short_text_filter(invoke_current, execute, click, wait, capture)
     execute("""
         const input = document.querySelector(arguments[0]);
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "35000");

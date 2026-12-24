@@ -43,6 +43,7 @@ fn main() {
         ClipTransferSnapshot::decl(&config),
         ClipTransferBatch::decl(&config),
         ClipKind::decl(&config),
+        ShortTextFilter::decl(&config),
         CapturePolicy::decl(&config),
         UpdateCapturePolicy::decl(&config),
         HistoryQuery::decl(&config),

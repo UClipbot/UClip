@@ -189,6 +189,13 @@ const AiAssistantBar = lazy(() => import('./components/AiAssistantBar'));
 const AiSettings = lazy(() => import('./components/AiSettings'));
 const PluginSettings = lazy(() => import('./components/PluginSettings'));
 
+const SHORT_TEXT_FILTER_MAX = 1000;
+
+function parseShortTextThreshold(raw: string): number | null {
+  const n = Number(raw);
+  return /^\d+$/.test(raw) && n <= SHORT_TEXT_FILTER_MAX ? n : null;
+}
+
 const viewTitles: Record<View, string> = {
   all: 'all_history',
   pinned: 'pinned',
@@ -543,11 +550,23 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
   const [policyPattern, setPolicyPattern] = useState('');
   const [policyMax, setPolicyMax] = useState<number | ''>(MAX_HISTORY_ITEMS_PER_TAB);
   const [policyMaxAdjusted, setPolicyMaxAdjusted] = useState(false);
+  const [shortTextFilterEnabled, setShortTextFilterEnabled] = useState(false);
+  const [shortTextMinChars, setShortTextMinChars] = useState('');
+  const [shortTextMinWordChars, setShortTextMinWordChars] = useState('');
+  const parsedShortTextMinChars = parseShortTextThreshold(shortTextMinChars);
+  const parsedShortTextMinWordChars = parseShortTextThreshold(shortTextMinWordChars);
+  const shortTextMinCharsInvalid = shortTextFilterEnabled && parsedShortTextMinChars === null;
+  const shortTextMinWordCharsInvalid =
+    shortTextFilterEnabled && parsedShortTextMinWordChars === null;
+  const shortTextFilterInvalid = shortTextMinCharsInvalid || shortTextMinWordCharsInvalid;
   useEffect(() => {
     if (live.status) {
       setPolicyPattern(live.status.policy.excludePattern);
       setPolicyMax(live.status.policy.maxItems);
       setPolicyMaxAdjusted(false);
+      setShortTextFilterEnabled(live.status.policy.shortTextFilter.enabled);
+      setShortTextMinChars(String(live.status.policy.shortTextFilter.minChars));
+      setShortTextMinWordChars(String(live.status.policy.shortTextFilter.minWordChars));
     }
   }, [live.status?.policy.revision]);
   const selected = result.items.find((clip) => clip.id === selectedId) ?? result.items[0];
@@ -1132,10 +1151,17 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
     if (!live.status) return;
     const policy = live.status.policy;
     const maxItems = draft ? policyMax : policy.maxItems;
-    if (maxItems === '') return;
+    if (maxItems === '' || (draft && shortTextFilterInvalid)) return;
     try {
       await live.updatePolicy({
         enabled,
+        shortTextFilter: draft
+          ? {
+              enabled: shortTextFilterEnabled,
+              minChars: parsedShortTextMinChars ?? policy.shortTextFilter.minChars,
+              minWordChars: parsedShortTextMinWordChars ?? policy.shortTextFilter.minWordChars,
+            }
+          : null,
         excludePattern: draft ? policyPattern : policy.excludePattern,
         maxItems,
         expectedRevision: policy.revision,
@@ -4920,6 +4946,82 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                         onChange={(event) => setPolicyPattern(event.target.value)}
                       />
                     </label>
+                    <div className="policy-group">
+                      <label className="policy-toggle-row">
+                        <span>{t('short_text_filter')}</span>
+                        <input
+                          type="checkbox"
+                          checked={shortTextFilterEnabled}
+                          disabled={!live.status || live.mutating}
+                          aria-controls={
+                            shortTextFilterEnabled ? 'short-text-filter-fields' : undefined
+                          }
+                          aria-describedby="short-text-filter-hint"
+                          onChange={(event) =>
+                            setShortTextFilterEnabled(event.currentTarget.checked)
+                          }
+                        />
+                      </label>
+                      {shortTextFilterEnabled && (
+                        <div id="short-text-filter-fields" className="policy-number-grid">
+                          {(
+                            [
+                              [
+                                'short_text_min_chars',
+                                shortTextMinChars,
+                                setShortTextMinChars,
+                                shortTextMinCharsInvalid,
+                              ],
+                              [
+                                'short_text_min_word_chars',
+                                shortTextMinWordChars,
+                                setShortTextMinWordChars,
+                                shortTextMinWordCharsInvalid,
+                              ],
+                            ] as const
+                          ).map(([label, value, setValue, invalid]) => (
+                            <label key={label} className="policy-field">
+                              <span>{t(label)}</span>
+                              <input
+                                type="number"
+                                inputMode="numeric"
+                                min={0}
+                                max={SHORT_TEXT_FILTER_MAX}
+                                step={1}
+                                dir="ltr"
+                                value={value}
+                                disabled={!live.status || live.mutating}
+                                aria-invalid={invalid || undefined}
+                                aria-describedby={
+                                  invalid
+                                    ? 'short-text-filter-error short-text-filter-hint'
+                                    : 'short-text-filter-hint'
+                                }
+                                onChange={(event) => setValue(event.currentTarget.value)}
+                              />
+                            </label>
+                          ))}
+                        </div>
+                      )}
+                      {shortTextFilterInvalid && (
+                        <p
+                          id="short-text-filter-error"
+                          className="settings-feedback policy-field-error"
+                          role="alert"
+                        >
+                          {t('short_text_threshold_invalid', {
+                            0: 0,
+                            1: SHORT_TEXT_FILTER_MAX,
+                          })}
+                        </p>
+                      )}
+                      <p
+                        id="short-text-filter-hint"
+                        className="settings-feedback policy-group-hint"
+                      >
+                        {t('short_text_filter_hint')}
+                      </p>
+                    </div>
                     <label className="policy-field">
                       {t('maximum_records')}
                       <input
@@ -4960,7 +5062,12 @@ export function App({ historyKeymap }: { historyKeymap?: HistoryKeymap }) {
                     <div className="settings-card-actions">
                       <button
                         className="primary-button"
-                        disabled={!live.status || live.mutating || policyMax === ''}
+                        disabled={
+                          !live.status ||
+                          live.mutating ||
+                          policyMax === '' ||
+                          shortTextFilterInvalid
+                        }
                         onClick={() => void saveCapture(!!live.status?.policy.enabled, true)}
                       >
                         {t('save_capture_rules')}

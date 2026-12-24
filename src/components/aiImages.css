@@ -15,6 +15,36 @@
   margin: 0;
   color: var(--muted);
 }
+.ai-scan-interrupted {
+  justify-self: stretch;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  line-height: 1.45;
+}
+.ai-scan-interrupted--paused {
+  background: var(--subtle);
+  border: 1px solid var(--border);
+}
+.ai-scan-interrupted--error {
+  background: var(--danger-background);
+  border: 1px solid var(--danger-border);
+}
+.ai-scan .ai-scan-interrupted-reason {
+  font-weight: 600;
+  color: var(--text);
+}
+.ai-scan .ai-scan-interrupted--error .ai-scan-interrupted-reason {
+  color: var(--danger);
+}
+.ai-scan .ai-scan-interrupted-hint {
+  font-size: 11.5px;
+}
+.ai-scan .ai-scan-interrupted--error .ai-scan-interrupted-hint {
+  color: var(--prose);
+}
 .ai-scan .ai-result-actions {
   margin: 0;
 }

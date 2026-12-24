@@ -1099,7 +1099,7 @@ async fn transform_with_openai_and_ollama_omit_tools_and_isolate_untrusted_input
     assert_eq!(openai_messages[0]["role"], "system");
     let system_prompt = openai_messages[0]["content"].as_str().unwrap();
     assert_eq!(system_prompt, TRANSFORM_SYSTEM_PROMPT);
-    assert_ne!(system_prompt, tools::instructions());
+    assert_ne!(system_prompt, tools::instructions(None));
     assert!(!system_prompt.contains("search_history"));
     assert!(!system_prompt.contains("trash_history"));
     assert!(!system_prompt.contains("ask_user"));
@@ -2027,6 +2027,67 @@ fn save_vision_config(svc: &AiService, server: &MockServer) -> String {
 }
 
 #[tokio::test]
+async fn interrupted_text_scan_retries_only_the_unfinished_frozen_batch() {
+    let dir = TempDir::new().unwrap();
+    let core = uclip_core::CoreService::open(dir.path().join("resume.db"))
+        .await
+        .unwrap();
+    let service = AiService::open(dir.path());
+    let answer = |position| {
+        MockBehavior::Respond {
+        status: 200,
+        extra_headers: vec![],
+        body: serde_json::json!({
+            "message":{"role":"assistant","content":serde_json::json!({"mark_items":[position]}).to_string()},
+            "done":true,"done_reason":"stop"
+        }).to_string(),
+    }
+    };
+    // Batch two contains only one item, so index 2 is invalid.
+    let server = MockServer::spawn_sequence(vec![answer(1), answer(2), answer(1)]);
+    let revision = save_vision_config(&service, &server);
+    for i in 0..13 {
+        core.create_text(format!("build-{i}")).await.unwrap();
+    }
+    let filters = Filters::from_search_key(r#"{"semantic":"failed builds"}"#).unwrap();
+    let mut scan = TextScan::prepare(&core, revision, None, filters)
+        .await
+        .unwrap();
+    let outcome = service
+        .advance_text(&core, "interrupted".into(), &mut scan, 13, |_, _, _| {})
+        .await;
+    assert_eq!(outcome, Err(AiError::Response));
+    assert_eq!(scan.remaining(), 1);
+    assert_eq!(
+        core.filter_history(scan.filters.history_filter().unwrap(), 10)
+            .await
+            .unwrap()
+            .total,
+        1
+    );
+    core.create_text("new-unapproved-item".into())
+        .await
+        .unwrap();
+    service
+        .advance_text(&core, "resume".into(), &mut scan, 1, |_, _, _| {})
+        .await
+        .unwrap();
+    assert_eq!(scan.remaining(), 0);
+    let hits = core
+        .filter_history(scan.filters.history_filter().unwrap(), 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.total, 2);
+    let first = server.recv_request().body;
+    let failed = server.recv_request().body;
+    let resumed = server.recv_request().body;
+    assert_ne!(first, failed);
+    assert_eq!(resumed, failed);
+    assert!(!resumed.contains("new-unapproved-item"));
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn semantic_batches_send_only_approved_excerpts_and_publish_real_matches() {
     let dir = TempDir::new().unwrap();
     let core = uclip_core::CoreService::open(dir.path().join("semantic.db"))
@@ -2309,13 +2370,13 @@ async fn image_scan_cancellation_preserves_only_completed_batches_and_merges_pri
         }))
         .unwrap()
     };
-    let scan = ImageScan::prepare(&core, revision.clone(), None, query())
+    let mut scan = ImageScan::prepare(&core, revision.clone(), None, query())
         .await
         .unwrap();
     assert_eq!(scan.candidates.len(), 13);
     let last = scan.candidates.last().unwrap().clip.id.clone();
     let result = svc
-        .scan_images(&core, "scan".into(), scan, 13, |n, batch, preview| {
+        .advance_images(&core, "scan".into(), &mut scan, 13, |n, batch, preview| {
             if batch != 0 {
                 assert_eq!((n, batch), (0, 12));
                 return;
@@ -2326,6 +2387,15 @@ async fn image_scan_cancellation_preserves_only_completed_batches_and_merges_pri
         })
         .await;
     assert!(matches!(result, Err(AiError::Cancelled)));
+    assert_eq!(scan.remaining(), 1);
+    assert_eq!(scan.candidates[0].clip.id, last);
+    assert_eq!(
+        core.filter_history(scan.filters.history_filter().unwrap(), 20)
+            .await
+            .unwrap()
+            .total,
+        12
+    );
     let body: Value = serde_json::from_str(&server.recv_request().body).unwrap();
     assert_eq!(body["messages"][1]["images"].as_array().unwrap().len(), 12);
     assert!(body.get("tools").is_none());

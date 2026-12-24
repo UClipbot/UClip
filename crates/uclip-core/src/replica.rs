@@ -1062,7 +1062,7 @@ fn project_entry(
             note,
         }) => {
             let (fingerprint, count) = match kind.as_str() {
-                "text" => (ClipPayload::Text(text.clone()).fingerprint(), 0),
+                "text" => (crate::history::capture::text_fingerprint(text), 0),
                 "files" => {
                     let paths: Vec<String> = serde_json::from_str(text).map_err(|_| invalid())?;
                     let count = paths.len() as u32;
@@ -1106,6 +1106,12 @@ fn project_entry(
                         params![id,kind,text,width,height,count,fingerprint,if *manual { "manual" } else { "capture" },
                             pinned,deleted,collection,captured_at,sequence,source_app,revision,note,source_host],
                     )?;
+                    if kind == "text" && !manual {
+                        let key = crate::history::capture::text_key(text, &fingerprint);
+                        crate::history::capture::set_text_key(tx, id, &key)?;
+                    } else if previously_projected {
+                        tx.execute("DELETE FROM capture_text_keys WHERE id=?1", [id])?;
+                    }
                     crate::history::set_clip_blob(tx, id, data)?;
                 }
             }

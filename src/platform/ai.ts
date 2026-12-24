@@ -123,6 +123,7 @@ export interface AiClipRef {
 export type ImageSearch = 'object' | 'text';
 export type ImageInsight = { description: string; tags: string[]; visibleText: string };
 export type ScanOffer = {
+  interrupted?: string;
   kind?: 'text' | 'image';
   token: string;
   total: number;
@@ -154,6 +155,41 @@ export type HistoryResult = HistoryPage & {
     before: string | null;
   };
 };
+
+// Only the public search criteria and counts belong in planning history.
+// Even zero matches is useful context while there are unchecked candidates.
+export function summarizeAiSearch({
+  filters,
+  total,
+  scan,
+  trash,
+}: Pick<HistoryResult, 'filters' | 'total' | 'scan' | 'trash'>): string | undefined {
+  if (trash) return undefined;
+  return JSON.stringify({
+    search_history: Object.fromEntries(
+      Object.entries(filters).filter(([, value]) => value != null),
+    ),
+    matches: total,
+    ...(scan && {
+      status: scan.interrupted ? 'interrupted' : 'incomplete',
+      checked: scan.total - scan.remaining,
+      remaining: scan.remaining,
+    }),
+  });
+}
+
+export function isAiContinuation(prompt: string): boolean {
+  const text = prompt
+    .trim()
+    .replace(/[。.!！?？]+$/, '')
+    .trim();
+  return (
+    /^(?:请)?(?:继续|接着)(?:上次的?|刚才的?)?(?:搜(?:索)?|找|查(?:找|询)?|扫描|检查)?(?:吧)?$/.test(
+      text,
+    ) ||
+    /^(?:please )?(?:continue|resume)(?: (?:the )?(?:search|scan|searching|scanning))?$/i.test(text)
+  );
+}
 
 export interface AiQuestion {
   title: string;
@@ -794,6 +830,7 @@ export const aiClient = {
   clearImageInsight: (id: string) => invokeAi<void>('clear_image_insight', { id }),
   confirmTrash: (token: string) => invokeAi<number>('confirm_ai_trash', { token }),
   cancel: (requestId: string) => invokeAi<void>('cancel_ai', { requestId }),
+  pauseScan: (requestId: string) => invokeAi<void>('cancel_ai', { requestId, pauseScan: true }),
   copyResult: (text: string) => invokeAi<void>('copy_ai_result', { text }),
   onSettingsChanged: (handler: () => void) =>
     isTauri() ? listen('ai-settings-changed', () => handler()) : Promise.resolve(() => {}),

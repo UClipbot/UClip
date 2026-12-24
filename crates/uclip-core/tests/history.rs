@@ -122,6 +122,7 @@ fn enabled(storage: &mut Storage, max: u32) {
     let p = storage.capture_policy().unwrap();
     storage
         .update_capture_policy(UpdateCapturePolicy {
+            short_text_filter: None,
             enabled: true,
             exclude_pattern: String::new(),
             max_items: max,
@@ -393,6 +394,7 @@ fn paused_filtered_invalid_and_oversize_data_never_land() {
     let mut s = Storage::open(&dir.path().join("s.sqlite3")).unwrap();
     let p = s.capture_policy().unwrap();
     s.update_capture_policy(UpdateCapturePolicy {
+        short_text_filter: None,
         enabled: false,
         exclude_pattern: String::new(),
         max_items: p.max_items,
@@ -405,6 +407,7 @@ fn paused_filtered_invalid_and_oversize_data_never_land() {
         .is_none());
     let p = s.capture_policy().unwrap();
     s.update_capture_policy(UpdateCapturePolicy {
+        short_text_filter: None,
         enabled: true,
         exclude_pattern: "secret".into(),
         max_items: 500,
@@ -431,6 +434,7 @@ fn paused_filtered_invalid_and_oversize_data_never_land() {
     let p = s.capture_policy().unwrap();
     assert_eq!(
         s.update_capture_policy(UpdateCapturePolicy {
+            short_text_filter: None,
             enabled: true,
             exclude_pattern: "[".into(),
             max_items: 500,
@@ -457,6 +461,7 @@ fn capture_starts_enabled_and_preserves_an_explicit_pause_after_restart() {
         .is_some());
     let paused = s
         .update_capture_policy(UpdateCapturePolicy {
+            short_text_filter: None,
             enabled: false,
             exclude_pattern: "private".into(),
             max_items: 25,
@@ -753,6 +758,7 @@ fn paused_policy_update_is_revision_guarded_and_transactional() {
     enabled(&mut s, 500);
     assert_eq!(
         s.update_capture_policy(UpdateCapturePolicy {
+            short_text_filter: None,
             enabled: false,
             exclude_pattern: String::new(),
             max_items: 500,
@@ -764,6 +770,7 @@ fn paused_policy_update_is_revision_guarded_and_transactional() {
     );
     let p = s.capture_policy().unwrap();
     s.update_capture_policy(UpdateCapturePolicy {
+        short_text_filter: None,
         enabled: false,
         exclude_pattern: String::new(),
         max_items: 500,
@@ -807,6 +814,7 @@ fn file_filters_and_search_use_real_paths_not_json_escapes_and_images_are_not_em
     let anchored = format!("^{}$", regex::escape(&private));
     let p = s.capture_policy().unwrap();
     s.update_capture_policy(UpdateCapturePolicy {
+        short_text_filter: None,
         enabled: true,
         exclude_pattern: anchored.clone(),
         max_items: 500,
@@ -820,6 +828,7 @@ fn file_filters_and_search_use_real_paths_not_json_escapes_and_images_are_not_em
     assert_eq!(s.history(query("")).unwrap().total, 0);
     let p = s.capture_policy().unwrap();
     s.update_capture_policy(UpdateCapturePolicy {
+        short_text_filter: None,
         enabled: true,
         exclude_pattern: "^$".into(),
         max_items: 500,
@@ -836,6 +845,7 @@ fn file_filters_and_search_use_real_paths_not_json_escapes_and_images_are_not_em
         .is_some());
     let p = s.capture_policy().unwrap();
     s.update_capture_policy(UpdateCapturePolicy {
+        short_text_filter: None,
         enabled: true,
         exclude_pattern: String::new(),
         max_items: 500,
@@ -1280,6 +1290,7 @@ fn manual_creation_uses_shared_rules_but_preserves_distinct_user_identities_whil
     let mut s = Storage::open(&path).unwrap();
     let p = s.capture_policy().unwrap();
     s.update_capture_policy(UpdateCapturePolicy {
+        short_text_filter: None,
         enabled: false,
         exclude_pattern: String::new(),
         max_items: p.max_items,
@@ -1304,6 +1315,7 @@ fn manual_creation_uses_shared_rules_but_preserves_distinct_user_identities_whil
     assert_eq!(s.read_clip(&a).unwrap(), ClipPayload::Text(text.clone()));
     let p = s.capture_policy().unwrap();
     s.update_capture_policy(UpdateCapturePolicy {
+        short_text_filter: None,
         enabled: false,
         exclude_pattern: "private".into(),
         max_items: 3,

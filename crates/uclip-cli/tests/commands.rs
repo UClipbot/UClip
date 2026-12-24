@@ -280,6 +280,7 @@ fn commands_round_trip_text_images_and_references_in_a_private_library() {
             .unwrap();
         let policy = core.capture_policy().await.unwrap();
         core.update_capture_policy(uclip_core::UpdateCapturePolicy {
+            short_text_filter: None,
             enabled: false,
             exclude_pattern: "^excluded fixture$".into(),
             max_items: policy.max_items,

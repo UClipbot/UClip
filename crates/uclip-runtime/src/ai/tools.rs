@@ -99,12 +99,19 @@ pub struct Filters {
     before: Option<String>,
 }
 
-pub(super) fn instructions() -> String {
-    format!(
+pub(super) fn instructions(previous_matches: Option<usize>) -> String {
+    let mut instructions = format!(
         "{}\nToday is {} in the user's local time.",
         include_str!("uclip.md"),
         Local::now().date_naive()
-    )
+    );
+    if let Some(count) = previous_matches {
+        instructions.push_str(&format!(
+            r#"
+UClip has the previous result set locally ({count} matches after exclusions at search time). You can filter it directly. For added conditions, even short phrases like “只要昨天的” or “再找出包含报错的”, call search_history with scope="previous" and only the new filters. No record content or IDs are needed. Do not ask the user to repeat the search or attach the records to narrow it."#
+        ));
+    }
+    instructions
 }
 
 pub(super) fn definitions() -> Value {
@@ -133,7 +140,7 @@ pub(super) fn definitions() -> Value {
         "before": {"type":"string","description":"Exclusive capture date YYYY-MM-DD (local)."}
     });
     let mut search = literal.clone();
-    search["scope"] = json!({"type":"string","enum":["previous","previous_all"],"description":"Only for an explicit follow-up within the last displayed result set. previous respects exclusions. previous_all also includes items the user excluded, only if explicitly requested. Omit for a new search, even if the query is repeated."});
+    search["scope"] = json!({"type":"string","enum":["previous","previous_all"],"description":"Use previous for follow-up filters on the last search, including short additional conditions. previous respects exclusions. previous_all also includes items the user excluded, only if explicitly requested. Omit for a new search, even if the query is repeated."});
     search["semantic"] = json!({"type":"string","description":"Meaning-based criterion for text items requiring judgment. Use the user's language. UClip asks for permission before a separate read-only classifier marks matching text. Do not guess keywords or create a regex for semantic requests."});
     search["visual"] = json!({"type":"string","description":"Object or scene depicted in images. Use a short noun like ruler, preserving the user's language. Omit for metadata-only searches. UClip asks before sending images."});
     search["has_text"] = json!({"type":"boolean","enum":[true],"description":"Use true to find images with any readable writing, even without a specific phrase."});
@@ -401,6 +408,50 @@ impl Filters {
         self.scope.is_some()
     }
 
+    pub fn match_count(&self, excluded: &HashSet<String>) -> Option<usize> {
+        let versions = self.snapshot.as_ref()?;
+        Some(
+            versions.len()
+                - excluded
+                    .iter()
+                    .filter(|id| versions.contains_key(*id))
+                    .count(),
+        )
+    }
+
+    // Some providers return the new filter but omit its scope. Limit the
+    // fallback to unambiguous additions to an existing result set.
+    pub(super) fn infer_followup_scope(&mut self, prompt: &str) {
+        if self.is_refinement() {
+            return;
+        }
+        let text = prompt
+            .trim_start()
+            .trim_start_matches('请')
+            .trim_start()
+            .to_ascii_lowercase();
+        if [
+            "只要",
+            "只看",
+            "只保留",
+            "再筛选",
+            "再找出包含",
+            "在刚才的结果",
+            "在这些结果",
+            "从这些里面",
+            "among those ",
+            "within these results",
+            "only show ",
+            "keep only ",
+            "filter these ",
+        ]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+        {
+            self.scope = Some("previous".into());
+        }
+    }
+
     pub fn remember_versions(&mut self, clips: Vec<uclip_core::ClipVersion>) {
         self.snapshot = Some(std::sync::Arc::new(
             clips
@@ -499,6 +550,34 @@ mod tests {
         parse_call(&json!([{"function":{"name":name,"arguments":args}}]))
     }
 
+    #[test]
+    fn followup_scope_is_inferred_only_for_added_search_conditions() {
+        for (prompt, scoped) in [
+            ("只要昨天的", true),
+            ("请再找出包含报错的", true),
+            ("Only show pinned items", true),
+            ("在刚才的结果里找图片", true),
+            ("查找所有报错", false),
+            ("重新找一次昨天的", false),
+            ("find yesterday's images", false),
+        ] {
+            let Reply::Search(mut filters) =
+                call("search_history", json!({"kind":"text"})).unwrap()
+            else {
+                panic!()
+            };
+            filters.infer_followup_scope(prompt);
+            assert_eq!(filters.is_refinement(), scoped, "{prompt}");
+        }
+        let Reply::Search(mut filters) =
+            call("search_history", json!({"scope":"previous_all"})).unwrap()
+        else {
+            panic!()
+        };
+        filters.infer_followup_scope("只要昨天的，包含已排除的");
+        assert_eq!(filters.scope.as_deref(), Some("previous_all"));
+    }
+
     #[tokio::test]
     async fn refinement_uses_all_previous_pages_but_a_new_search_starts_clean() {
         let dir = tempfile::tempdir().unwrap();
@@ -518,6 +597,7 @@ mod tests {
         prior.remember_versions(versions);
         let fresh = core.create_text("invoice new".into()).await.unwrap();
         let excluded = HashSet::from([a.clone()]);
+        assert_eq!(prior.match_count(&excluded), Some(1));
         for (scope, total) in [("previous", 1), ("previous_all", 2)] {
             let Reply::Search(mut filter) = call("search_history", json!({"scope":scope})).unwrap()
             else {

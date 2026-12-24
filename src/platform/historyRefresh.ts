@@ -14,6 +14,9 @@ export function sameClipboardStatus(
     previous.policy.enabled === next.policy.enabled &&
     previous.policy.excludePattern === next.policy.excludePattern &&
     previous.policy.maxItems === next.policy.maxItems &&
+    previous.policy.shortTextFilter.enabled === next.policy.shortTextFilter.enabled &&
+    previous.policy.shortTextFilter.minChars === next.policy.shortTextFilter.minChars &&
+    previous.policy.shortTextFilter.minWordChars === next.policy.shortTextFilter.minWordChars &&
     previous.policy.revision === next.policy.revision &&
     (previous.error?.code ?? null) === (next.error?.code ?? null) &&
     (previous.error?.message ?? null) === (next.error?.message ?? null)

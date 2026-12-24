@@ -242,6 +242,7 @@ mod tests {
         .unwrap();
         assert_eq!(reader.read_selected_text().await.unwrap(), "allowed text");
         core.update_capture_policy(UpdateCapturePolicy {
+            short_text_filter: None,
             enabled: true,
             exclude_pattern: "allowed|blocked".into(),
             max_items: 500,
@@ -325,6 +326,7 @@ mod tests {
         );
 
         core.update_capture_policy(UpdateCapturePolicy {
+            short_text_filter: None,
             enabled: true,
             exclude_pattern: "secret".into(),
             max_items: 500,

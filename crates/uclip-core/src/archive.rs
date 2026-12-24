@@ -473,15 +473,20 @@ fn insert_clip(
             0,
         ),
     };
+    let fingerprint = payload.fingerprint();
     tx.execute(
         "INSERT INTO clips(id,kind,text,data,width,height,file_count,fingerprint,origin,pinned,deleted,collection,
          captured_at,last_used_at,sequence,revision,source_app,note,source_host)
          VALUES(?1,?2,?3,X'',?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,
             (SELECT revision+1 FROM history_meta WHERE singleton=1),0,?14,?15,?16)",
-        params![id, kind, text.as_ref(), width, height, count, payload.fingerprint(),
+        params![id, kind, text.as_ref(), width, height, count, fingerprint,
             if clip.manual { "manual" } else { "capture" }, clip.pinned, clip.deleted, collection,
             clip.captured_at, clip.last_used_at, source_app, note, clip.source_host.as_deref().filter(|h| crate::history::valid_host(h))],
     )?;
+    if kind == "text" && !clip.manual {
+        let key = crate::history::capture::text_key(&text, &fingerprint);
+        crate::history::capture::set_text_key(tx, id, &key)?;
+    }
     crate::history::set_clip_blob(tx, id, data)?;
     changed(tx, revision)?;
     Ok(kind)

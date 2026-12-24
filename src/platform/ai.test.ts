@@ -26,6 +26,8 @@ import {
   draftFromAiSettingsSnapshot,
   evaluateAttachableClips,
   extractAiConversationHistory,
+  isAiContinuation,
+  summarizeAiSearch,
   formatAiEndpoint,
   formatAttachedClipsTitle,
   getAiConnectionMode,
@@ -853,6 +855,70 @@ describe('multi-clip attachment rules, snapshots, and IPC payloads', () => {
 });
 
 describe('multi-turn conversation history extraction', () => {
+  test('reports unfinished searches with zero hits without exposing private scan data', () => {
+    const search = {
+      filters: {
+        semantic: '查找失败日志',
+        kind: 'text' as const,
+        query: null,
+        regex: null,
+        field: null,
+        format: null,
+        source: null,
+        collection: null,
+        pinned: false,
+        from: null,
+        before: null,
+      },
+      scan: { token: 'private-token', total: 13, remaining: 1, interrupted: 'network' },
+      trash: false,
+      total: 0,
+      items: ['private-data'],
+      revision: 'private-revision',
+    };
+    const searchSummary = summarizeAiSearch(search);
+    expect(JSON.parse(searchSummary!)).toEqual({
+      search_history: { semantic: '查找失败日志', kind: 'text', pinned: false },
+      matches: 0,
+      status: 'interrupted',
+      checked: 12,
+      remaining: 1,
+    });
+    expect(summarizeAiSearch({ ...search, trash: true })).toBeUndefined();
+    const turn = { prompt: '查找失败日志', reply: { kind: 'history', searchSummary } };
+    expect(extractAiConversationHistory([turn])).toEqual([
+      { user: turn.prompt, assistant: searchSummary },
+    ]);
+    expect(
+      extractAiConversationHistory([
+        { ...turn, localCommand: true },
+        { ...turn, restored: true },
+      ]),
+    ).toEqual([]);
+  });
+
+  test('recognizes a request to continue without swallowing additional conditions', () => {
+    for (const text of [
+      '继续',
+      '请继续搜索。',
+      '接着找',
+      '继续刚才的扫描',
+      'continue',
+      'Resume the scan!',
+    ]) {
+      expect(isAiContinuation(text)).toBe(true);
+    }
+    for (const text of [
+      '只要昨天的',
+      '继续找报错',
+      'continue with yesterday only',
+      '不继续',
+      '/search continue',
+    ]) {
+      expect(isAiContinuation(text)).toBe(false);
+    }
+  });
+
   test('keeps question clarifications and search summaries across intervening chat', () => {
     const searchSummary = JSON.stringify({ search_history: { semantic: '错误信息' }, matches: 5 });
     const turns = [
