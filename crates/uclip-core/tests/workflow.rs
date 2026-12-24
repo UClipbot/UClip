@@ -231,6 +231,49 @@ async fn formats_search_and_labels_survive_replication() {
 }
 
 #[tokio::test]
+async fn literal_ocr_search_tolerates_spacing_between_han_characters_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = CoreService::open(temp.path().join("history"))
+        .await
+        .unwrap();
+    let image = core
+        .capture(ClipPayload::Image {
+            width: 1,
+            height: 1,
+            rgba: vec![0, 4, 8, 255],
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let raw =
+        "Offline OCR 4826\r\n测 试 记 录 7391\n第\u{3000} 二\t行 [文 档]\n跨\r\n行\n已有内 容";
+    core.store_ocr(version(&core, &image).await, raw.into())
+        .await
+        .unwrap();
+    core.capture(ClipPayload::Text(raw.into())).await.unwrap();
+
+    for needle in ["测试记录", "记录 7391", "第二行", "[文档]", "已有内容"] {
+        let page = core.history(query(needle)).await.unwrap();
+        assert_eq!(page.total, 1, "{needle}");
+        assert_eq!(page.items[0].id, image);
+    }
+    assert_eq!(core.history(query("测 试 记 录")).await.unwrap().total, 2);
+    for needle in ["OfflineOCR", "OCR4826", "记录7391", "行.[文档]", "跨行"] {
+        assert_eq!(
+            core.history(query(needle)).await.unwrap().total,
+            0,
+            "{needle}"
+        );
+    }
+    let regex = HistoryQuery {
+        regex: true,
+        ..query("测试记录")
+    };
+    assert_eq!(core.history(regex).await.unwrap().total, 0);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn collection_copies_keep_labels_rich_text_and_searchable_ocr() {
     use uclip_core::{CreateCollection, TransferClip, TransferMode};
 

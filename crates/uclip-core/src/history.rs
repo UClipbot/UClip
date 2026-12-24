@@ -16,10 +16,11 @@ use rusqlite::{
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
+    cell::LazyCell,
     collections::HashSet,
     path::Path,
     str,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -221,17 +222,39 @@ pub fn pattern(value: &str, literal: bool) -> Result<Regex, AppError> {
     if value.len() > 4096 {
         return Err(AppError::new(ErrorCode::InvalidPattern));
     }
-    RegexBuilder::new(&if literal {
-        regex::escape(value)
+    if literal {
+        compile_pattern(&regex::escape(value))
     } else {
-        value.into()
-    })
-    .case_insensitive(true)
-    .size_limit(1024 * 1024)
-    .dfa_size_limit(1024 * 1024)
-    .build()
-    .map_err(|_| AppError::new(ErrorCode::InvalidPattern))
+        compile_pattern(value)
+    }
 }
+
+fn compile_pattern(expression: &str) -> Result<Regex, AppError> {
+    RegexBuilder::new(expression)
+        .case_insensitive(true)
+        .size_limit(1024 * 1024)
+        .dfa_size_limit(1024 * 1024)
+        .build()
+        .map_err(|_| AppError::new(ErrorCode::InvalidPattern))
+}
+
+fn spaced_ocr_pattern(literal: &Regex) -> Option<Regex> {
+    // Windows OCR may insert spaces between Han characters. Expand the escaped
+    // query once so existing OCR stays searchable without rewriting each image.
+    static HAN_RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{Han}{2,}").unwrap());
+    let expression = HAN_RUN.replace_all(literal.as_str(), |run: &regex::Captures<'_>| {
+        run[0]
+            .chars()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(r"[\p{Zs}\t]*")
+    });
+    match expression {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(expanded) => compile_pattern(&expanded).ok(),
+    }
+}
+
 pub(crate) fn valid_host(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
@@ -836,6 +859,12 @@ impl Storage {
                 }
             })
             .transpose()?;
+        let ocr_matcher = LazyCell::new(|| {
+            matcher
+                .as_ref()
+                .filter(|_| !spec.regex && !opts.fuzzy && !spec.query.is_ascii())
+                .and_then(spaced_ocr_pattern)
+        });
         let source_matcher = spec
             .source
             .as_deref()
@@ -1094,7 +1123,9 @@ impl Storage {
                                     .get_ref(16)
                                     .ok()
                                     .and_then(|r| r.as_str().ok())
-                                    .is_some_and(|ocr| regex.is_match(ocr)))
+                                    .is_some_and(|ocr| {
+                                        ocr_matcher.as_ref().unwrap_or(regex).is_match(ocr)
+                                    }))
                             || row
                                 .get_ref(15)
                                 .ok()
