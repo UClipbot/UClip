@@ -2053,6 +2053,22 @@ async fn interrupted_text_scan_retries_only_the_unfinished_frozen_batch() {
     let mut scan = TextScan::prepare(&core, revision, None, filters)
         .await
         .unwrap();
+    // Cancellation from the start notification must leave all approved items
+    // pending and the server's first response available for the next attempt.
+    let cancelled = service
+        .advance_text(
+            &core,
+            "cancel".into(),
+            &mut scan,
+            13,
+            |checked, batch, _| {
+                assert_eq!((checked, batch), (0, 12));
+                service.cancel("cancel").unwrap();
+            },
+        )
+        .await;
+    assert_eq!(cancelled, Err(AiError::Cancelled));
+    assert_eq!(scan.remaining(), 13);
     let outcome = service
         .advance_text(&core, "interrupted".into(), &mut scan, 13, |_, _, _| {})
         .await;

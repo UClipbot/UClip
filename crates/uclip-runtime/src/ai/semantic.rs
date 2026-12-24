@@ -108,11 +108,13 @@ impl AiService {
             |target, criterion, _| async move {
                 let mut checked = 0;
                 for batch in scan.candidates[..count].chunks(12) {
+                    self.check_scan_active(&scan.revision)?;
                     let items = core
                         .read_text_excerpts(batch.to_vec())
                         .await
                         .map_err(|_| AiError::ScanChanged)?;
                     progress(checked as u32, batch.len() as u32, None);
+                    self.check_scan_active(&scan.revision)?;
                     let messages = [
                         ChatMessage {
                             role: "system",

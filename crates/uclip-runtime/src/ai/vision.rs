@@ -290,9 +290,11 @@ impl AiService {
                 let mut limit = BATCH_BUDGET;
                 let mut scanned = 0;
                 while scanned < count {
+                    self.check_scan_active(&scan.revision)?;
                     let batch = next_batch(&scan.candidates[scanned..count], limit);
                     let images = encode_batch(core, batch).await?;
                     progress(scanned as u32, batch.len() as u32, None);
+                    self.check_scan_active(&scan.revision)?;
                     let hits = match self
                         .scan_encoded_batch(core, &target, &condition, batch, &images, scan)
                         .await

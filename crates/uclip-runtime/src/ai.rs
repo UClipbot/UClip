@@ -539,6 +539,23 @@ impl AiService {
         Ok((target, cancel_rx))
     }
 
+    // A progress callback can cancel synchronously. Ready futures may let the scan
+    // start another batch before run_reserved polls its cancellation receiver again.
+    fn check_scan_active(&self, revision: &str) -> Result<(), AiError> {
+        let state = lock_unpoisoned(&self.state);
+        if state.revision != revision {
+            return Err(AiError::Changed);
+        }
+        let active = lock_unpoisoned(&self.active);
+        if active
+            .as_ref()
+            .is_none_or(|entry| entry.cancel_tx.is_none())
+        {
+            return Err(AiError::Cancelled);
+        }
+        Ok(())
+    }
+
     async fn run_reserved<F, T>(
         &self,
         request_id: String,
