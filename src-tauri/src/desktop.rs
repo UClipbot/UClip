@@ -1,5 +1,7 @@
 //! Desktop lifetime stays native. UI only supplies settings and transient interaction guards.
 mod ai_panel;
+#[cfg(target_os = "macos")]
+pub mod macos_settings;
 
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
@@ -18,6 +20,8 @@ pub struct DesktopState {
     pub updating: AtomicBool,
     pub tray_available: AtomicBool,
     pub shortcut_available: AtomicBool,
+    #[cfg(target_os = "macos")]
+    settings_closed: AtomicBool,
     #[cfg(target_os = "linux")]
     portals: Mutex<std::collections::HashMap<Shortcut, crate::wayland_portal::Session>>,
     shortcut_recording: Mutex<Option<ShortcutRecording>>,
@@ -502,6 +506,21 @@ pub fn settings_title(app: &tauri::AppHandle) -> &'static str {
         "UClip · Settings"
     }
 }
+
+pub fn focus_settings(window: &tauri::WebviewWindow, ai: bool) -> Result<(), AppError> {
+    if ai {
+        window
+            .emit("open-ai-settings", ())
+            .map_err(|_| unavailable())?;
+    }
+    ensure_visible(window)?;
+    window
+        .show()
+        .and_then(|_| window.unminimize())
+        .and_then(|_| window.set_focus())
+        .map_err(|_| unavailable())
+}
+
 pub fn update_ui_language(app: &tauri::AppHandle) -> Result<(), AppError> {
     if let Some(window) = app.get_webview_window(crate::hover_preview::LABEL) {
         window
@@ -678,6 +697,12 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
     let app = window.app_handle();
     let state = app.state::<DesktopState>();
     if window.label() == "settings" {
+        #[cfg(target_os = "macos")]
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            macos_settings::close(window);
+            return;
+        }
         if let (WindowEvent::Focused(false) | WindowEvent::Destroyed, Some(active)) =
             (event, state.recording())
         {

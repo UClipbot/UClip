@@ -8,6 +8,7 @@ import { App } from './App';
 import { HoverPreviewWindow } from './components/HoverPreviewWindow';
 import { QuickPasteWindow } from './components/QuickPasteWindow';
 import { TrayMenuWindow } from './components/TrayMenuWindow';
+import { windowFrame } from './platform/windowFrame';
 import './style.css';
 
 window.addEventListener('contextmenu', (event) => event.preventDefault());
@@ -80,6 +81,36 @@ function MainSession() {
   return sleeping ? null : <App shortcutFeedback={feedback} />;
 }
 
+function SettingsSession() {
+  const [session, setSession] = useState<{ key: number; page?: 'capture' | 'ai' } | null>(null);
+  useEffect(() => {
+    let active = true;
+    let key = 0;
+    let unlisten: (() => void) | undefined;
+    // Register before App can signal theme readiness. Only this listener survives close.
+    void listen<string>('settings-session', ({ payload }) => {
+      if (!active) return;
+      if (payload === 'closed') {
+        setSession(null);
+      } else if (payload === 'capture' || payload === 'ai') {
+        // A close and reopen may be batched into one render.
+        setSession({ key: ++key, page: payload });
+      }
+    })
+      .then((stop) => {
+        if (!active) return stop();
+        unlisten = stop;
+        setSession({ key });
+      })
+      .catch(() => console.error('settings_session_listen_failed'));
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+  return session && <App key={session.key} initialSettingsPage={session.page} />;
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     {route === 'translate-button' ? (
@@ -96,6 +127,8 @@ createRoot(document.getElementById('root')!).render(
       <HoverPreviewWindow />
     ) : route === 'tray-menu' ? (
       <TrayMenuWindow />
+    ) : route === 'settings' && windowFrame?.mode === 'system' ? (
+      <SettingsSession />
     ) : (
       <MainSession />
     )}

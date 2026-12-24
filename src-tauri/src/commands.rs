@@ -967,18 +967,10 @@ pub(crate) async fn show_settings(app: tauri::AppHandle, ai: bool) -> Result<(),
     static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _opening = OPENING.lock().await;
     if let Some(window) = app.get_webview_window("settings") {
-        if ai {
-            window
-                .emit("open-ai-settings", ())
-                .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?;
-        }
-        crate::desktop::ensure_visible(&window)?;
-        window
-            .show()
-            .and_then(|_| window.unminimize())
-            .and_then(|_| window.set_focus())
-            .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?;
-        return Ok(());
+        #[cfg(target_os = "macos")]
+        return crate::desktop::macos_settings::reopen(&window, ai).await;
+        #[cfg(not(target_os = "macos"))]
+        return crate::desktop::focus_settings(&window, ai);
     }
     let parent = app
         .get_webview_window("main")
@@ -1001,6 +993,7 @@ pub(crate) async fn show_settings(app: tauri::AppHandle, ai: bool) -> Result<(),
         .min_inner_size(f64::from(minimum.width), f64::from(minimum.height))
         .max_inner_size(maximum, maximum)
         .resizable(true);
+    #[cfg(not(target_os = "macos"))]
     let builder = if parent.is_visible().unwrap_or(false) && !parent.is_minimized().unwrap_or(true)
     {
         builder
@@ -1016,11 +1009,16 @@ pub(crate) async fn show_settings(app: tauri::AppHandle, ai: bool) -> Result<(),
         crate::window_frame::prepare(&window, false).await?;
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         crate::auxiliary_window::attach_resize_tracking(&window, kind)?;
-        crate::window_frame::wait_for_theme(&window).await?;
-        window
-            .show()
-            .and_then(|_| window.set_focus())
-            .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))
+        #[cfg(target_os = "macos")]
+        return crate::desktop::macos_settings::present(&window).await;
+        #[cfg(not(target_os = "macos"))]
+        {
+            crate::window_frame::wait_for_theme(&window).await?;
+            window
+                .show()
+                .and_then(|_| window.set_focus())
+                .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))
+        }
     }
     .await;
     if result.is_err() {

@@ -207,9 +207,11 @@ const viewTitles: Record<View, string> = {
 export function App({
   historyKeymap,
   shortcutFeedback,
+  initialSettingsPage,
 }: {
   historyKeymap?: HistoryKeymap;
   shortcutFeedback?: { copied: boolean };
+  initialSettingsPage?: 'capture' | 'ai';
 }) {
   const appearance = useAppearance();
   const [clips, setClips] = useState<Clip[]>(() => initialClips.map((clip) => ({ ...clip })));
@@ -269,7 +271,7 @@ export function App({
   const [detailSearch, setDetailSearch] = useState<Extract<AiPreview, { kind: 'history' }>>();
   const [attachmentRequest, setAttachmentRequest] = useState<AttachedClip[] | null>(null);
   const [settingsPage, setSettingsPage] = useState(() => {
-    const page = new URLSearchParams(window.location.search).get('page');
+    const page = initialSettingsPage ?? new URLSearchParams(window.location.search).get('page');
     return page === 'ai' || page === 'plugins' ? page : 'capture';
   });
   const [collectionName, setCollectionName] = useState('');
