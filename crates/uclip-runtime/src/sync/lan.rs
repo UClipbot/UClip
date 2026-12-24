@@ -106,6 +106,9 @@ pub(super) fn derive(key: &[u8; 32], label: &[u8]) -> Result<[u8; 32], AppError>
 fn discovery_socket(port: u16) -> std::io::Result<(UdpSocket, SocketAddrV4)> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
+    // Replication, direct delivery and pairing listen on the same multicast ports.
+    #[cfg(target_os = "macos")]
+    socket.set_reuse_port(true)?;
     socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
     socket.join_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED)?;
     socket.set_multicast_ttl_v4(1)?;
@@ -341,7 +344,14 @@ impl Lan {
                                 .cloned();
                         }
                     }
-                    if now >= next_announce && direct.as_ref().is_none_or(|d| d.receiving) {
+                    let announcement_due = now >= next_announce;
+                    if announcement_due {
+                        next_announce = now + ANNOUNCE;
+                        if direct.as_ref().is_some_and(|inbox| !(inbox.current)()) {
+                            break;
+                        }
+                    }
+                    if announcement_due && direct.as_ref().is_none_or(|d| d.receiving) {
                         // Legacy peers accept only the original packet size.
                         for paste_order in [false, true] {
                             if let Ok(frame) = announce(
@@ -358,7 +368,6 @@ impl Lan {
                                 }
                             }
                         }
-                        next_announce = now + ANNOUNCE;
                     }
 
                     while let Ok((stream, _)) = listener.accept() {

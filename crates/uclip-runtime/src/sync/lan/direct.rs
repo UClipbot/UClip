@@ -20,7 +20,7 @@ pub(super) struct Inbox {
     pub(super) receiving: bool,
     directory: PathBuf,
     deliver: Box<dyn Fn(ClipPayload) -> Result<(), AppError> + Send + Sync>,
-    current: Box<dyn Fn() -> bool + Send + Sync>,
+    pub(super) current: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Inbox {
@@ -154,13 +154,13 @@ impl super::super::SyncService {
         receiving: bool,
         deliver: impl Fn(ClipPayload) -> Result<(), AppError> + Send + Sync + 'static,
     ) -> Result<Direct, AppError> {
-        let key = self
-            .runtime
-            .lock()
-            .map_err(|_| unavailable())?
-            .profile
-            .key()?
-            .ok_or_else(invalid)?;
+        let key = {
+            let state = self.runtime.lock().map_err(|_| unavailable())?;
+            if !state.running {
+                return Err(unavailable());
+            }
+            state.profile.key()?.ok_or_else(invalid)?
+        };
         let runtime = Arc::downgrade(&self.runtime);
         let current = move || {
             runtime.upgrade().is_some_and(|r| {

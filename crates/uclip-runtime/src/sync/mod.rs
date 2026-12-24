@@ -2246,6 +2246,7 @@ impl SyncService {
 
     pub fn stop(&self) {
         if let Ok(mut state) = self.runtime.lock() {
+            state.running = false;
             if let Some(Ok(lan)) = state.lan.take() {
                 lan.stop();
             }
@@ -2563,8 +2564,12 @@ mod tests {
                 thread::sleep(Duration::from_millis(50));
             }
             assert_eq!(block(host_core.read_clip(local)).is_ok(), keep_local);
+            let direct = client.direct(false, |_| unreachable!()).unwrap();
+            assert!(direct.current());
             host.stop();
             client.stop();
+            assert!(!direct.current());
+            assert!(client.direct(false, |_| unreachable!()).is_err());
             drop(client);
             let reopened = SyncService::configure(client_core, &path).unwrap();
             assert!(reopened.status().unwrap().lan_enabled);
