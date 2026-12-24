@@ -17,7 +17,7 @@ use uclip_core::{AppError, ErrorCode};
 use super::{
     lan::{derive, discovery_sockets, DISCOVERY_BUFFER_SIZE, DISCOVERY_PORTS, GROUP},
     transport::{invalid, unavailable},
-    wire::Wire,
+    wire::{configure_stream, Wire},
     PairingProfile,
 };
 
@@ -70,12 +70,7 @@ fn pin() -> Result<String, AppError> {
 }
 
 fn channel(mut stream: TcpStream, pin: &str, initiator: bool) -> Result<Wire, AppError> {
-    let timeout = Some(Duration::from_secs(2));
-    stream
-        .set_read_timeout(timeout)
-        .and_then(|()| stream.set_write_timeout(timeout))
-        .and_then(|()| stream.set_nodelay(true))
-        .map_err(|_| unavailable())?;
+    configure_stream(&stream, Duration::from_secs(2))?;
     let password = Password::new(pin.as_bytes());
     let client = Identity::new(b"UClip pairing client v1");
     let host = Identity::new(b"UClip pairing host v1");
@@ -277,6 +272,8 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let server = thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
+                // Accepted sockets can inherit the offer listener's nonblocking mode.
+                stream.set_nonblocking(true).unwrap();
                 channel(stream, "01234567", false).is_ok()
             });
             let stream = TcpStream::connect(address).unwrap();

@@ -24,6 +24,17 @@ pub(super) struct Wire {
     scratch: Vec<u8>,
 }
 
+pub(super) fn configure_stream(stream: &TcpStream, timeout: Duration) -> Result<(), AppError> {
+    // Windows can inherit nonblocking mode from the listener. Session reads must
+    // wait for the peer up to the configured deadline, including during pairing.
+    stream
+        .set_nonblocking(false)
+        .and_then(|()| stream.set_read_timeout(Some(timeout)))
+        .and_then(|()| stream.set_write_timeout(Some(timeout)))
+        .and_then(|()| stream.set_nodelay(true))
+        .map_err(|_| unavailable())
+}
+
 fn read_frame(stream: &mut TcpStream, buffer: &mut [u8]) -> Result<usize, AppError> {
     let mut length = [0; 2];
     stream.read_exact(&mut length).map_err(|_| unavailable())?;
@@ -72,11 +83,7 @@ impl Wire {
         initiator: bool,
         prologue: &[u8],
     ) -> Result<Self, AppError> {
-        stream
-            .set_read_timeout(Some(STEP_TIMEOUT))
-            .and_then(|()| stream.set_write_timeout(Some(STEP_TIMEOUT)))
-            .and_then(|()| stream.set_nodelay(true))
-            .map_err(|_| unavailable())?;
+        configure_stream(&stream, STEP_TIMEOUT)?;
         let builder = Builder::new(NOISE_SUITE.parse().map_err(|_| invalid())?)
             .prologue(prologue)
             .map_err(|_| invalid())?

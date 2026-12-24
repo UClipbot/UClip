@@ -708,6 +708,8 @@ mod tests {
             thread::scope(|scope| {
                 let host = scope.spawn(|| {
                     let (stream, _) = listener.accept().unwrap();
+                    // Simulate Windows inheriting the discovery listener's nonblocking mode.
+                    stream.set_nonblocking(true).unwrap();
                     serve(
                         stream,
                         &key,
