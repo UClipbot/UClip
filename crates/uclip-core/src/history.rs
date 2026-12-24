@@ -973,7 +973,8 @@ impl Storage {
             Cow::Borrowed("text")
         };
         let recognized = if matcher.is_some() && spec.field.is_none() {
-            "(SELECT ocr FROM clip_formats WHERE id=clips.id)"
+            // Only images have OCR. Avoid a lookup in clip_formats for every text or file row.
+            "CASE WHEN kind='image' THEN (SELECT ocr FROM clip_formats WHERE id=clips.id) END"
         } else {
             "NULL"
         };
@@ -1050,7 +1051,11 @@ impl Storage {
                 total += 1;
                 continue;
             }
-            let kind = parse_kind(&row.get::<_, String>(1)?)?;
+            let kind = parse_kind(
+                row.get_ref(1)?
+                    .as_str()
+                    .map_err(|_| AppError::new(ErrorCode::Storage))?,
+            )?;
             let bytes = row
                 .get_ref(2)?
                 .as_bytes()
@@ -1084,11 +1089,12 @@ impl Storage {
                     || searchable_note.is_some_and(|note| regex.is_match(note))
                     || (spec.field.is_none()
                         && (source_host.is_some_and(|host| regex.is_match(host))
-                            || row
-                                .get_ref(16)
-                                .ok()
-                                .and_then(|r| r.as_str().ok())
-                                .is_some_and(|ocr| regex.is_match(ocr))
+                            || (kind == ClipKind::Image
+                                && row
+                                    .get_ref(16)
+                                    .ok()
+                                    .and_then(|r| r.as_str().ok())
+                                    .is_some_and(|ocr| regex.is_match(ocr)))
                             || row
                                 .get_ref(15)
                                 .ok()
