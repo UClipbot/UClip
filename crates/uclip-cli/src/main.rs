@@ -2,6 +2,7 @@ mod archive;
 mod clipboard;
 mod history;
 mod i18n;
+mod image_preview;
 mod interactive;
 mod library;
 mod server;
@@ -33,7 +34,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    #[command(about = text(messages::GET))]
+    #[command(about = text(messages::GET), after_help = text(messages::GET_IMAGES))]
     Get(history::Get),
     #[command(about = text(messages::LIST))]
     List(history::Listing),

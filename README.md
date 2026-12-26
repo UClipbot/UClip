@@ -281,12 +281,20 @@ History and headless sync commands work without a display server.
 printf 'A note\n' | uclip save
 uclip list
 uclip search note --full
-uclip get latest --raw
+uclip get latest
 uclip copy --file ./notes.txt
 uclip delete <UUID>
 ```
 
 `uclip list` prints the position, content modification time (UTC), UUID, type, and preview, separated by tabs. The time shows when the record was captured or saved until its content is edited. Use the one-based position with `uclip get --position`, and pass the same `--collection` to both commands when listing a collection. Use `uclip list --json` for structured output.
+
+### Preview images in the terminal
+
+Find an `image` record with `uclip list`. If it is at position 3, run `uclip get --position 3` to view it. In `uclip i`, select an image and press `v` or Tab to preview it. Press Esc to return. With Zsh prompt integration enabled, use `command uclip i` to browse all record types.
+
+Previews fit the terminal and keep the image’s aspect ratio. UClip uses PNG in Kitty, Ghostty, iTerm2 and WezTerm, Sixel in foot and Windows Terminal, and truecolor half blocks in other terminals and multiplexers such as tmux and screen. To override detection, try `UCLIP_IMAGE_PROTOCOL=ansi uclip get latest`. The options are `kitty`, `iterm2`, `sixel`, `ansi` and `plain` (ASCII).
+
+Use `uclip get --position 3 > image.png` to save the full-size image. Pipes, redirection and `--raw` always produce PNG without preview escape sequences.
 
 ### Pick a history item in the terminal
 
@@ -370,7 +378,7 @@ printf '%s\n' '{"kind":"one_drive","accessToken":"eyJ.fake-example-token"}' | uc
 <details>
 <summary><strong>CLI flags, profiles, exit codes & headless cloud tokens</strong></summary>
 
-- **Selectors & formats**: `get` accepts a UUID, `latest`, `--position` (1-based), or `--index` (0-based). Terminal text output escapes control characters except newlines and tabs; `--raw` prints exact bytes without an extra newline. Images output as PNG, and file references as a JSON path array.
+- **Selectors & formats**: `get` accepts a UUID, `latest`, `--position` (1-based), or `--index` (0-based). Terminal text output escapes control characters except newlines and tabs. `--raw` prints exact bytes without an extra newline. Images display in the terminal by default. File references print as a JSON path array.
 - **Queries & input**: `list` and `search` support `--collection` (name or UUID), `--limit`, and `--full` (JSON Lines with complete content from one snapshot). `save` / `copy` accept `--image`, `--file`, or repeated `--reference` flags. Generate shell completions with `uclip completion bash` or `uclip completion zsh`.
 - **Exit codes** (diagnostics go to `stderr`): `0` success (including empty search), `1` general error, `2` invalid input, `3` missing data, `4` conflict or busy library.
 - **Library profiles**: Uses the matching desktop build profile by default. Override with `--dev` (`tauri:dev` library), `--portable` (`uclip-data` next to the binary), or `--data-dir` / `UCLIP_DATA_DIR` (absolute path; on Unix, keep the directory private to your user). Writing to the system clipboard requires a supported desktop session; remote file references still require desktop LAN retrieval. On X11, oversized payloads return `limit_exceeded`.

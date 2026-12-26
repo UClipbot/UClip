@@ -281,12 +281,20 @@ UClip 将完整选区或记录文本（最多 64 KiB）发送给配置的 AI 服
 printf 'A note\n' | uclip save
 uclip list
 uclip search note --full
-uclip get latest --raw
+uclip get latest
 uclip copy --file ./notes.txt
 uclip delete <UUID>
 ```
 
 `uclip list` 以制表符分隔序号、内容修改时间（UTC）、UUID、类型和预览。内容未编辑时显示采集或保存时间。序号从 1 开始，可用于 `uclip get --position`。按分类查看时，两个命令使用相同的 `--collection`。使用 `uclip list --json` 可获取结构化输出。
+
+### 在终端中查看图片
+
+用 `uclip list` 找到类型为 `image` 的记录。假设它的序号是 3，运行 `uclip get --position 3` 就能直接看图。也可运行 `uclip i` 选中图片，按 `v` 或 Tab 预览，按 Esc 返回。已启用 Zsh 命令行回填时，用 `command uclip i` 浏览全部类型。
+
+预览按窗口大小等比缩放。Kitty、Ghostty、iTerm2 和 WezTerm 优先显示 PNG，foot 和 Windows Terminal 使用 Sixel。其他终端和 tmux、screen 等环境默认用真彩色半格字符显示。若自动识别不准，可用 `UCLIP_IMAGE_PROTOCOL=ansi uclip get latest` 手动切换，支持 `kitty`、`iterm2`、`sixel`、`ansi` 和纯文本 `plain`。
+
+用 `uclip get --position 3 > image.png` 保存原尺寸图片。管道、重定向和 `--raw` 始终输出 PNG，不含预览控制序列。
 
 ### 在终端中挑选历史记录
 
@@ -370,7 +378,7 @@ printf '%s\n' '{"kind":"one_drive","accessToken":"eyJ.fake-example-token"}' | uc
 <details>
 <summary><strong>CLI 参数详解、多库配置、退出码与无头云令牌注入</strong></summary>
 
-- **定位与输出格式**：`get` 支持 UUID、`latest`、`--position`（从 1 开始）及 `--index`（从 0 开始）。终端输出文本默认转义换行和制表符以外的控制字符，`--raw` 输出原始字节且不追加换行；图片输出 PNG，文件引用输出 JSON 路径数组。
+- **定位与输出格式**：`get` 支持 UUID、`latest`、`--position`（从 1 开始）及 `--index`（从 0 开始）。终端输出文本默认转义换行和制表符以外的控制字符，`--raw` 输出原始字节且不追加换行。图片默认在终端中预览，文件引用输出 JSON 路径数组。
 - **筛选与保存参数**：`list` 与 `search` 支持 `--collection`（分类名或 UUID）、`--limit` 和 `--full`（从同一快照逐行输出完整 JSON Lines）。`save` / `copy` 支持 `--image`、`--file` 及重复的 `--reference`。使用 `uclip completion bash` 或 `uclip completion zsh` 生成补全脚本。
 - **退出码**（诊断信息输出到 `stderr`）：`0` 成功（含搜索零匹配）、`1` 其他错误、`2` 输入无效、`3` 数据不存在、`4` 冲突或库忙。
 - **选择目标库**：默认复用同构建配置的桌面库；可用 `--dev`（`tauri:dev` 库）、`--portable`（可执行文件旁 `uclip-data`）或 `--data-dir` / `UCLIP_DATA_DIR` 指定绝对目录（Unix 请确保目录仅当前账户可访问）。写入系统剪贴板需要受支持的桌面会话，远端文件引用复制继续走桌面端局域网拉取流程；X11 下超过单次请求上限的内容会返回 `limit_exceeded`。

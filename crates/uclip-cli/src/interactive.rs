@@ -430,23 +430,17 @@ impl PickerState {
         let (Some(item), Some(page)) = (self.selected_item(), &self.page) else {
             return Ok(());
         };
-        let content = if item.kind == ClipKind::Image {
-            verify_revision(core, page).await?;
-            None
-        } else {
-            Some(
-                core.read_clip_in_history(item.id.clone(), Some(page.revision.clone()))
-                    .await?,
-            )
-        };
+        let payload = core
+            .read_clip_in_history(item.id.clone(), Some(page.revision.clone()))
+            .await?;
         let search = (!self.query.is_empty()).then_some((self.query.as_str(), self.regex));
         self.detail = Some(TextView::preview(
             item,
-            content,
+            payload,
             search,
             self.size.0,
             self.page_size(),
-        ));
+        )?);
         self.notice = None;
         Ok(())
     }
@@ -699,7 +693,11 @@ impl PickerState {
             return Ok(None);
         }
         let mut code = k.code;
-        let mut step = self.page_size();
+        let height = self.page_size();
+        let mut step = self
+            .detail
+            .as_ref()
+            .map_or(height, |view| view.visible_rows(height));
         match &mut self.mode {
             InputMode::Normal(keys) => match keys.decode(k, Instant::now()) {
                 Action::Pass => {}
@@ -815,6 +813,7 @@ async fn run_session(
 ) -> Result<Outcome, AppError> {
     let mut result = state.load(core).await.map(|_| None);
     let mut pending = None;
+    let mut last_image = None;
     loop {
         match result {
             Ok(Some(outcome)) => return Ok(outcome),
@@ -840,7 +839,16 @@ async fn run_session(
                 state.recover(core, error).await?;
             }
         }
-        draw(state).map_err(|_| crate::unavailable())?;
+        // Between consecutive draws of an open image, keys can only change
+        // the note scroll or Vi prefix. Avoid resending a large raster for
+        // each key repeat at a scroll boundary. Leaving the view resets this.
+        let image = state
+            .image_scroll()
+            .map(|scroll| (scroll, state.pending_vi_key()));
+        if image.is_none() || image != last_image {
+            draw(state).map_err(|_| crate::unavailable())?;
+        }
+        last_image = image;
         let original = state.query.clone();
         let mut started: Option<Instant> = None;
         loop {
@@ -880,6 +888,10 @@ async fn run_session(
         result = if state.query != original {
             state.refresh(core, None).await.map(|_| None)
         } else if let Some(event) = pending.take() {
+            // A resize can change the pixel geometry even at the same grid size.
+            if !matches!(event, Event::Key(_)) {
+                last_image = None;
+            }
             state.handle(core, event).await
         } else {
             Ok(None)

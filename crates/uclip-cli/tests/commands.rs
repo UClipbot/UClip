@@ -241,6 +241,12 @@ fn commands_round_trip_text_images_and_references_in_a_private_library() {
     let png = uclip_runtime::clipboard_native::png(1, 1, vec![22, 44, 66, 128]).unwrap();
     let image_id =
         String::from_utf8(successful(run(&library, &["save", "--image", "-"], &png))).unwrap();
+    // Even when a graphics terminal is detected, a pipe must receive PNG.
+    let piped = cli(&library, &["get", "--index", "0"])
+        .env("UCLIP_IMAGE_PROTOCOL", "kitty")
+        .output()
+        .unwrap();
+    assert_eq!(successful(piped), png);
     assert_eq!(
         successful(run(&library, &["get", image_id.trim(), "--raw"], b"")),
         png
@@ -867,6 +873,40 @@ fn interactive_help_alias_and_non_tty_errors_preserve_cli_contract() {
         assert!(completion.contains("print-text"));
     }
     assert!(!library.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn image_get_on_a_terminal_previews_unless_raw() {
+    let temp = tempfile::tempdir().unwrap();
+    let library = temp.path().join("profile");
+    let png =
+        uclip_runtime::clipboard_native::png(1, 2, vec![10, 20, 30, 255, 40, 50, 60, 255]).unwrap();
+    successful(run(&library, &["save", "--image", "-"], &png));
+
+    // Suppress script's echoed EOF and the PTY's newline translation.
+    let on_tty = |flags: &str| {
+        Command::new("script")
+            .args([
+                "-E",
+                "never",
+                "-qec",
+                &format!("stty raw rows 8 cols 24 && exec \"$UCLIP_BIN\" get {flags}"),
+                "/dev/null",
+            ])
+            .env("UCLIP_BIN", UCLIP)
+            .env("UCLIP_DATA_DIR", &library)
+            .env("UCLIP_IMAGE_PROTOCOL", "ansi")
+            .env("SHELL", "/bin/sh")
+            .output()
+    };
+    let result = match on_tty("latest") {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        other => successful(other.unwrap()),
+    };
+    let preview = String::from_utf8(result).unwrap();
+    assert!(preview.contains("\x1b[38;2;") && preview.contains('▀'));
+    assert_eq!(successful(on_tty("--position 1 --raw").unwrap()), png);
 }
 
 #[cfg(unix)]

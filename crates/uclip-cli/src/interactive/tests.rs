@@ -221,7 +221,7 @@ async fn fast_edits_and_paste_are_applied_before_confirm() {
 }
 
 #[tokio::test]
-async fn previews_are_scrollable_and_do_not_emit_image_bytes() {
+async fn previews_keep_image_dimensions_file_names_and_scrollable_text() {
     let (dir, core) = open_temp_core().await;
     core.create_text(
         (1..=30)
@@ -265,6 +265,122 @@ async fn previews_are_scrollable_and_do_not_emit_image_bytes() {
     let mut text_only = picker("doc.txt");
     text_only.load(&core).await.unwrap();
     assert!(text_only.selected_item().is_none());
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn image_detail_respects_snapshot_note_paging_resize_help_and_selection() {
+    let (_dir, core) = open_temp_core().await;
+    let payload = ClipPayload::Image {
+        width: 2,
+        height: 2,
+        rgba: vec![255; 16],
+    };
+    let clip = core
+        .create_clip_version(payload.clone(), None)
+        .await
+        .unwrap();
+    let mut state = vi_picker("");
+    state.load(&core).await.unwrap();
+    core.update_clip_note(uclip_core::UpdateClipNote {
+        id: clip.id.clone(),
+        expected_revision: clip.expected_revision,
+        note: Some(format!("\u{202e}{}The end!", "abc ".repeat(110))),
+    })
+    .await
+    .unwrap();
+
+    let stale = state
+        .handle(&core, key(KeyCode::Char('v')))
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code, ErrorCode::Conflict);
+    assert!(state.detail.is_none());
+    state.recover(&core, stale).await.unwrap();
+    state.handle(&core, key(KeyCode::Char('v'))).await.unwrap();
+    assert!(screen(&state).contains("2 × 2"));
+    assert!(screen(&state).contains("\\u{202e}"));
+    let render = |state: &PickerState| {
+        // Without VT support crossterm calls Win32 directly, even for a Vec.
+        #[cfg(windows)]
+        if !crossterm::ansi_support::supports_ansi() {
+            return screen(state);
+        }
+        let mut out = Vec::new();
+        state.render(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let frame = render(&state);
+    assert_eq!(render(&state), frame);
+    state.handle(&core, key(KeyCode::F(1))).await.unwrap();
+    assert!(!render(&state).contains("2 × 2"));
+    state.handle(&core, key(KeyCode::Esc)).await.unwrap();
+    assert_eq!(render(&state), frame);
+
+    state.handle(&core, key(KeyCode::PageDown)).await.unwrap();
+    assert_eq!(state.detail.as_ref().unwrap().scroll, 2);
+    state.handle(&core, Event::Resize(16, 4)).await.unwrap();
+    state.handle(&core, key(KeyCode::End)).await.unwrap();
+    assert!(screen(&state).ends_with('!'));
+    assert!(!render(&state).contains('▀'));
+    state.handle(&core, Event::Resize(80, 12)).await.unwrap();
+    state.handle(&core, key(KeyCode::Tab)).await.unwrap();
+    assert!(state.detail.is_none());
+    assert_eq!(state.selected_item().unwrap().id, clip.id);
+    assert_eq!(
+        state.confirm(&core).await.unwrap(),
+        Some(Outcome::PrintId(clip.id.clone()))
+    );
+    state.action = SelectAction::Copy;
+    state.handle(&core, key(KeyCode::Tab)).await.unwrap();
+    assert_eq!(
+        state.confirm(&core).await.unwrap(),
+        Some(Outcome::Copy {
+            id: clip.id,
+            payload
+        })
+    );
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn image_redraw_skips_idle_keys_but_restores_after_help_and_resize() {
+    let (_dir, core) = open_temp_core().await;
+    let clip = core
+        .create_clip_version(
+            ClipPayload::Image {
+                width: 1,
+                height: 1,
+                rgba: vec![255; 4],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let events = chars("vjjkk").chain([
+        key(KeyCode::F(1)),
+        key(KeyCode::Esc),
+        Event::Resize(80, 8),
+        key(KeyCode::Char('g')),
+        key(KeyCode::Esc),
+        key(KeyCode::Enter),
+    ]);
+    let mut frames = Vec::new();
+    let result = run_session(
+        &core,
+        &mut vi_picker(""),
+        &mut ScriptedEvents::new(events),
+        |state| {
+            if state.image_scroll().is_some() {
+                frames.push(state.pending_vi_key());
+            }
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(frames, [None, None, None, Some('g'), None]);
+    assert_eq!(result, Outcome::PrintId(clip.id));
     core.shutdown().await.unwrap();
 }
 

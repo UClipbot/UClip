@@ -68,8 +68,12 @@ pub const PORTABLE: Message = (
     "使用可执行文件旁的 uclip-data。",
 );
 pub const GET: Message = (
-    "Read a record by UUID, or the newest record in history.",
-    "按 UUID 读取记录，或读取历史中的最新记录。",
+    "Read a record by UUID or the newest record. Preview images in the terminal.",
+    "按 UUID 读取记录，或读取最新记录。可在终端预览图片。",
+);
+pub const GET_IMAGES: Message = (
+    "Images are written as PNG with --raw, in pipes, or when redirected. To override automatic preview detection in get and interactive, set UCLIP_IMAGE_PROTOCOL to kitty, iterm2, sixel, ansi, or plain.",
+    "使用 --raw、管道或重定向时，图片输出为 PNG。get 和 interactive 默认自动选择预览方式。可将 UCLIP_IMAGE_PROTOCOL 设为 kitty、iterm2、sixel、ansi 或 plain。",
 );
 pub const LIST: Message = (
     "List active history in desktop order with positions and content modification times.",
@@ -86,7 +90,7 @@ pub const INTERACTIVE_KEYS: Message = (
         "j/k or ↑/↓ move/scroll, h/l, ←/→, or Ctrl+B/F page, Ctrl+U/D move half a page, gg/G or Home/End jump to ends.\n",
         "/ starts a new search. i edits the query. Esc returns to the list and keeps the query.\n",
         "In search, Enter selects the match with Zsh integration or --print-text. Otherwise it returns to the list.\n",
-        "v or Tab toggles preview. yy or Enter copies, prints the UUID (--print-id), or prints text (--print-text).\n",
+        "v or Tab toggles preview, including images. yy or Enter copies, prints the UUID (--print-id), or prints text (--print-text).\n",
         "Esc cancels a pending g/y prefix, closes preview, clears the search, or quits when empty. q closes preview or quits.\n",
         "With --no-vi, type or paste directly in the list (←/→ move cursor, Ctrl+U clears, PgUp/PgDn page).\n",
         "Ctrl+R refreshes. Ctrl+C quits anytime. F1 opens scrollable key help (? also works in preview or Vi normal mode).\n",
@@ -97,7 +101,7 @@ pub const INTERACTIVE_KEYS: Message = (
         "j/k 或 ↑/↓ 移动或滚动，h/l、←/→ 或 Ctrl+B/F 翻页，Ctrl+U/D 翻半页，gg/G 或 Home/End 跳到首尾。\n",
         "/ 开始新搜索，i 编辑当前搜索词。按 Esc 保留搜索词并返回列表。\n",
         "启用 Zsh 集成或使用 --print-text 时，Vi 搜索中按 Enter 直接选中并退出。其他情况下按 Enter 返回列表。\n",
-        "v 或 Tab 切换预览。yy 或 Enter 复制、输出 UUID（--print-id）或输出文本（--print-text）。\n",
+        "v 或 Tab 切换预览，支持查看图片。yy 或 Enter 复制、输出 UUID（--print-id）或输出文本（--print-text）。\n",
         "Esc 依次取消等待中的 g/y、关闭预览、清空搜索词，搜索为空时退出。q 关闭预览或在列表中退出。\n",
         "使用 --no-vi 时在列表中直接输入或粘贴搜索词（←/→ 移动光标，Ctrl+U 清空，PgUp/PgDn 翻页）。\n",
         "Ctrl+R 刷新，Ctrl+C 随时退出，F1 在所有模式打开可滚动快捷键帮助（预览与 Vi 普通模式也支持 ?）。\n",
@@ -219,7 +223,6 @@ pub const INTERACTIVE_SELECTION_LOST: Message = (
 pub const INTERACTIVE_REFRESHED: Message = ("History refreshed.", "历史已刷新。");
 pub const INTERACTIVE_DETAIL_TITLE: Message = ("Detail", "详情");
 pub const INTERACTIVE_DETAIL_NOTE: Message = ("Note", "备注");
-pub const INTERACTIVE_DETAIL_DIMENSIONS: Message = ("Dimensions", "尺寸");
 pub const INTERACTIVE_SMALL: Message = ("Resize or press Ctrl+C", "请放大窗口或按 Ctrl+C 退出");
 pub const INTERACTIVE_DETAIL_TRUNCATED: Message = (
     "… Preview truncated. Enter selects the full record.",

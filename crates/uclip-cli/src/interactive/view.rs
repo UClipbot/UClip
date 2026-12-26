@@ -12,6 +12,8 @@ use crossterm::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::image_preview::ImagePreview;
+
 use super::{
     history, i18n, messages, text, ClipKind, ClipPayload, HistoryItem, InputMode, PickerState,
     SelectAction,
@@ -125,6 +127,14 @@ fn list_row(item: &HistoryItem, selected: bool) -> String {
     format!("{marker} [{tag}]{pad} {pin}{preview}")
 }
 
+fn image_text_rows(height: u32) -> u32 {
+    if height <= 3 {
+        1
+    } else {
+        (height / 3).clamp(2, 5)
+    }
+}
+
 // Help and record previews share the same terminal-cell wrapping and scroll limits.
 pub(super) struct TextView {
     content: String,
@@ -133,6 +143,7 @@ pub(super) struct TextView {
     target: Option<Range<usize>>,
     initial_scroll: u32,
     pub(super) scroll: u32,
+    image: Option<ImagePreview>,
 }
 
 impl TextView {
@@ -164,23 +175,16 @@ impl TextView {
             }
             content.push_str(text(label));
         }
-        Self::new(content, false, None, cols, height)
+        Self::new(content, false, None, cols, height, None)
     }
 
     pub(super) fn preview(
         item: &HistoryItem,
-        payload: Option<ClipPayload>,
+        payload: ClipPayload,
         search: Option<(&str, bool)>,
         cols: u16,
         height: u32,
-    ) -> Self {
-        let mut content = format!(
-            "{}  ·  {}  ·  {}\n{}\n",
-            kind_label(item.kind),
-            history::modified_at(&item.captured_at),
-            sanitize_single_line(&item.id),
-            "-".repeat(32)
-        );
+    ) -> Result<Self, uclip_core::AppError> {
         let matcher = search.and_then(|(q, regex)| uclip_core::history_pattern(q, !regex).ok());
         let find_match = |value: &str| {
             // Patterns such as a* can produce an empty match at every character.
@@ -192,16 +196,31 @@ impl TextView {
                 .find(|m| !m.is_empty())
                 .map(|m| m.range())
         };
+        let modified = sanitize_single_line(&history::modified_at(&item.captured_at));
+        let id = sanitize_single_line(&item.id);
+        let mut content = if item.kind == ClipKind::Image {
+            format!("{} · {modified} · {id}", dimensions(item))
+        } else {
+            format!(
+                "{}  ·  {modified}  ·  {id}\n{}",
+                kind_label(item.kind),
+                "-".repeat(32)
+            )
+        };
         let mut target = None;
         if let Some(note) = &item.note {
+            content.push('\n');
             content.push_str(text(messages::INTERACTIVE_DETAIL_NOTE));
             content.push_str(": ");
             target = append_preview(&mut content, note, false, find_match(note));
+        }
+        if item.kind != ClipKind::Image {
             content.push('\n');
         }
+        let mut image = None;
         let mut truncated = false;
         match payload {
-            Some(ClipPayload::Text(value)) => {
+            ClipPayload::Text(value) => {
                 // Keep the entire body when it fits. Otherwise center the bounded
                 // window on the first hit, with extra context near either end.
                 let hit = find_match(&value);
@@ -224,7 +243,7 @@ impl TextView {
                 )
                 .or(target);
             }
-            Some(ClipPayload::Files(paths)) => {
+            ClipPayload::Files(paths) => {
                 for (i, path) in paths.iter().enumerate() {
                     if i > 0 {
                         content.push('\n');
@@ -232,13 +251,15 @@ impl TextView {
                     content.push_str(&sanitize_single_line(path));
                 }
             }
-            _ => content.push_str(&format!(
-                "{}: {}",
-                text(messages::INTERACTIVE_DETAIL_DIMENSIONS),
-                dimensions(item)
-            )),
+            ClipPayload::Image {
+                width,
+                height,
+                rgba,
+            } => {
+                image = Some(ImagePreview::new(width, height, rgba)?);
+            }
         }
-        Self::new(content, truncated, target, cols, height)
+        Ok(Self::new(content, truncated, target, cols, height, image))
     }
 
     fn new(
@@ -247,10 +268,12 @@ impl TextView {
         target: Option<Range<usize>>,
         cols: u16,
         height: u32,
+        image: Option<ImagePreview>,
     ) -> Self {
         let mut view = Self {
             content,
             truncated,
+            image,
             target,
             lines: Vec::new(),
             initial_scroll: 0,
@@ -260,8 +283,16 @@ impl TextView {
         view
     }
 
+    pub(super) fn visible_rows(&self, height: u32) -> u32 {
+        if self.image.is_some() {
+            image_text_rows(height)
+        } else {
+            height
+        }
+    }
+
     pub(super) fn max_scroll(&self, height: u32) -> u32 {
-        (self.lines.len() as u32).saturating_sub(height)
+        (self.lines.len() as u32).saturating_sub(self.visible_rows(height))
     }
 
     pub(super) fn rewrap(&mut self, cols: u16, height: u32) {
@@ -295,7 +326,14 @@ impl TextView {
             lines.push(&self.content[start..end]);
             true
         };
-        'outer: for raw in self.content.split('\n') {
+        'outer: for (line_idx, raw) in self.content.split('\n').enumerate() {
+            if self.image.is_some() && line_idx == 0 {
+                if !emit(offset, offset + raw.len()) {
+                    break 'outer;
+                }
+                offset += raw.len() + 1;
+                continue;
+            }
             let mut start = 0;
             let mut used = 0;
             for (idx, cluster) in raw.grapheme_indices(true) {
@@ -329,10 +367,11 @@ impl TextView {
             lines.push(text(messages::INTERACTIVE_DETAIL_TRUNCATED));
         }
         self.lines = lines.into_iter().map(str::to_owned).collect();
-        let focus = if hit_line < height as usize {
+        let visible = self.visible_rows(height);
+        let focus = if hit_line < visible as usize {
             0
         } else {
-            (hit_line as u32).saturating_sub(u32::from(height > 1))
+            (hit_line as u32).saturating_sub(u32::from(visible > 1))
         }
         .min(self.max_scroll(height));
         self.scroll = if self.scroll == self.initial_scroll {
@@ -373,6 +412,11 @@ fn append_preview(
 }
 
 impl PickerState {
+    pub(super) fn image_scroll(&self) -> Option<u32> {
+        let view = self.help.as_ref().or(self.detail.as_ref())?;
+        view.image.as_ref().map(|_| view.scroll)
+    }
+
     pub(super) fn too_small(&self) -> bool {
         self.size.0 < 16 || self.size.1 < 4
     }
@@ -414,17 +458,23 @@ impl PickerState {
     pub(super) fn status(&self) -> String {
         let step = self.page_size();
         let base = if let Some(detail) = self.help.as_ref().or(self.detail.as_ref()) {
-            let total = detail.lines.len() as u32;
-            let start = detail.scroll + 1;
-            let end = (detail.scroll + step).min(total);
-            format!(
-                "{}  {start}–{end} / {total}",
-                text(if self.help.is_some() {
-                    messages::INTERACTIVE_HELP_STATUS
-                } else {
-                    messages::INTERACTIVE_DETAIL_TITLE
-                })
-            )
+            let mut title = text(if self.help.is_some() {
+                messages::INTERACTIVE_HELP_STATUS
+            } else {
+                messages::INTERACTIVE_DETAIL_TITLE
+            })
+            .to_owned();
+            if detail.image.is_some() {
+                title.push_str(" · ");
+                title.push_str(kind_label(ClipKind::Image));
+            }
+            if detail.image.is_none() || detail.max_scroll(step) > 0 {
+                let total = detail.lines.len() as u32;
+                let start = detail.scroll + 1;
+                let end = (detail.scroll + detail.visible_rows(step)).min(total);
+                title.push_str(&format!("  {start}–{end} / {total}"));
+            }
+            title
         } else {
             let total = self.page.as_ref().map_or(0, |p| p.total);
             let current = if total == 0 {
@@ -504,7 +554,7 @@ impl PickerState {
                 .lines
                 .iter()
                 .skip(detail.scroll as usize)
-                .take(self.page_size() as usize)
+                .take(detail.visible_rows(self.page_size()) as usize)
                 .map(|line| (fit(line, cols), false))
                 .collect();
         }
@@ -573,7 +623,9 @@ impl PickerState {
             Print(fit(&self.status(), cols)),
             SetAttribute(Attribute::Reset)
         )?;
-        for (i, (row, selected)) in self.rows().into_iter().enumerate() {
+        let rows = self.rows();
+        let row_count = rows.len() as u16;
+        for (i, (row, selected)) in rows.into_iter().enumerate() {
             queue!(buf, cursor::MoveTo(0, 2 + i as u16))?;
             if selected {
                 queue!(
@@ -586,6 +638,17 @@ impl PickerState {
             } else {
                 queue!(buf, Print(row))?;
             }
+        }
+        if let Some(image) = self
+            .help
+            .as_ref()
+            .or(self.detail.as_ref())
+            .and_then(|view| view.image.as_ref())
+        {
+            let text_end = 2 + row_count;
+            let remaining = (height - 1).saturating_sub(text_end);
+            let gap = u16::from(remaining >= 3);
+            image.draw(&mut buf, text_end + gap, width, remaining - gap)?;
         }
         queue!(
             buf,
@@ -607,7 +670,7 @@ mod tests {
 
     #[test]
     fn preview_limit_includes_the_truncation_notice() {
-        let detail = TextView::new("a\n".repeat(MAX_DETAIL_LINES), false, None, 80, 10);
+        let detail = TextView::new("a\n".repeat(MAX_DETAIL_LINES), false, None, 80, 10, None);
         assert_eq!(detail.lines.len(), MAX_DETAIL_LINES);
         assert_eq!(
             detail.lines.last().unwrap(),
@@ -620,7 +683,14 @@ mod tests {
         let mut content = "段落\n".repeat(MAX_DETAIL_LINES - 1);
         let target = content.len();
         content.push_str("目标\n尾部");
-        let mut view = TextView::new(content, false, Some(target..target + "目标".len()), 16, 1);
+        let mut view = TextView::new(
+            content,
+            false,
+            Some(target..target + "目标".len()),
+            16,
+            1,
+            None,
+        );
         assert_eq!(view.lines[view.scroll as usize], "目标");
         assert!(view.lines.len() <= MAX_DETAIL_LINES);
 
@@ -632,7 +702,7 @@ mod tests {
             true,
             Some(raw.find("目标").unwrap()..raw.len()),
         );
-        view = TextView::new(content, false, target, 80, 6);
+        view = TextView::new(content, false, target, 80, 6, None);
         view.rewrap(16, 1);
         assert_eq!(view.lines[view.scroll as usize], "目标");
         assert!(view.lines.len() <= MAX_DETAIL_LINES);
