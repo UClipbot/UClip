@@ -43,10 +43,227 @@ function parseNonNegativeInt(raw: string): number {
   return Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
 }
 
+function QueueSequence({
+  tools,
+  sequence,
+}: {
+  tools: HistoryToolsModel;
+  sequence: NonNullable<HistoryToolsModel['sequence']>;
+}) {
+  const done = sequence.done;
+  const remaining = tools.queue.length;
+  const total = done + remaining;
+  const finished = remaining === 0;
+  const currentItem = tools.queue[0];
+  const upcomingItems = tools.queue.slice(1);
+  const progressPct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 100;
+
+  return (
+    <Modal title={t('ht_queue_seq_title')} onClose={tools.close}>
+      <div className="ht-root ht-seq" data-testid="history-tools-sequence">
+        <div className="ht-seq-progress">
+          <div className="ht-seq-progress-row">
+            <span className="ht-seq-progress-primary">
+              {t('ht_queue_seq_progress_0_1', { 0: done, 1: total })}
+            </span>
+            <span className="ht-seq-progress-remaining">
+              {t('ht_queue_seq_remaining_0', { 0: remaining })}
+            </span>
+          </div>
+          <div
+            className="ht-seq-progress-track"
+            role="progressbar"
+            aria-valuenow={done}
+            aria-valuemin={0}
+            aria-valuemax={total}
+            aria-label={t('ht_queue_seq_title')}
+          >
+            <div
+              className={`ht-seq-progress-fill${finished ? ' is-done' : ''}`}
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+        </div>
+
+        <div className="ht-seq-body" key={currentItem?.id}>
+          {tools.message && !sequence.paused && (
+            <p className="ht-status ht-seq-error" role="alert" data-testid="ht-status">
+              {t(tools.message)}
+            </p>
+          )}
+
+          {finished ? (
+            <div className="ht-seq-done" role="status" data-testid="ht-seq-done">
+              <span className="ht-seq-done-icon" aria-hidden="true">
+                <Icon name="check" size={15} />
+              </span>
+              <div className="ht-seq-done-body">
+                <p className="ht-seq-done-title">{t('ht_queue_seq_done_title')}</p>
+                <p className="ht-hint">{t('ht_queue_seq_done_hint_0', { 0: total })}</p>
+              </div>
+            </div>
+          ) : (
+            currentItem && (
+              <>
+                <div
+                  className={`ht-seq-current${sequence.paused ? ' is-paused' : ''}`}
+                  data-testid="ht-seq-current"
+                >
+                  <div className="ht-seq-current-head">
+                    <div className="ht-seq-current-meta">
+                      <span className="ht-queue-index ht-seq-current-index">{done + 1}</span>
+                      <span className="ht-seq-current-tag">{t('ht_queue_seq_current')}</span>
+                    </div>
+                    <span className={`ht-seq-mode-pill${sequence.paused ? ' is-paused' : ''}`}>
+                      {sequence.paused
+                        ? t('ht_queue_seq_paused_badge')
+                        : sequence.automatic
+                          ? t('ht_queue_seq_mode_auto')
+                          : t('ht_queue_seq_mode_manual')}
+                    </span>
+                  </div>
+
+                  <div className="ht-seq-current-label" role="status" title={currentItem.label}>
+                    {currentItem.label}
+                  </div>
+
+                  {sequence.paused ? (
+                    <div className="ht-seq-paused-box">
+                      <p className="ht-seq-paused-note" role="alert">
+                        <Icon name="info" size={13} />
+                        <span>{tools.message || t('ht_queue_seq_paused_hint')}</span>
+                      </p>
+                      <button
+                        type="button"
+                        className="primary-button ht-seq-action-btn"
+                        data-testid="ht-queue-resume"
+                        disabled={tools.busy}
+                        onClick={() => void tools.run('queueResume')}
+                      >
+                        <Icon name="sync" size={14} />
+                        <span>{t('ht_queue_seq_resume')}</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="ht-seq-shortcut-bar">
+                        <Icon name="keyboard" size={13} />
+                        <span>{t('ht_queue_seq_paste_target')}</span>
+                        <span className="ht-seq-keys">
+                          {tools.mac ? (
+                            <kbd className="ht-kbd ht-kbd--accent">⌘V</kbd>
+                          ) : (
+                            <>
+                              <kbd className="ht-kbd ht-kbd--accent">Ctrl+V</kbd>
+                              <span className="ht-seq-key-sep">{t('ht_queue_seq_or')}</span>
+                              <kbd className="ht-kbd ht-kbd--accent">Shift+Insert</kbd>
+                            </>
+                          )}
+                        </span>
+                      </div>
+
+                      {sequence.automatic ? (
+                        <p className="ht-hint ht-seq-subhint">{t('ht_queue_seq_auto_hint')}</p>
+                      ) : (
+                        <div className="ht-seq-manual-box">
+                          <p className="ht-hint ht-seq-subhint">{t('ht_queue_seq_manual_hint')}</p>
+                          <button
+                            type="button"
+                            className="primary-button ht-seq-action-btn"
+                            data-testid="ht-queue-advance"
+                            disabled={tools.busy}
+                            onClick={() => void tools.run('queueAdvance')}
+                          >
+                            <Icon name="check" size={14} />
+                            <span>{t('ht_queue_seq_advance')}</span>
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                {upcomingItems.length > 0 ? (
+                  <div className="ht-seq-upcoming">
+                    <h3 className="ht-seq-upcoming-head">
+                      {t('ht_queue_seq_upcoming_0', { 0: upcomingItems.length })}
+                    </h3>
+                    <ol
+                      className="ht-seq-list"
+                      aria-label={t('ht_queue_seq_upcoming_0', { 0: upcomingItems.length })}
+                    >
+                      {upcomingItems.map((entry, index) => (
+                        <li key={entry.id} className="ht-seq-item">
+                          <span className="ht-queue-index ht-seq-item-index">
+                            {done + index + 2}
+                          </span>
+                          <span className="ht-queue-label" title={entry.label}>
+                            {entry.label}
+                          </span>
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                ) : (
+                  <p className="ht-hint ht-seq-last-hint">{t('ht_queue_seq_last_item')}</p>
+                )}
+              </>
+            )
+          )}
+        </div>
+        <div className="ht-seq-footer">
+          <p className="ht-seq-undo-note">
+            <Icon name="info" size={12} />
+            <span>{t('ht_queue_seq_undo_hint')}</span>
+          </p>
+          <div className="ht-seq-footer-bar">
+            <div className="ht-seq-footer-actions">
+              <button
+                type="button"
+                className="secondary-button ht-seq-exit-btn"
+                data-testid="ht-queue-exit"
+                disabled={tools.busy}
+                onClick={tools.close}
+              >
+                <Icon name="close" size={13} />
+                <span>{t('ht_queue_seq_exit')}</span>
+              </button>
+              <button
+                type="button"
+                className="secondary-button ht-seq-manage-btn"
+                data-testid="ht-queue-manage"
+                title={t('ht_queue_seq_manage_hint')}
+                disabled={tools.busy}
+                onClick={tools.manageQueue}
+              >
+                <Icon name="list" size={13} />
+                <span>{t('ht_queue_seq_manage')}</span>
+              </button>
+            </div>
+            <button
+              type="button"
+              className="ht-seq-undo-fab"
+              data-testid="ht-queue-undo"
+              title={t('ht_queue_seq_undo_hint')}
+              disabled={tools.busy || done === 0}
+              onClick={() => void tools.run('queueUndo')}
+            >
+              <Icon name="restore" size={14} />
+              <span>{t('ht_queue_seq_undo')}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
 export function HistoryTools({ tools }: { tools: HistoryToolsModel }) {
   const [viewName, setViewName] = useState('');
   const [password, setPassword] = useState('');
   const [selectedPeer, setSelectedPeer] = useState('');
+
+  if (tools.sequence) return <QueueSequence tools={tools} sequence={tools.sequence} />;
 
   const panel = tools.panel;
   if (!panel) return null;
@@ -68,6 +285,11 @@ export function HistoryTools({ tools }: { tools: HistoryToolsModel }) {
               type="button"
               className="ht-tab"
               data-testid={`ht-tab-${tab.id}`}
+              title={
+                tab.id === 'queue' && panel !== 'queue' && tools.queue.length > 0
+                  ? t('ht_queue_open_hint')
+                  : undefined
+              }
               aria-current={panel === tab.id ? 'page' : undefined}
               disabled={tools.busy}
               onClick={() => tools.open(tab.id)}
@@ -288,10 +510,21 @@ export function HistoryTools({ tools }: { tools: HistoryToolsModel }) {
 
         {panel === 'queue' && (
           <div className="ht-section">
-            <div className="ht-actions-row">
+            <div className="ht-actions-row ht-queue-actions">
               <button
                 type="button"
-                className="primary-button"
+                className="primary-button ht-queue-start-btn"
+                data-testid="ht-queue-start"
+                title={t('ht_queue_start_hint')}
+                disabled={tools.busy || tools.queue.length === 0}
+                onClick={() => void tools.run('queueStart')}
+              >
+                <Icon name="list" size={14} />
+                <span>{t('ht_queue_start')}</span>
+              </button>
+              <button
+                type="button"
+                className="secondary-button"
                 data-testid="ht-queue-next"
                 disabled={tools.busy || tools.queue.length === 0}
                 onClick={() => void tools.run('next')}
@@ -310,6 +543,10 @@ export function HistoryTools({ tools }: { tools: HistoryToolsModel }) {
                 <span>{t('ht_queue_merge')}</span>
               </button>
             </div>
+
+            {tools.queue.length > 0 && (
+              <p className="ht-hint ht-queue-start-hint">{t('ht_queue_start_hint')}</p>
+            )}
 
             {tools.queue.length > 0 ? (
               <ol className="ht-queue-list">

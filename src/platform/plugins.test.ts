@@ -7,7 +7,7 @@ import { GlobalShortcutSettings } from '../components/GlobalShortcutSettings';
 import type { Clip } from '../demo/clips';
 import { setLocale, translate } from '../i18n';
 import { chinese, english } from '../i18n/messages';
-import { hoverActionsForClip, parseHistoryDisplay } from './historyDisplay';
+import { inlinePluginActionsForClip, parseHistoryDisplay } from './historyDisplay';
 import { DEFAULT_KEYS } from './keyboard';
 
 const mocks = vi.hoisted(() => ({
@@ -460,10 +460,14 @@ describe('clip filtering and in-window item shortcut matching', () => {
       enabled: false,
     };
     const all = [qrScanner, clipEncode, disabledText, uninstalledImage];
-    expect(hoverActionsForClip(all, textClip).map(({ plugin }) => plugin)).toEqual([clipEncode]);
-    expect(hoverActionsForClip(all, imageClip).map(({ plugin }) => plugin)).toEqual([qrScanner]);
-    expect(hoverActionsForClip(all, { ...textClip, deleted: true })).toEqual([]);
-    expect(hoverActionsForClip(all, { ...textClip, revision: undefined })).toEqual([]);
+    expect(inlinePluginActionsForClip(all, textClip).map(({ plugin }) => plugin)).toEqual([
+      clipEncode,
+    ]);
+    expect(inlinePluginActionsForClip(all, imageClip).map(({ plugin }) => plugin)).toEqual([
+      qrScanner,
+    ]);
+    expect(inlinePluginActionsForClip(all, { ...textClip, deleted: true })).toEqual([]);
+    expect(inlinePluginActionsForClip(all, { ...textClip, revision: undefined })).toEqual([]);
 
     expect(enabledPluginsForClip(all, textClip).map((p) => p.manifest.id)).toEqual([
       'app.uclip.clip-item-encode',

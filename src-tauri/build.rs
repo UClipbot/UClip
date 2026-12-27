@@ -20,6 +20,7 @@ fn main() {
             "image_insight",
             "clear_image_insight",
             "cancel_ai",
+            "confirm_ai_script",
             "confirm_ai_trash",
             "copy_ai_result",
             "plugins_list",

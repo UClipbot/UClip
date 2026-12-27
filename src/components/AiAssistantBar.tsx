@@ -33,6 +33,8 @@ import {
   type AiModelOptions,
   type AiPreview,
   type AiQuestion,
+  type AiScriptOffer,
+  type AiScriptResult,
   type AiSettingsSnapshot,
   type AttachedClip,
   type HistoryResult,
@@ -43,6 +45,7 @@ import {
 import { AiHistoryResult, formatAiHistoryFilters } from './AiHistoryResult';
 import { AiActivityView } from './AiActivityView';
 import { AiQuestions } from './AiQuestions';
+import { AiScriptDialog } from './AiScriptDialog';
 import { AiModelControls } from './AiModelControls';
 import { ImageScanOffer } from './AiImages';
 import type { ResultMask } from '../platform/resultExclusions';
@@ -58,6 +61,9 @@ import { Icon } from './Icon';
 // Keep only a summary of previous tool calls. Only the active preview needs the items and token.
 type Reply =
   | { kind: 'pending'; progress?: string; draft?: string }
+  | AiScriptOffer
+  | AiScriptResult
+  | { kind: 'scriptDeclined' }
   | { kind: 'text'; text: string }
   | {
       kind: 'questions';
@@ -313,8 +319,10 @@ export default function AiAssistantBar({
     };
   }, []);
 
+  const dismissScript = useEffectEvent(() => declineScript());
   useEffect(() => {
     if (!visible) {
+      dismissScript();
       setInputFocused(false);
       return;
     }
@@ -456,6 +464,7 @@ export default function AiAssistantBar({
   }
 
   function revokeApproval() {
+    if (latest?.reply.kind === 'script') declineScript();
     if (latest?.reply.kind === 'history' && latest.reply.scan) {
       if (active.current?.id === latest.id) releaseRequest();
       finishTurn(latest.id, {
@@ -524,6 +533,46 @@ export default function AiAssistantBar({
       finishTurn(latest.id, { kind: 'skipped', questions: latest.reply.questions });
     }
     focusInput();
+  }
+
+  function declineScript() {
+    if (
+      latest?.reply.kind !== 'script' ||
+      active.current?.id !== latest.id ||
+      active.current.pending
+    )
+      return;
+    releaseRequest();
+    finishTurn(latest.id, { kind: 'scriptDeclined' });
+    focusInput();
+  }
+
+  function showScriptResult(id: string, result: AiScriptResult, hasAttachments: boolean) {
+    active.current = { id, pending: false };
+    // Keep local output out of the history sent to the model on the next turn.
+    finishTurn(id, result);
+    onPreviewChange(hasAttachments ? { kind: 'text', text: result.text } : null);
+  }
+
+  async function confirmScript() {
+    if (
+      !visibleRef.current ||
+      latest?.reply.kind !== 'script' ||
+      active.current?.id !== latest.id ||
+      active.current.pending
+    )
+      return;
+    const request = { id: latest.id, pending: true };
+    active.current = request;
+    finishTurn(request.id, { kind: 'pending', progress: t('ai_script_running') });
+    focusInput();
+    try {
+      const result = await aiClient.confirmScript(request.id, latest.reply.token);
+      if (active.current !== request || settingsRevision.current !== settings.revision) return;
+      showScriptResult(request.id, result, latest.attachedClips.length > 0);
+    } catch (failure) {
+      if (active.current === request) failRequest(aiErrorMessageKey(failure));
+    }
   }
 
   function showHistory(id: string, output: HistoryResult, resultId = id) {
@@ -857,6 +906,11 @@ export default function AiAssistantBar({
       active.current = { id, pending: false };
       if (output.kind === 'history') {
         showHistory(id, output);
+      } else if (output.kind === 'scriptResult') {
+        showScriptResult(id, output, turnAttachments.length > 0);
+      } else if (output.kind === 'script' && !visibleRef.current) {
+        releaseRequest();
+        finishTurn(id, { kind: 'scriptDeclined' });
       } else if (output.kind === 'text') {
         const question = listedAiQuestion(output.text);
         if (question) {
@@ -964,7 +1018,12 @@ export default function AiAssistantBar({
   }
 
   async function handleSave(turn: AiTurn) {
-    if (turn.reply.kind !== 'text' || saving || savingDisabled) return;
+    if (
+      (turn.reply.kind !== 'text' && turn.reply.kind !== 'scriptResult') ||
+      saving ||
+      savingDisabled
+    )
+      return;
     const epoch = sessionEpochRef.current;
     setSaving(true);
     try {
@@ -1092,6 +1151,7 @@ export default function AiAssistantBar({
           ) : (
             turns.map((turn) => {
               const { reply } = turn;
+              const hasText = reply.kind === 'text' || reply.kind === 'scriptResult';
               const isLatest = turn === latest;
               const currentHistory = isLatest ? history : null;
               const cancelled = reply.kind === 'error' && reply.key === 'ai_error_cancelled';
@@ -1132,7 +1192,7 @@ export default function AiAssistantBar({
                       tabIndex={reply.kind === 'questions' ? -1 : undefined}
                       className="ai-message ai-message--assistant"
                       data-role="assistant"
-                      data-testid={isLatest && reply.kind === 'text' ? 'ai-result' : undefined}
+                      data-testid={isLatest && hasText ? 'ai-result' : undefined}
                     >
                       <AssistantLabel />
                       {turn.activity && turn.activity.steps.length > 0 ? (
@@ -1219,12 +1279,22 @@ export default function AiAssistantBar({
                           )}
                         </>
                       )}
-                      {reply.kind === 'text' && (
+                      {reply.kind === 'script' && (
+                        <span role="status">{t('ai_script_pending')}</span>
+                      )}
+                      {reply.kind === 'scriptDeclined' && <span>{t('ai_script_declined')}</span>}
+                      {reply.kind === 'scriptResult' && (
+                        <span className="ai-field-hint">
+                          {t('ai_script_result', { 0: reply.interpreter })}
+                        </span>
+                      )}
+                      {hasText && (
                         <pre className="ai-message-text ai-result-text">{reply.text}</pre>
                       )}
-                      {reply.kind === 'text' && isLatest && (
+                      {hasText && isLatest && (
                         <div className="ai-result-actions">
-                          {attachedClips.length === 0 &&
+                          {reply.kind === 'text' &&
+                            attachedClips.length === 0 &&
                             reply.text.length <= 512 &&
                             /[?？]\s*$/.test(reply.text) && (
                               <button
@@ -1404,6 +1474,19 @@ export default function AiAssistantBar({
         />
       )}
       {panel}
+      {visible && latest?.reply.kind === 'script' && (
+        <AiScriptDialog
+          key={latest.id}
+          offer={latest.reply}
+          enabled={settings.allowScripts}
+          onCancel={declineScript}
+          onConfirm={() => void confirmScript()}
+          onSettings={() => {
+            declineScript();
+            onOpenSettings();
+          }}
+        />
+      )}
     </>
   );
 }

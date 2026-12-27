@@ -174,6 +174,7 @@ pub fn run() {
             ai::image_insight,
             ai::clear_image_insight,
             ai::cancel_ai,
+            ai::confirm_ai_script,
             ai::confirm_ai_trash,
             ai::copy_ai_result,
             plugins::plugins_list,

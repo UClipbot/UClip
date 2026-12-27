@@ -9,7 +9,7 @@ import {
 import { hasTransformChoice } from './transforms';
 
 const key = 'uclip-history-display-v1';
-export const MAX_HOVER_PLUGINS = 3;
+export const MAX_ROW_PLUGINS = 3;
 export interface HistoryDisplay {
   sourceIcons: boolean;
   rowNumbers: boolean;
@@ -18,6 +18,7 @@ export interface HistoryDisplay {
   inlinePin: boolean;
   inlineDelete: boolean;
   inlineMore: boolean;
+  // Keep the v1 storage field so previously selected plugins move to the action row.
   hoverPlugins: string[];
 }
 
@@ -53,7 +54,7 @@ export function parseHistoryDisplay(raw: string | null): HistoryDisplay {
     inlineMore: data.inlineMore !== false,
     hoverPlugins: Array.from(
       new Set(ids.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= 256)),
-    ).slice(0, MAX_HOVER_PLUGINS),
+    ).slice(0, MAX_ROW_PLUGINS),
   };
 }
 
@@ -147,7 +148,7 @@ export function clipMenuActionsVisibility(
   };
 }
 
-export function hoverActionsForClip(plugins: readonly PluginInfo[], clip: Clip) {
+export function inlinePluginActionsForClip(plugins: readonly PluginInfo[], clip: Clip) {
   return plugins.flatMap((plugin) => {
     const action = enabledActionsForClip(plugin, clip)[0];
     return action ? [{ plugin, action }] : [];
@@ -156,16 +157,16 @@ export function hoverActionsForClip(plugins: readonly PluginInfo[], clip: Clip) 
 
 export function menuPluginActionsForClip(
   plugins: readonly PluginInfo[],
-  hoverPlugins: readonly PluginInfo[],
+  rowPlugins: readonly PluginInfo[],
   clip: Clip | undefined,
-  { deduplicateHover = true }: { deduplicateHover?: boolean } = {},
+  { deduplicateInline = true }: { deduplicateInline?: boolean } = {},
 ): Array<{ plugin: PluginInfo; action: PluginAction; isPrimary: boolean }> {
   if (!clip) return [];
-  const hovered = deduplicateHover ? hoverActionsForClip(hoverPlugins, clip) : [];
+  const inlineActions = deduplicateInline ? inlinePluginActionsForClip(rowPlugins, clip) : [];
   return enabledPluginActionsForClip(plugins, clip).filter(({ plugin, action, isPrimary }) => {
     const transform = hasTransformChoice(plugin, clip.type);
     if (transform && !isPrimary) return false;
-    return !hovered.some(
+    return !inlineActions.some(
       (row) =>
         row.plugin.manifest.id === plugin.manifest.id && (transform || row.action.id === action.id),
     );

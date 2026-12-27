@@ -85,6 +85,53 @@ try {
   });
   await page.setViewportSize({ width: 640, height: 650 });
   assert.equal(await search.isVisible(), false);
+
+  // The desktop window grows when the inspector opens and shrinks again when it closes.
+  const leftToggle = page.getByRole('button', { name: '分类侧栏', exact: true });
+  const rightToggle = page.locator('button[aria-controls="right-inspector-panel"]:not(.ai-toggle)');
+  const sidebar = page.locator('#collection-sidebar');
+  const divider = page.getByRole('separator', { name: '分类侧栏宽度' });
+  const checkDocked = async (expectedWidth) => {
+    const nav = await sidebar.boundingBox();
+    const history = await page.locator('.history-panel').boundingBox();
+    assert.equal(nav?.width, expectedWidth);
+    assert.equal(history?.x, nav.x + nav.width);
+    assert.equal(await divider.isVisible(), true);
+    assert.equal(
+      await page.locator('.uc-panel-scrim, .history-panel[inert], footer[inert]').count(),
+      0,
+    );
+  };
+  await leftToggle.click();
+  await checkDocked(184);
+  await divider.press('ArrowLeft');
+  await sidebar.getByRole('button', { name: '文本', exact: true }).click();
+  await checkDocked(168);
+  await sidebar.getByRole('button', { name: '所有类型', exact: true }).click();
+  await rightToggle.click();
+  for (const width of [1000, 840, 640]) {
+    await page.setViewportSize({ width, height: 650 });
+    await checkDocked(168);
+    assert.equal(await rightToggle.getAttribute('aria-expanded'), 'true');
+  }
+  await rightToggle.click();
+  await checkDocked(168);
+  await page.setViewportSize({ width: 480, height: 390 });
+  await checkDocked(168);
+  await leftToggle.click();
+  await rightToggle.click();
+  await leftToggle.click();
+  await page.locator('.history-panel').waitFor({ state: 'hidden' });
+  const inspector = await page.locator('.right-inspector-topbar').boundingBox();
+  assert.equal(inspector?.x, 168);
+  await page.keyboard.press('Escape');
+  await checkDocked(168);
+  await leftToggle.click();
+  await page.setViewportSize({ width: 640, height: 650 });
+  interactions.push(
+    'Docked collections sidebar across filtering, inspector toggles and window resizing',
+  );
+
   await page.locator('.search-toggle').click();
   await search.focus();
   interactions.push('Fixed 68px rows; delayed image decode preserves reserved height and viewport');
@@ -400,6 +447,12 @@ try {
       await rowMenu('note-1', '查看完整内容');
       assert.equal(await page.locator('.uc-panel-close-btn').isVisible(), true);
       assert.ok(await page.locator('.detail-toolbar .primary-button').isVisible());
+      assert.ok(
+        await page
+          .locator('.detail-toolbar .row-type-badge')
+          .evaluate((badge) => badge.scrollHeight <= badge.clientHeight),
+        'The detail type label fits inside its badge',
+      );
       await page.keyboard.press('Escape');
     }
   }

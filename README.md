@@ -67,8 +67,8 @@ Download prebuilt preview packages from [**GitHub Releases**](https://github.com
 | --- | --- | --- |
 | **Linux X11** | `.deb`, `AppImage`, `.rpm`, `.tar.gz` | Natively verified on Linux Mint 22; capture and automatic paste supported |
 | **Linux Wayland** | `.deb`, `AppImage`, `.rpm`, `.tar.gz` | Automatic capture, clipboard writes and GTK text paste tested on KWin and Sway. Manual import and copying tested on Weston. [Desktop requirements](#wayland) |
-| **Windows** | NSIS Setup (`.exe`) | Platform adapters implemented; native acceptance testing pending |
-| **macOS** | Apple Silicon (`.dmg`) | Platform adapters implemented; native acceptance testing pending |
+| **Windows** | NSIS Setup (`.exe`) | Windows 11 verified for text, image and file capture and copy, global shortcuts, and text paste into WinForms |
+| **macOS** | Apple Silicon (`.dmg`) | Verified Chrome text capture and source app, title bar switching, restart and hover preview |
 
 On Linux, install the `.deb` or `.rpm` with your package manager. To run the AppImage, make it executable with `chmod +x UClip_*.AppImage` and open it. For `.tar.gz`, extract the archive, enter the extracted directory and run `./uclip-desktop`. The desktop program in the archive uses the system's GTK 3, WebKitGTK 4.1, AppIndicator, D-Bus and `glibc` libraries.
 
@@ -110,6 +110,9 @@ To skip short copies, enable **Filter short text** in **Settings → Capture** a
 ### Workflow Notes
 - **Quick Paste panel**: In **Settings → Shortcuts**, configure the main window and Quick Paste panel under **Global shortcuts**. Edit search, paste and navigation in the **Window shortcuts** group on the same page. In Quick Paste, press **1–9** to select a recent item (3–9 items, configured in **Settings → Desktop → Items shown in Quick Paste**, default 5). Use the main-window shortcut to expand the panel. Pressing the full panel shortcut again keeps the panel open. You can also release the keys and press its final key alone if it is a letter or another non-digit key. Drag either side of the panel to adjust and save its width. Its height follows the content. Search starts hidden. Click the search button or press **Ctrl+F** to show or hide it. On macOS, **⌘F** also works. Press **Enter** in the search box to paste the first match, **Ctrl+1–9** to paste a numbered result, or **Down** then **1–9** when a global shortcut uses that key. Focus an image row and press **Shift+Enter** to pin it to the desktop. On macOS or in Vi mode, press **Shift+1–9** outside the search field to pin an image by its number. To include pinned items, use **Settings → Desktop → Show pinned items in Quick Paste**.
 - **Vi mode**: Enable **History Vi mode** under **Settings → Shortcuts → Window shortcuts** for the main history list and Quick Paste. Use **j**/**k** to move, **gg**/**G** to jump to the first or last record, and **/** to focus search. **Esc** returns focus to the list and keeps the query. **yy** copies, **p** pastes, and **i** opens the record editor in the main window. In main history, use **dd** to move one selected record to Trash. If a vi key is also the Quick Paste shortcut’s final key, use the main-window shortcut to expand the panel.
+- **Record editor** opens with the caret at the end on the first visit. UClip remembers the last field and caret position locally for up to 100 records, even with Vi disabled.
+- **Vi text editing** starts in normal mode with line numbers and the cursor position visible. Move with `h/j/k/l` and jump to the first, last or twelfth line with `gg`, `G` or `12G`. Use `i` to insert, `A` to append, `o` to open a line below and `Esc` to return to normal mode. Use `dd` to delete a line, `yy` to copy it and `p` to paste. Select characters with `v` or lines with `V`, then indent with `>` or outdent with `<`. Search with `/`, jump between matches with `n` and `N`, or replace all matches with `:%s/old/new/g`.
+- **Undo and save in Vi mode.** Press `u` to undo one edit and `Ctrl+R` to redo. The toolbar shares the same history. Even a reset can be undone. Use `Ctrl+S`, `:w` or `:wq` to save and close. In normal mode, `Esc` and `:q` ask before discarding changes. Undo history lasts until you close the editor.
 - **Context menu**: Right-click any record to view full content, pin, organize into collections, or delete.
 - **File references**: File records store paths rather than copies; the original files must still exist when reused.
 - **Search bar visibility**: Search and filters are visible by default and can be toggled in **Settings → Appearance**.
@@ -118,7 +121,10 @@ To skip short copies, enable **Filter short text** in **Settings → Capture** a
 ### Continuous paste and history tools
 
 - Open Quick Paste from a text field and select **Continuous**. Press <kbd>2</kbd>, <kbd>1</kbd>, <kbd>2</kbd> to reuse the original slot numbers. Press <kbd>Esc</kbd> to stop. A changed target or a failed paste cancels the remaining requests. Check the result in apps that read the clipboard slowly.
-- To prepare a sequence, select records in the main window and right-click **Add to paste queue**. Open **More → Paste queue** to reorder them, paste the next item or merge text into one paste. The queue survives restarts. Items stay in place if UClip cannot send the paste request.
+- Select records in the main window and right-click **Add to paste queue**. Adding items leaves the clipboard unchanged. The queue survives restarts. Opening a nonempty queue from **More → Paste queue** or **Filters → Queue** starts sequential paste and immediately copies the first item to the clipboard.
+- The window stays visible and shows the current and remaining items. In the receiving app, hold Ctrl and tap V, or use Shift+Insert (⌘V on macOS). Wait for the next item to appear between presses. Automatic mode advances on the shortcut and cannot verify insertion in another app. Replacing the clipboard pauses the queue until you reload the item. On native Wayland or when key monitoring is unavailable, click **Pasted, next item** after each paste.
+- Choose **Manage queue** to end the session and reorder the remaining items, paste the next item or merge text into one paste. Items stay in place if UClip cannot send the paste request. Choose **Sequential paste** to start again in the new order.
+- Choose **Go back one** to return the last item to the front. You can repeat this even after the queue finishes. Undo inserted content in the receiving app itself. Choose **Exit** or press Esc in the panel to return to history. In automatic mode, Esc also works in the receiving app. Closing or minimizing the window ends the session and keeps unused items queued.
 - Drag a record from the main window into another app. Text offers plain text and available HTML and RTF. Images offer a PNG file and, on Linux, PNG data. Files and folders use path references. The receiving app chooses a format. Cancelled and rejected drops leave history intact. Restore missing source files before dragging them.
 - Right-click **Item tools** to set a title and tags, convert to Markdown, save a file or bind a shortcut to a pinned or collected record. Install **Offline OCR** in **Settings → Plugin Market** to extract text from images.
 - Open **More → History tools** to save filters and revisit recent searches. Titles and tags sync with history. The queue, shortcuts, OCR and views stay on this device.
@@ -139,7 +145,7 @@ In **Backup**, enter a password to export history. To restore, preview the file 
 
 In **Settings → Appearance → History list**, toggle source app icons, item numbers and text line counts independently. Line counts use the complete text. UClip looks up app icons locally and keeps the source name visible when the icon is unavailable.
 
-Add up to three enabled plugins under **Plugins on hover**. Hover or focus a record to see the buttons for compatible plugins. Click to run an action or choose a mode for a built-in tool. Use the context menu for batch actions when multiple records are selected.
+In **Settings → Appearance → Item plugin shortcut buttons**, choose up to three enabled plugins. Their icons appear in the order you add them, next to the other actions on each compatible item. Click an icon to run the plugin or choose a mode. For multiple selected items, use the context menu for batch actions.
 
 ### AI Assistant
 
@@ -167,6 +173,7 @@ In the assistant, type `/` to open the command menu. Use **↑ / ↓** to choose
 Right-click a record or a group of selected records and choose **Add to AI**. Each record appears as a card above the input, with a text preview or an image thumbnail. The input keeps your draft. Add more records of the same type or click × on a card to remove it. Attachments go with the next chat message only. Local searches leave them in place. Answers to follow-up questions keep the original attachments for that task.
 
 - **Answer follow-up questions.** Try “Rewrite this text and let me pick the tone first.” When the assistant uses `ask_user`, choose an option or select **Other** to write your own answer. For open questions, type directly. Choose **Submit answers** to continue or **Skip** to end the follow-up. Submitting sends the original request, the attached text and the questions and answers for this task. A new prompt starts independently.
+- **Run a script.** Ask “Count duplicate lines across these text clips.” In text chat the model can propose `run_script` and choose sandboxed JavaScript, Python 3 or the system shell. Review the purpose, interpreter and full script before granting one run. The offer expires after five minutes. **Settings → AI → Allow AI to run sandboxed scripts automatically** is off by default. Turning it on allows JavaScript to process the question and attached text without access to files, network or system commands. Python and shell scripts run as your OS user and can modify files, start programs or send data over the network. They always require confirmation. Python requires a local installation. The shell is `/bin/sh` on Linux and macOS and Windows PowerShell on Windows. Scripts have two seconds for JavaScript or 15 seconds for native execution, with up to 64 KiB of output. You can copy or save the result. UClip leaves it out of subsequent model requests.
 - **Process text.** Add one or more text records to AI, then ask for a translation or a combined summary. You can attach up to 12 records totaling 64 KiB. When you submit, UClip sends your prompt and the full texts in attachment order in one request. A temporary preview appears at the top of the list on the left. The originals stay unchanged. Copy the answer or choose **Save as new record** to add it to your history with your normal sync settings.
 - **Find records.** Try “Find images copied from Firefox yesterday,” “Find Base64-encoded clips” or “Find notes containing an email address.” UClip checks for likely Base64 text and JSON objects or arrays locally. For other patterns the model can write a regular expression to match text, file paths or notes. Combine these searches with type, source app, collection, pinned state and local dates. Matches stay on your device. Use the same row menus, multi-selection and keyboard shortcuts as in the main list. Pinning, editing or deleting records refreshes the results locally.
 - **Narrow a search.** Try “Only show yesterday’s records” or “Among those matches, find errors.” UClip filters the last matches, respecting any exclusions. Ask for a new search to start from all records. Follow-ups can include earlier questions, filters, counts and scan progress. UClip does not automatically attach the matching records.
@@ -238,13 +245,17 @@ Keep history synchronized across devices without a central UClip account. LAN sy
 | **OneDrive** | Async cloud sync (personal Microsoft account) | OAuth access token (`Files.ReadWrite.AppFolder` scope) + optional HTTP CONNECT proxy |
 
 ### Setup Steps
-1. **Create & pair a group**: In **Settings → Sync**, create a sync group on one device and generate an 8-digit pairing code. Enter it on another device on the same network within two minutes. The one-time code securely transfers the sync key and any saved WebDAV or SFTP credentials. Choose whether to **merge** existing local history or **replace** it with the group's history.
-   - **Offline setup** — On a paired device, choose **Export configuration as QR code**, set a passphrase of at least 10 characters, and save the PNG. On an unpaired device, choose **Import configuration from QR image**, decrypt it, check the server and LAN settings, and confirm the merge. The reusable image contains the group key, LAN setting and saved WebDAV or SFTP credentials. Keep it separate from the passphrase. Configure cloud accounts on each device. Only LAN pairing can replace local history.
+1. **Create & pair a group**: In **Settings → Sync**, create a sync group on one device and generate an 8-digit pairing code. Enter it on another device on the same network within two minutes. The one-time code transfers the sync key and saved WebDAV or SFTP credentials, except WebDAV profiles with custom certificates. Choose whether to **merge** existing local history or **replace** it with the group's history.
+   - **Offline setup** — On a paired device, choose **Export configuration as QR code**, set a passphrase of at least 10 characters, and save the PNG. On an unpaired device, choose **Import configuration from QR image**, decrypt it, check the server and LAN settings, and confirm the merge. The reusable image contains the group key, LAN setting and saved WebDAV or SFTP credentials. Keep it separate from the passphrase. Configure cloud accounts and WebDAV profiles with custom certificates on each device. Only LAN pairing can replace local history.
+   - **Already using WebDAV but missing history?** Compare group IDs and storage locations in **Settings → Sync** on both devices. The same server can hold several encrypted groups. If the IDs differ, choose **Join existing sync group**. Enter an 8-digit code, import an encrypted QR image, or run `uclip sync code` on the original device to get its long-term `uclip1-` key. Keep the key private. Neither the group ID nor the WebDAV password can recover it.
+   - **Switching groups** keeps this device’s saved storage settings and certificate. Review the target group and storage location. UClip backs up the local library before switching and leaves the old group’s server data intact. **Switch and keep old clips local** receives incoming history and shares collections and new clips. Merging also shares existing syncable clips. Local-only clips and file references from other devices in the previous group stay local.
 2. **Automatic LAN coordination**: Devices discover each other on the same IPv4 network. The elected host coordinates changes roughly every second while online, and another online device takes over automatically if the host leaves. Allow UClip through your local-network firewall.
 3. **Configure Server Storage (optional)**:
-   - For **WebDAV** or **SFTP**, configure **Server storage** before generating the pairing code so credentials transfer automatically.
+   - Configure **SFTP** or **WebDAV** with system trust before generating the pairing code to transfer credentials automatically.
+   - For **WebDAV with a temporary certificate**, enter the HTTPS folder URL and enable **Trust self-signed or private CA certificate**. Choose a file or paste a single PEM certificate (up to 8 KiB), enter the credentials again and save. Use the private CA certificate or a valid self-signed server certificate (`CA:FALSE`). The server certificate's SAN must cover the hostname or IP in the URL. Keep private keys on the server.
+   - Custom trust applies only to this WebDAV connection on this device, for both history and file transfers. Import a replacement self-signed certificate when it changes. Turn the option off and save to restore system trust. The CLI accepts the PEM text in the optional `trustedCertificatePem` field of the JSON passed to `uclip sync remote`.
    - For **Google Drive** or **OneDrive**, select the provider in **Server storage** on each paired device using an access token from the same cloud account and OAuth app, add an HTTP CONNECT proxy if needed, test the connection, and save.
-   - Click **Sync server storage now** to trigger an immediate sync.
+   - Click **Sync now** to trigger an immediate sync.
 4. **Paste files from another device**: Select a remote file record and copy or paste as usual. UClip fetches the original file or folder (up to **256 MiB**) from the online source device over LAN and caches it locally (cached copies older than 24 hours are cleaned at startup or before a later transfer).
 5. **Transfer small files through server storage.** Configure the same WebDAV, SFTP, Google Drive (including gwscli), or OneDrive storage on both devices in the group. On the source device, open a shared file record’s preview or **More** menu and choose **Upload to server**. Once the record syncs, choose **Download from server** on the other device. The source can be offline.
    - Ordinary sync shares only file references. To upload, select a record containing regular files with distinct, portable names, up to **10 MiB** in total. Folders and symlinks are excluded.
@@ -290,15 +301,17 @@ uclip delete <UUID>
 
 ### Preview images in the terminal
 
-Find an `image` record with `uclip list`. If it is at position 3, run `uclip get --position 3` to view it. In `uclip i`, select an image and press `v` or Tab to preview it. Press Esc to return. With Zsh prompt integration enabled, use `command uclip i` to browse all record types.
+Find an `image` record with `uclip list`. If it is at position 3, run `uclip get --position 3` to view it. In `uclip i`, selecting an image shows it on the right in wide windows. Press `v` or Tab for a full-screen preview. Press Esc to return.
 
-Previews fit the terminal and keep the image’s aspect ratio. UClip uses PNG in Kitty, Ghostty, iTerm2 and WezTerm, Sixel in foot and Windows Terminal, and truecolor half blocks in other terminals and multiplexers such as tmux and screen. To override detection, try `UCLIP_IMAGE_PROTOCOL=ansi uclip get latest`. The options are `kitty`, `iterm2`, `sixel`, `ansi` and `plain` (ASCII).
+On the first image preview, UClip queries the terminal for graphics support and cell size in pixels. It prefers inline PNG via Kitty or iTerm2 and also supports Sixel. The picker reuses the result for the session. If the query is inconclusive, UClip checks environment variables and falls back to truecolor half blocks. Inside a multiplexer such as tmux or screen, UClip uses Sixel only when the multiplexer advertises support.
+
+To skip detection, try `UCLIP_IMAGE_PROTOCOL=ansi uclip get latest`. The options are `kitty`, `iterm2`, `sixel`, `ansi` and `plain` (ASCII).
 
 Use `uclip get --position 3 > image.png` to save the full-size image. Pipes, redirection and `--raw` always produce PNG without preview escape sequences.
 
 ### Pick a history item in the terminal
 
-Run `uclip interactive` (short form `uclip i`) to browse history. It starts in **Vi normal mode** regardless of the desktop setting. Pass `--no-vi` to type a search directly. You can also start with a query or use `--collection` to limit results to a collection by name or UUID.
+Run `uclip interactive` (short form `uclip i`) to browse history. Browsing and searching include text, images, and files by default. Try searching for a file name or an image note. The picker starts in **Vi normal mode** regardless of the desktop setting. Pass `--no-vi` to type a search directly. You can also start with a query or use `--collection` to limit results to a collection by name or UUID.
 
 ```bash
 uclip i
@@ -314,8 +327,8 @@ uclip i --regex 'https?://'
 | Ctrl+U / Ctrl+D | Move up or down half a page |
 | `/` | Clear the previous query and start a new search |
 | `i` | Edit the existing query. While searching, ← / → move the cursor, Ctrl+U clears the query, and Esc returns to the list and keeps the query |
-| `v` or Tab | Toggle preview. Use the same movement keys to scroll, or Esc or `q` to return to the list |
-| `yy` or Enter | Select and exit. Zsh integration puts the text on the command line. The standalone picker copies to the system clipboard |
+| `v` or Tab | Toggle full-screen preview. Use the same movement keys to scroll, or Esc or `q` to return to the list |
+| `yy` or Enter | Copy the selection to the system clipboard and exit. With Zsh integration, text goes to the prompt |
 | Esc | Cancel a pending `g` or `y` first. In the normal-mode list, clear the query or exit if it is empty |
 | `q` | Quit from the normal-mode list. Ctrl+C cancels at any time |
 
@@ -323,20 +336,20 @@ Arrow keys, PgUp / PgDn, Home / End, Tab, and Ctrl+R also work in Vi mode.
 
 | Direct input (`--no-vi`) | Action |
 | --- | --- |
-| Type / paste, ← / →, Backspace / Delete | Edit the search query in the list. Searches show text records only |
+| Type / paste, ← / →, Backspace / Delete | Edit the search query in the list |
 | ↑ / ↓, PgUp / PgDn, Home / End | Move by item, page, or jump to ends |
-| Tab | Open or close the preview. Scroll with ↑ / ↓ or the page keys. Return to the list to edit the query |
+| Tab | Open or close the full-screen preview. Scroll with ↑ / ↓ or the page keys. Return to the list to edit the query |
 | Ctrl+U, Ctrl+R | Clear the query or refresh history |
 | Enter | Select and exit as in Vi normal mode |
 | Esc, Ctrl+C | Esc closes the preview, clears the query, or quits. Ctrl+C cancels at any time |
 
 Press F1 for keyboard shortcuts. In Vi normal mode or a preview, you can also press `?`. When editing a query, `?` enters a literal question mark. Esc closes help and restores your place.
 
-After a search, previews open near the match. Previews show up to 128 KiB of text and 4,096 lines. Selecting uses the full record.
+In terminals at least 80 columns wide and 8 rows tall, the list appears on the left. The right pane follows the selection and shows text, file paths, notes or images. Smaller windows show just the list. Tab opens the full preview at any size. After a search, previews open near the match. Previews show up to 128 KiB of text and 4,096 lines. Selecting uses the full record.
 
 Ctrl+R refreshes the list and finds the selected record by UUID. If history changes while you browse, the next page change, preview, or confirmation refreshes the list. Check the selection and confirm again. If the record has left the results, use the arrow keys to select another one first.
 
-#### Insert selected text back into your Zsh prompt
+#### Enable Tab completion and Zsh prompt insertion
 
 Run this command in Zsh to enable integration. Add it to `~/.zshrc` to enable it in new terminals.
 
@@ -344,9 +357,13 @@ Run this command in Zsh to enable integration. Add it to `~/.zshrc` to enable it
 source <(command uclip shell zsh)
 ```
 
-Run `uclip i` at the Zsh prompt. Use `j` / `k` to choose a text record or `/` to search. Press Enter, even during a search, to exit and put the full text on the next command line for editing. Press Enter again to run it. You can also select with `yy` in normal mode.
+At the prompt, press Tab to complete subcommands and options. Try `uclip inter` for `uclip interactive` or `uclip i --no-v` for `uclip i --no-vi`. Inside the picker, Tab still toggles the preview.
 
-Run `command uclip i` to browse all record types and copy to the system clipboard. Scripts, pipes, redirections, help, and explicit output flags keep their usual behavior.
+Run `uclip i` at the Zsh prompt. Use `j` / `k` to choose a record or `/` to search. Press Enter to select and exit, even during a search. You can also select with `yy` in normal mode. Text goes to the next command line for editing. Press Enter again to run it. Images and files go to the system clipboard.
+
+Run `command uclip i` to copy text to the system clipboard too. Scripts, pipes, redirections, help, and explicit output flags keep their usual behavior.
+
+In Bash, run `source <(uclip completion bash)` to enable Tab completion. Add the line to `~/.bashrc` to enable it in new terminals.
 
 #### Output without touching the system clipboard
 

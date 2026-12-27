@@ -273,7 +273,7 @@ def main():
                     return
                 if args.workflow_only:
                     from workflow_native_check import run
-                    run(invoke, execute, click, wait_for)
+                    run(invoke, execute, click, wait_for, capture)
                     return
                 if args.plugins_only:
                     from plugin_native_check import run
@@ -335,7 +335,7 @@ def main():
                     return
                 if args.vi_mode_only:
                     from vi_mode_native_check import run_pre_restart, run_post_restart
-                    run_pre_restart(invoke, invoke_current, execute, execute_main, click, close_settings, wait_for)
+                    run_pre_restart(invoke, invoke_current, execute, execute_main, click, close_settings, wait_for, capture)
                     assert invoke('quit_app')['ok']
                     wait_for(lambda: not owned_processes(), 'vi mode test process exits')
                     try: request('DELETE', f'/session/{session}')

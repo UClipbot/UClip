@@ -32,6 +32,26 @@ fn only_an_explicit_validated_history_request_is_a_tool() {
 }
 
 #[test]
+fn script_proposals_require_an_explicit_tool_reply_and_text_planning() {
+    let raw = r#"{"kind":"tool","name":"run_script","arguments":{"language":"python","purpose":"Sum","code":"print(1 + 2)"}}"#;
+    assert!(matches!(
+        decode_reply(raw.into(), ChatMode::WithTools),
+        Ok(Reply::Script(script)) if script.language == crate::ai::ScriptLanguage::Python
+    ));
+    let quoted = json!({"kind":"text","text":raw}).to_string();
+    for (text, mode) in [
+        (raw.into(), ChatMode::PlainText),
+        (quoted, ChatMode::WithTools),
+    ] {
+        assert_eq!(decode_reply(text, mode), Ok(Reply::Text(raw.into())));
+    }
+    assert_eq!(
+        decode_reply(raw.replace("python", "unknown"), ChatMode::WithTools),
+        Err(AiError::Response)
+    );
+}
+
+#[test]
 fn ask_user_cli_decoding_shares_validation_and_ignores_plain_text() {
     let raw = r#"{"kind":"tool","name":"ask_user","arguments":{"questions":[{"title":"  Output\tformat? ","options":[" JSON ","YAML"]},{"title":"Extra notes?"}]}}"#;
     assert_eq!(
@@ -266,6 +286,7 @@ mod subprocess {
         fs::write(&file, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
         AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider,
             model: String::new(),

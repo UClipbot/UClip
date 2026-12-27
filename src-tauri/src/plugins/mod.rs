@@ -555,14 +555,17 @@ async fn read_clip_input(
 }
 
 fn execute_package(
+    registry: &Registry,
     package: &registry::Package,
     index: usize,
     input: ClipPayload,
-    output_kind: OutputKind,
 ) -> Result<(Content, ResultKind, String), Error> {
+    let action = package.manifest.actions.get(index).ok_or(Error::Invalid)?;
+    let output_kind = action.output;
     match package.manifest.api_version {
         1 => {
-            let payload = engine::run(&package.bytes()?, index, input, output_kind)?;
+            let profile = registry.v1_profile(package, action);
+            let payload = engine::run_v1(&package.bytes()?, index, input, output_kind, profile)?;
             let (kind, value) = match &payload {
                 ClipPayload::Text(text) => (ResultKind::Text, text.clone()),
                 ClipPayload::Image {
@@ -630,7 +633,6 @@ pub(crate) async fn run_plugin(
         .enumerate()
         .find(|(_, a)| a.id == action)
         .ok_or(Error::Invalid)?;
-    let output_kind = action.output;
     let input_kind = action_input_kind(meta, action);
     let input = if let Some(clip) = clip.clone() {
         let core = state.core.as_ref().map_err(|_| Error::Storage)?.clone();
@@ -661,7 +663,7 @@ pub(crate) async fn run_plugin(
             String::new(),
         )
     } else {
-        worker(move || execute_package(&package, index, input, output_kind)).await?
+        worker(move || execute_package(&registry, &package, index, input)).await?
     };
     let token = Uuid::new_v4().to_string();
     host.remember(
@@ -930,7 +932,7 @@ mod tests {
                     InputKind::Image
                 );
                 let (content, kind, value) =
-                    execute_package(package, index, read.clone(), action.output).unwrap();
+                    execute_package(&registry, package, index, read.clone()).unwrap();
                 assert_eq!(kind, ResultKind::File);
                 assert!(value.is_empty());
                 let Content::Pending(ExecutionOutput::File { extension, bytes }) = content else {
@@ -1059,10 +1061,10 @@ mod tests {
         let pkg = &reg.entry(TRANSLATE_PLUGIN_ID, &digest).unwrap().package;
         let sample = "Line 1\n\nkeep {{source}} verbatim";
         let (content, kind, value) = execute_package(
+            &reg,
             pkg,
             2, // "en"
             ClipPayload::Text(sample.into()),
-            OutputKind::Text,
         )
         .unwrap();
         assert_eq!(kind, ResultKind::Text);

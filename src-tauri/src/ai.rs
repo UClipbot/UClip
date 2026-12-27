@@ -1,4 +1,5 @@
 //! The model can request a local preview. Only the main window can redeem it.
+mod script;
 pub(crate) mod transform;
 use crate::AppState;
 use serde::{Deserialize, Serialize};
@@ -14,8 +15,8 @@ use uclip_core::{
 };
 use uclip_runtime::ai::{
     AiConfig, AiError, AiService, AiSettings, AssistantInput, Clarification, Filters, HistoryTurn,
-    ImageQuery, ImageScan, ModelChoice, ModelOptions, Question, Reply, StreamEvent, StreamSink,
-    TextScan, MAX_MULTI_CLIPS, MAX_MULTI_IMAGE_PIXELS, MAX_TEXT_BYTES,
+    ImageQuery, ImageScan, ModelChoice, ModelOptions, Question, Reply, Script, ScriptLanguage,
+    StreamEvent, StreamSink, TextScan, MAX_MULTI_CLIPS, MAX_MULTI_IMAGE_PIXELS, MAX_TEXT_BYTES,
 };
 
 const PREVIEW_LIMIT: u32 = 100;
@@ -43,6 +44,17 @@ impl Scan {
 
 enum LastResult {
     Pending,
+    Script {
+        token: String,
+        expires: Instant,
+        revision: String,
+        script: Script,
+    },
+    RunningScript {
+        token: String,
+        // Replacing or clearing the request drops this sender and cancels the script.
+        _cancel: tokio::sync::oneshot::Sender<()>,
+    },
     Scan {
         token: String,
         expires: Instant,
@@ -109,6 +121,17 @@ pub(crate) struct ScanOffer {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum Output {
     Text {
+        text: String,
+    },
+    Script {
+        language: ScriptLanguage,
+        interpreter: &'static str,
+        purpose: String,
+        code: String,
+        token: String,
+    },
+    ScriptResult {
+        interpreter: &'static str,
         text: String,
     },
     History {
@@ -228,6 +251,11 @@ impl Assistant {
             }
             Reply::Trash(filters) => Self::history(core, filters, true).await?,
             Reply::Questions(questions) => (Output::Questions { questions }, None),
+            Reply::Script(script) => {
+                return self
+                    .offer_script(request.request_id, request.revision, script)
+                    .await;
+            }
         };
         self.publish(request.request_id, &request.revision, output, last)
     }
@@ -874,6 +902,15 @@ pub(crate) fn cancel_ai(
 }
 
 #[tauri::command]
+pub(crate) async fn confirm_ai_script(
+    state: State<'_, AppState>,
+    request_id: String,
+    token: String,
+) -> Result<Output, AiError> {
+    assistant(&state)?.run_script(&request_id, &token).await
+}
+
+#[tauri::command]
 pub(crate) async fn confirm_ai_trash(
     state: State<'_, AppState>,
     token: String,
@@ -1000,6 +1037,7 @@ mod tests {
         let saved = ai
             .service
             .save(AiConfig {
+                allow_scripts: false,
                 enabled: true,
                 provider: uclip_runtime::ai::AiProvider::Ollama,
                 base_url: "http://127.0.0.1:1".into(),
@@ -1238,6 +1276,7 @@ mod tests {
         let saved = ai
             .service
             .save(AiConfig {
+                allow_scripts: false,
                 enabled: true,
                 provider: AiProvider::Ollama,
                 base_url: format!("http://127.0.0.1:{port}"),
@@ -1549,6 +1588,7 @@ mod tests {
         let saved = ai
             .service
             .save(AiConfig {
+                allow_scripts: false,
                 enabled: true,
                 provider: uclip_runtime::ai::AiProvider::Ollama,
                 base_url: "http://127.0.0.1:1".into(),

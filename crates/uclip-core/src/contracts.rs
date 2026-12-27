@@ -65,6 +65,7 @@ pub enum ErrorCode {
     Excluded,
     DuplicateName,
     SyncConnection,
+    SyncCertificate,
     SyncAuthentication,
     SyncData,
     SyncProxy,
@@ -109,6 +110,7 @@ impl AppError {
             ErrorCode::Excluded => "内容命中排除规则，未保存。",
             ErrorCode::DuplicateName => "分类名称已存在，请使用其他名称。",
             ErrorCode::QueryTimeout => "搜索超时，请缩小范围或简化表达式。",
+            ErrorCode::SyncCertificate => "WebDAV 证书验证失败，请检查证书、有效期和服务器地址。",
             ErrorCode::SyncConnection => "无法连接同步设备或存储服务。",
             ErrorCode::SyncAuthentication => "同步认证失败，请检查配对码、令牌或服务凭据。",
             ErrorCode::SyncData => "同步数据不完整或无法读取。",
@@ -703,6 +705,9 @@ pub enum SyncRole {
 )]
 pub enum SyncRemoteInput {
     Webdav {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        trusted_certificate_pem: Option<String>,
         url: String,
         username: String,
         password: String,
@@ -752,6 +757,9 @@ pub struct SyncGwsTarget {
 )]
 pub enum SyncRemoteSettings {
     Webdav {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        trusted_certificate_pem: Option<String>,
         url: String,
         username: String,
     },
@@ -822,10 +830,43 @@ pub struct SyncCapacity {
     pub limit_bytes: i64,
 }
 
+/// Only schema fields are exposed. Never include clipboard contents in sync diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncRecordField {
+    Labels,
+    SourceHost,
+    SourceApp,
+    Note,
+    Collection,
+    CapturedAt,
+    Sequence,
+    Name,
+    Text,
+    Image,
+    Files,
+    Body,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SyncRecordIssue {
+    pub id: String,
+    pub field: SyncRecordField,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SyncPartial {
+    pub skipped: u32,
+    /// A bounded sample of rejected records, newest version per ID.
+    pub issues: Vec<SyncRecordIssue>,
+}
+
 #[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatus {
     pub paired: bool,
+    #[serde(default)]
+    pub group_id: Option<String>,
     #[serde(default)]
     pub pairing_active: bool,
     #[serde(default)]
@@ -840,6 +881,8 @@ pub struct SyncStatus {
     pub remote_progress: Option<SyncRemoteProgress>,
     pub remote_last_sync: Option<String>,
     pub remote_synced_records: Option<u32>,
+    #[serde(default)]
+    pub remote_partial: Option<SyncPartial>,
     pub local_only_records: Option<u32>,
     pub capacity: Option<SyncCapacity>,
     pub remote_error: Option<AppError>,
@@ -859,6 +902,7 @@ pub enum SyncJoinMode {
 #[serde(rename_all = "camelCase")]
 pub struct SyncJoinPreview {
     pub id: String,
+    pub group_id: String,
     pub remote: Option<SyncRemoteSettings>,
     pub verified_on_lan: bool,
 }
@@ -875,6 +919,7 @@ pub enum UpdateSync {
     Join { code: String },
     JoinFromNow { code: String },
     FinishJoin { id: String, mode: SyncJoinMode },
+    SwitchGroup { id: String, mode: SyncJoinMode },
     CancelJoin { id: String },
     StopPairing,
     Lan { enabled: bool },

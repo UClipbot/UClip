@@ -300,6 +300,7 @@ fn serde_contracts_match_camel_case_schema() {
     );
 
     let settings = AiSettings {
+        allow_scripts: false,
         enabled: true,
         provider: AiProvider::Ollama,
         base_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
@@ -322,6 +323,7 @@ fn serde_contracts_match_camel_case_schema() {
             "testTimeoutSeconds": 180,
             "hasKey": false,
             "revision": "rev-1",
+            "allowScripts": false,
         })
     );
 
@@ -407,6 +409,23 @@ fn url_validation_enforces_https_loopback_and_rejects_unsafe_components() {
 }
 
 #[test]
+fn script_permission_is_opt_in_and_cleared_when_disabling_ai() {
+    let dir = TempDir::new().unwrap();
+    let legacy = r#"{"enabled":true,"provider":"codex"}"#;
+    fs::write(dir.path().join(CONFIG_FILE_NAME), legacy).unwrap();
+    let svc = AiService::open(dir.path());
+    assert!(svc.settings().enabled);
+    assert!(!svc.settings().allow_scripts);
+    let mut config: AiConfig = serde_json::from_str(legacy).unwrap();
+    config.allow_scripts = true;
+    svc.save(config.clone()).unwrap();
+    assert!(AiService::open(dir.path()).settings().allow_scripts);
+    config.enabled = false;
+    assert!(!svc.save(config).unwrap().allow_scripts);
+    assert!(!AiService::open(dir.path()).settings().allow_scripts);
+}
+
+#[test]
 fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
     let dir = TempDir::new().expect("temp dir");
     let svc = AiService::open(dir.path());
@@ -415,6 +434,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
     // OpenAI enabled without key -> Key error.
     let err = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Openai,
             base_url: "https://api.openai.com/v1".to_owned(),
@@ -431,6 +451,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
     // Save OpenAI with key.
     let saved1 = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Openai,
             base_url: "https://api.openai.com/v1/".to_owned(),
@@ -460,6 +481,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
     // apiKey: None on SAME endpoint reuses existing key.
     let saved2 = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Openai,
             base_url: "https://api.openai.com/v1".to_owned(),
@@ -477,6 +499,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
     // apiKey: None on DIFFERENT endpoint is rejected and preserves previous state.
     let err = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Openai,
             base_url: "https://other.example.com/v1".to_owned(),
@@ -494,6 +517,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
     // Disabling clears key in memory.
     let disabled = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: false,
             provider: AiProvider::Openai,
             base_url: "https://api.openai.com/v1".to_owned(),
@@ -511,6 +535,7 @@ fn save_persists_without_key_rotates_revision_and_scopes_key_reuse() {
     // Re-enabling with apiKey: None must now fail because disabling cleared the key.
     let err = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Openai,
             base_url: "https://api.openai.com/v1".to_owned(),
@@ -602,6 +627,7 @@ async fn openai_test_and_generate_work_without_mutating_saved_config() {
 
     // test() works even when enabled=false and does not alter saved settings.
     svc.test(AiConfig {
+        allow_scripts: false,
         enabled: false,
         provider: AiProvider::Openai,
         base_url: format!("{}/v1/", server.base_url),
@@ -634,6 +660,7 @@ async fn openai_test_and_generate_work_without_mutating_saved_config() {
         });
     let saved = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Openai,
             base_url: format!("{}/v1", gen_server.base_url),
@@ -700,6 +727,7 @@ async fn ollama_generate_uses_api_chat_without_auth_header() {
 
     let saved = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Ollama,
             base_url: server.base_url.clone(),
@@ -769,6 +797,7 @@ async fn error_classification_covers_auth_rate_redirect_empty_refusal_truncated_
     // Input size limit.
     let dummy = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Ollama,
             base_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
@@ -862,6 +891,7 @@ async fn error_classification_covers_auth_rate_redirect_empty_refusal_truncated_
         let server = MockServer::spawn(behavior);
         let rev = svc
             .save(AiConfig {
+                allow_scripts: false,
                 enabled: true,
                 provider,
                 base_url: server.base_url.clone(),
@@ -897,6 +927,7 @@ async fn generate_prevents_concurrency_and_supports_true_cancellation() {
 
     let saved = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Ollama,
             base_url: server.base_url.clone(),
@@ -954,6 +985,7 @@ async fn generate_prevents_concurrency_and_supports_true_cancellation() {
         });
     let saved2 = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Ollama,
             base_url: next_server.base_url.clone(),
@@ -981,6 +1013,7 @@ async fn cancellation_and_config_change_prevent_sending_an_attachment_being_load
     let dir = TempDir::new().unwrap();
     let service = AiService::open(dir.path());
     let config = AiConfig {
+        allow_scripts: false,
         enabled: true,
         provider: AiProvider::Ollama,
         base_url: DEFAULT_OLLAMA_BASE_URL.into(),
@@ -1056,6 +1089,7 @@ async fn transform_with_openai_and_ollama_omit_tools_and_isolate_untrusted_input
     });
     let openai_saved = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Openai,
             base_url: format!("{}/v1", openai_server.base_url),
@@ -1120,6 +1154,7 @@ async fn transform_with_openai_and_ollama_omit_tools_and_isolate_untrusted_input
     });
     let ollama_saved = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Ollama,
             base_url: ollama_server.base_url.clone(),
@@ -1239,6 +1274,7 @@ async fn transform_with_rejects_tool_calls_and_non_text_responses() {
         });
         let saved = svc
             .save(AiConfig {
+                allow_scripts: false,
                 enabled: true,
                 provider,
                 base_url: server.base_url.clone(),
@@ -1289,6 +1325,7 @@ async fn transform_with_enforces_disabled_revision_limits_timeout_and_errors() {
 
     let saved = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Ollama,
             base_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
@@ -1392,6 +1429,7 @@ async fn transform_with_enforces_disabled_revision_limits_timeout_and_errors() {
         let server = MockServer::spawn(behavior);
         let rev = svc
             .save(AiConfig {
+                allow_scripts: false,
                 enabled: true,
                 provider,
                 base_url: server.base_url.clone(),
@@ -1419,6 +1457,7 @@ async fn transform_with_prevents_concurrency_and_supports_cancellation_and_confi
     let svc = Arc::new(AiService::open(dir.path()));
 
     let config = AiConfig {
+        allow_scripts: false,
         enabled: true,
         provider: AiProvider::Ollama,
         base_url: DEFAULT_OLLAMA_BASE_URL.to_owned(),
@@ -1487,6 +1526,7 @@ async fn transform_with_prevents_concurrency_and_supports_cancellation_and_confi
     });
     let saved = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Ollama,
             base_url: server.base_url.clone(),
@@ -1553,6 +1593,7 @@ async fn transform_with_prevents_concurrency_and_supports_cancellation_and_confi
     });
     let saved2 = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Ollama,
             base_url: next_server.base_url.clone(),
@@ -1602,6 +1643,7 @@ fn cli_settings_round_trip_and_do_not_share_credentials_or_paths_with_api_provid
     let svc = AiService::open(dir.path());
     let path = dir.path().join("program files").join("fixture");
     let api = || AiConfig {
+        allow_scripts: false,
         enabled: true,
         provider: AiProvider::Openai,
         model: "demo".into(),
@@ -1709,6 +1751,59 @@ async fn invalid_cli_options_never_start_a_request_or_change_saved_settings() {
 }
 
 #[tokio::test]
+async fn script_tool_binds_only_current_prompt_and_ordered_text_attachments() {
+    let dir = TempDir::new().unwrap();
+    let svc = AiService::open(dir.path());
+    let proposal = serde_json::json!({"name":"run_script","arguments":{
+        "language":"javascript","purpose":"Join texts","code":"return JSON.stringify(input);"
+    }});
+    let body = serde_json::json!({"done":true,"message":{"tool_calls":[{"function":proposal}]}});
+    let server = MockServer::spawn(MockBehavior::Respond {
+        status: 200,
+        extra_headers: vec![],
+        body: body.to_string(),
+    });
+    let revision = save_vision_config(&svc, &server);
+    let reply = svc
+        .generate_with_history(
+            "script".into(),
+            revision,
+            "join".into(),
+            vec![HistoryTurn {
+                user: "old prompt".into(),
+                assistant: "old answer".into(),
+            }],
+            vec![],
+            None,
+            async {
+                Ok(Some(AssistantInput::Texts(vec![
+                    "例子".into(),
+                    "return 42;".into(),
+                ])))
+            },
+        )
+        .await
+        .unwrap();
+    let Reply::Script(script) = reply else {
+        panic!()
+    };
+    let output: Value = serde_json::from_str(&script.run().await.unwrap()).unwrap();
+    assert_eq!(
+        output,
+        serde_json::json!({"prompt":"join","texts":["例子","return 42;"]})
+    );
+    assert_eq!(
+        parse_ollama_response_with_mode(body.to_string().as_bytes(), ChatMode::PlainText),
+        Err(AiError::Response)
+    );
+    let text = serde_json::json!({"done":true,"message":{"content":proposal.to_string()}});
+    assert_eq!(
+        parse_ollama_response(text.to_string().as_bytes()),
+        Ok(Reply::Text(proposal.to_string()))
+    );
+}
+
+#[tokio::test]
 async fn ask_user_tool_calls_parse_for_http_providers_and_plain_text_never_triggers_tools() {
     let openai = br#"{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"type":"function","function":{"name":"ask_user","arguments":"{\"questions\":[{\"title\":\"  Target\\tlanguage? \",\"options\":[\" English \",\"Chinese\"]},{\"title\":\"Extra context?\"}]}"}}]}}]}"#;
     assert_eq!(
@@ -1750,6 +1845,7 @@ async fn ask_user_tool_calls_parse_for_http_providers_and_plain_text_never_trigg
     });
     let err = svc
         .test(AiConfig {
+            allow_scripts: false,
             enabled: false,
             provider: AiProvider::Openai,
             base_url: format!("{}/v1", server.base_url),
@@ -1776,6 +1872,7 @@ async fn generate_with_clarifications_appends_pairs_in_order_and_preserves_promp
     });
     let saved = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Openai,
             base_url: format!("{}/v1", server.base_url),
@@ -1843,6 +1940,7 @@ async fn clarifications_validation_rejects_bad_inputs_before_polling_attachment(
     let svc = AiService::open(dir.path());
     let saved = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Ollama,
             base_url: DEFAULT_OLLAMA_BASE_URL.into(),
@@ -2556,6 +2654,7 @@ async fn generate_with_history_places_prior_turns_between_system_and_current_use
     });
     let saved = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Openai,
             base_url: format!("{}/v1", server.base_url),
@@ -2630,6 +2729,7 @@ async fn history_validation_enforces_turn_byte_and_content_bounds_before_polling
     let svc = AiService::open(dir.path());
     let saved = svc
         .save(AiConfig {
+            allow_scripts: false,
             enabled: true,
             provider: AiProvider::Ollama,
             base_url: DEFAULT_OLLAMA_BASE_URL.into(),
@@ -2745,6 +2845,7 @@ async fn vision_attachments_bind_only_to_current_user_turn_after_history() {
         });
         let saved = svc
             .save(AiConfig {
+                allow_scripts: false,
                 enabled: true,
                 provider,
                 base_url: if provider == AiProvider::Openai {

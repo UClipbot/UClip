@@ -4,6 +4,7 @@ mod vi;
 mod view;
 
 use std::{
+    collections::VecDeque,
     io::{self, IsTerminal},
     time::{Duration, Instant},
 };
@@ -28,6 +29,7 @@ use view::{sanitize_single_line, TextView};
 use crate::{
     history,
     i18n::{self, messages, text},
+    image_preview::{Graphics, ImagePreview},
 };
 
 const MAX_PAGE_SIZE: u32 = 1000;
@@ -57,6 +59,7 @@ enum SelectAction {
     Copy,
     PrintId,
     PrintText,
+    ShellPrompt,
 }
 
 enum InputMode {
@@ -79,6 +82,10 @@ impl Args {
             SelectAction::PrintId
         } else if self.print_text {
             SelectAction::PrintText
+        } else if !io::stdout().is_terminal()
+            && std::env::var_os("UCLIP_SHELL_PROMPT").is_some_and(|value| value == "1")
+        {
+            SelectAction::ShellPrompt
         } else {
             SelectAction::Copy
         }
@@ -115,7 +122,7 @@ pub async fn run(core: &CoreService, args: Args) -> Result<(), AppError> {
             collection_label,
             initial_size,
         );
-        let mut events = CrosstermEvents;
+        let mut events = CrosstermEvents::default();
         run_session(core, &mut state, &mut events, |state| {
             state.render(&mut io::stderr().lock())
         })
@@ -167,17 +174,28 @@ impl Drop for TerminalGuard {
 trait EventSource {
     fn read_event(&mut self) -> io::Result<Event>;
     fn poll_event(&mut self, timeout: Duration) -> io::Result<bool>;
+    fn prepare_image(&mut self, _image: &mut ImagePreview) {}
 }
 
-struct CrosstermEvents;
+#[derive(Default)]
+struct CrosstermEvents {
+    queued: VecDeque<Event>,
+    graphics: Option<Graphics>,
+}
 
 impl EventSource for CrosstermEvents {
     fn read_event(&mut self) -> io::Result<Event> {
-        event::read()
+        self.queued.pop_front().map_or_else(event::read, Ok)
     }
 
     fn poll_event(&mut self, timeout: Duration) -> io::Result<bool> {
-        event::poll(timeout)
+        Ok(!self.queued.is_empty() || event::poll(timeout)?)
+    }
+
+    fn prepare_image(&mut self, image: &mut ImagePreview) {
+        image.graphics = *self
+            .graphics
+            .get_or_insert_with(|| Graphics::picker(&mut self.queued));
     }
 }
 
@@ -229,6 +247,7 @@ struct PickerState {
     position: u32,
     selected_id: Option<String>,
     page: Option<HistoryPage>,
+    side: Option<TextView>,
     detail: Option<TextView>,
     help: Option<TextView>,
     notice: Option<Notice>,
@@ -256,6 +275,7 @@ impl PickerState {
             position: 0,
             selected_id: None,
             page: None,
+            side: None,
             detail: None,
             help: None,
             notice: None,
@@ -279,12 +299,21 @@ impl PickerState {
             .filter(|item| item.id == id)
     }
 
+    fn effective_action(&self) -> SelectAction {
+        match self.action {
+            SelectAction::ShellPrompt => match self.selected_item().map(|item| item.kind) {
+                Some(ClipKind::Image | ClipKind::Files) => SelectAction::Copy,
+                _ => SelectAction::PrintText,
+            },
+            action => action,
+        }
+    }
+
     fn query_for(&self, offset: u32, revision: String) -> HistoryQuery {
         HistoryQuery {
             query: self.query.clone(),
             regex: self.regex,
-            kind: (self.action == SelectAction::PrintText || !self.query.is_empty())
-                .then_some(ClipKind::Text),
+            kind: (self.action == SelectAction::PrintText).then_some(ClipKind::Text),
             pinned_only: false,
             collection_id: self.collection_id.clone(),
             offset,
@@ -307,6 +336,9 @@ impl PickerState {
     }
 
     fn select(&mut self, position: u32) {
+        if self.position != position {
+            self.side = None;
+        }
         self.position = position;
         self.selected_id = self
             .page
@@ -335,6 +367,7 @@ impl PickerState {
         notice: Option<Notice>,
     ) -> Result<(), AppError> {
         self.clear_vi_prefix();
+        self.side = None;
         self.detail = None;
         // A changed query starts a new result set, even if the first load races a write.
         let Some(notice) = notice else {
@@ -411,6 +444,8 @@ impl PickerState {
         let old = self.page_size();
         self.size = size;
         let step = self.page_size();
+        // A resize can cross the split threshold even while help is open.
+        self.side = None;
         if let Some(detail) = &mut self.detail {
             detail.rewrap(size.0, step);
         }
@@ -423,25 +458,48 @@ impl PickerState {
         Ok(())
     }
 
-    async fn toggle_detail(&mut self, core: &CoreService) -> Result<(), AppError> {
-        if self.detail.take().is_some() {
-            return Ok(());
+    fn pending_side(&self) -> Option<(u16, bool)> {
+        if self.side.is_some() {
+            return None;
         }
+        Some((
+            self.split_layout()?.right_cols,
+            self.selected_item()?.kind == ClipKind::Image,
+        ))
+    }
+
+    async fn load_preview(
+        &self,
+        core: &CoreService,
+        side_width: Option<u16>,
+    ) -> Result<Option<TextView>, AppError> {
         let (Some(item), Some(page)) = (self.selected_item(), &self.page) else {
-            return Ok(());
+            return Ok(None);
         };
         let payload = core
             .read_clip_in_history(item.id.clone(), Some(page.revision.clone()))
             .await?;
         let search = (!self.query.is_empty()).then_some((self.query.as_str(), self.regex));
-        self.detail = Some(TextView::preview(
+        TextView::preview(
             item,
             payload,
             search,
-            self.size.0,
+            side_width.unwrap_or(self.size.0),
             self.page_size(),
-        )?);
-        self.notice = None;
+            side_width.is_some(),
+        )
+        .map(Some)
+    }
+
+    async fn toggle_detail(&mut self, core: &CoreService) -> Result<(), AppError> {
+        if self.detail.take().is_some() {
+            return Ok(());
+        }
+        self.side = None;
+        self.detail = self.load_preview(core, None).await?;
+        if self.detail.is_some() {
+            self.notice = None;
+        }
         Ok(())
     }
 
@@ -462,7 +520,7 @@ impl PickerState {
                 Vec::new(),
             )
             .await?;
-        if self.action == SelectAction::PrintText {
+        if self.effective_action() == SelectAction::PrintText {
             let ClipPayload::Text(text) = payload else {
                 return Err(AppError::new(ErrorCode::Conflict));
             };
@@ -738,7 +796,8 @@ impl PickerState {
             // In the shell, Enter accepts the current match directly. No match keeps search open.
             InputMode::Search
                 if matches!(code, KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab)
-                    || (code == KeyCode::Enter && self.action != SelectAction::PrintText) =>
+                    || (code == KeyCode::Enter
+                        && matches!(self.action, SelectAction::Copy | SelectAction::PrintId)) =>
             {
                 self.mode = InputMode::Normal(ViKeys::default());
                 if matches!(code, KeyCode::Enter | KeyCode::Esc) {
@@ -799,6 +858,7 @@ impl PickerState {
         });
         self.page = None;
         self.selected_id = None;
+        self.side = None;
         self.detail = None;
         self.position = 0;
         Ok(())
@@ -839,13 +899,52 @@ async fn run_session(
                 state.recover(core, error).await?;
             }
         }
-        // Between consecutive draws of an open image, keys can only change
-        // the note scroll or Vi prefix. Avoid resending a large raster for
-        // each key repeat at a scroll boundary. Leaving the view resets this.
-        let image = state
-            .image_scroll()
-            .map(|scroll| (scroll, state.pending_vi_key()));
-        if image.is_none() || image != last_image {
+        let mut scrolling = false;
+        if pending.is_none() {
+            if let Some((width, is_image)) = state.pending_side() {
+                if is_image {
+                    // Paint the list immediately, but don't decode images
+                    // scrolled past while a navigation key is repeating.
+                    draw(state).map_err(|_| crate::unavailable())?;
+                    last_image = None;
+                    scrolling = events
+                        .poll_event(COALESCE_IDLE)
+                        .map_err(|_| crate::unavailable())?;
+                }
+                if !scrolling {
+                    match state.load_preview(core, Some(width)).await {
+                        Ok(view) => state.side = view,
+                        Err(error) if error.code == ErrorCode::Conflict => {
+                            result = Err(error);
+                            continue;
+                        }
+                        // An inaccessible record must not prevent navigation.
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        // Skip unchanged rasters at scroll boundaries. A new side image
+        // always follows a list-only frame, even for adjacent image records.
+        let image = state.image_scroll().map(|scroll| {
+            (
+                state.detail.is_some(),
+                scroll,
+                state.pending_vi_key(),
+                state.can_edit().then_some(state.cursor),
+                state.notice,
+            )
+        });
+        if !scrolling && (image.is_none() || image != last_image) {
+            if let Some(image) = state
+                .help
+                .as_mut()
+                .or(state.detail.as_mut())
+                .or(state.side.as_mut())
+                .and_then(|view| view.image.as_mut())
+            {
+                events.prepare_image(image);
+            }
             draw(state).map_err(|_| crate::unavailable())?;
         }
         last_image = image;

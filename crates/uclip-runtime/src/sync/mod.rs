@@ -38,8 +38,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use uclip_core::{
     AppError, CoreService, ErrorCode, FileTicket, SyncArchiveState, SyncJoinMode, SyncJoinPreview,
-    SyncRemoteInput, SyncRemoteProgress, SyncRemoteSettings, SyncRemoteTestResult, SyncRole,
-    SyncStatus, UpdateSync,
+    SyncPartial, SyncRemoteInput, SyncRemoteProgress, SyncRemoteSettings, SyncRemoteTestResult,
+    SyncRole, SyncStatus, UpdateSync,
 };
 use uuid::Uuid;
 
@@ -57,7 +57,7 @@ use self::{
     },
     lan::{derive, Lan},
     one_drive::OneDrive,
-    transport::{block, limit, reconcile_with_progress, unavailable},
+    transport::{block, limit, reconcile_with_progress, unavailable, SyncRound},
 };
 
 fn storage() -> AppError {
@@ -85,6 +85,8 @@ fn derive_archive_params(key: &[u8; 32]) -> Result<(String, [u8; 32]), AppError>
 )]
 enum StoredRemote {
     Webdav {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trusted_certificate_pem: Option<String>,
         url: String,
         username: String,
         password: String,
@@ -200,7 +202,13 @@ impl StoredRemote {
 
     fn view(&self) -> SyncRemoteSettings {
         match self {
-            Self::Webdav { url, username, .. } => SyncRemoteSettings::Webdav {
+            Self::Webdav {
+                url,
+                username,
+                trusted_certificate_pem,
+                ..
+            } => SyncRemoteSettings::Webdav {
+                trusted_certificate_pem: trusted_certificate_pem.clone(),
                 url: url.clone(),
                 username: username.clone(),
             },
@@ -265,10 +273,17 @@ impl StoredRemote {
 
     fn to_legacy_pairing(&self) -> Option<LegacyRemote> {
         match self {
+            // A private trust root is a local decision. Never pair its credentials
+            // to a different device without that device configuring trust first.
+            Self::Webdav {
+                trusted_certificate_pem: Some(_),
+                ..
+            } => None,
             Self::Webdav {
                 url,
                 username,
                 password,
+                trusted_certificate_pem: None,
             } => Some(LegacyRemote::Webdav {
                 url: url.clone(),
                 username: username.clone(),
@@ -328,6 +343,7 @@ impl From<LegacyRemote> for StoredRemote {
                 username,
                 password,
             } => Self::Webdav {
+                trusted_certificate_pem: None,
                 url,
                 username,
                 password,
@@ -397,6 +413,7 @@ fn valid_text(text: &str, limit: usize) -> bool {
 fn validate_stored_remote(remote: &StoredRemote) -> Result<(), AppError> {
     match remote {
         StoredRemote::Webdav {
+            trusted_certificate_pem,
             url,
             username,
             password,
@@ -409,6 +426,9 @@ fn validate_stored_remote(remote: &StoredRemote) -> Result<(), AppError> {
                 return Err(invalid());
             }
             dav::endpoint(url)?;
+            if let Some(pem) = trusted_certificate_pem {
+                dav::trusted_certificate(pem)?;
+            }
         }
         StoredRemote::Sftp {
             host,
@@ -534,6 +554,16 @@ impl Profile {
 
     fn view(&self) -> Option<SyncRemoteSettings> {
         self.remote.as_ref().map(StoredRemote::view)
+    }
+
+    // A display-only fingerprint. Never send the group secret or a substring of it to the UI.
+    fn group_id(&self) -> Result<Option<String>, AppError> {
+        self.key()?
+            .map(|key| {
+                let [a, b, c, d, e, f, ..] = derive(&key, b"uclip/group-display/v1")?;
+                Ok(format!("{a:02X}{b:02X}-{c:02X}{d:02X}-{e:02X}{f:02X}"))
+            })
+            .transpose()
     }
 
     fn to_pairing(&self) -> PairingProfile {
@@ -896,6 +926,7 @@ fn preflight_cloud_remote(
 struct RemoteReport {
     progress: Option<SyncRemoteProgress>,
     success: Option<(u64, u32)>,
+    partial: Option<SyncPartial>,
     error: Option<AppError>,
     cleanup_warning: Option<AppError>,
 }
@@ -959,6 +990,7 @@ impl RemoteWorker {
                         manual_wake = true;
                     }
                     if manual_wake {
+                        cache.retry_rejected();
                         gws_session.clear_folders();
                         manual_wake = false;
                     }
@@ -972,7 +1004,15 @@ impl RemoteWorker {
                             url,
                             username,
                             password,
-                        } => dav::Dav::connect(url, username, password, &name).and_then(|store| {
+                            trusted_certificate_pem,
+                        } => dav::Dav::connect(
+                            url,
+                            username,
+                            password,
+                            &name,
+                            trusted_certificate_pem.as_deref(),
+                        )
+                        .and_then(|store| {
                             archive_round(
                                 &context.core,
                                 store,
@@ -1224,9 +1264,11 @@ impl RemoteWorker {
                         if result.is_ok() {
                             status.cleanup_warning = cleanup_warning;
                         }
+                        status.partial = None;
                         match result {
-                            Ok(Some(records)) => {
-                                status.success = Some((lan::now(), records));
+                            Ok(Some(round)) => {
+                                status.success = Some((lan::now(), round.records));
+                                status.partial = round.partial;
                                 status.error = None;
                             }
                             Ok(None) => {
@@ -1321,7 +1363,7 @@ fn archive_round<S: ArchiveStore>(
     cache: &mut ArchiveCache,
     require_established: bool,
     progress: impl FnMut(SyncRemoteProgress),
-) -> Result<(Option<u32>, bool), AppError> {
+) -> Result<(Option<SyncRound>, bool), AppError> {
     let mut remote = Archive::with_cache(
         ActiveStore {
             inner: store,
@@ -1339,7 +1381,7 @@ fn archive_round<S: ArchiveStore>(
 }
 
 struct CloudRound {
-    result: Result<Option<u32>, AppError>,
+    result: Result<Option<SyncRound>, AppError>,
     retry_hint: Option<Duration>,
     established: bool,
     cleanup_warning: Option<AppError>,
@@ -1519,6 +1561,7 @@ impl Drop for RemoteWorker {
 }
 
 struct Runtime {
+    device: Uuid,
     profile: Profile,
     running: bool,
     config_version: u64,
@@ -1536,8 +1579,9 @@ struct PendingJoin {
 }
 
 impl Runtime {
-    fn new(profile: Profile, running: bool) -> Self {
+    fn new(profile: Profile, running: bool, device: Uuid) -> Self {
         Self {
+            device,
             profile,
             running,
             config_version: 0,
@@ -1548,10 +1592,15 @@ impl Runtime {
         }
     }
 
-    fn start_lan(&mut self, core: &CoreService, device: Uuid) {
+    fn start_lan(&mut self, core: &CoreService) {
         self.lan = if self.profile.lan {
             Some(self.profile.key().and_then(|key| {
-                Lan::start(core.clone(), device, key.ok_or_else(invalid)?).map(Arc::new)
+                Lan::start(
+                    core.for_replica_worker(self.device),
+                    self.device,
+                    key.ok_or_else(invalid)?,
+                )
+                .map(Arc::new)
             }))
         } else {
             None
@@ -1563,7 +1612,6 @@ impl Runtime {
         &mut self,
         core: &CoreService,
         data_dir: &Path,
-        device: Uuid,
         runtime: &Arc<Mutex<Runtime>>,
         active_epoch: &Arc<AtomicU64>,
         connector: &Arc<dyn CloudConnector>,
@@ -1573,7 +1621,7 @@ impl Runtime {
         self.remote = self.profile.remote.as_ref().map(|remote| {
             RemoteWorker::start(
                 RemoteWorkerContext {
-                    core: core.clone(),
+                    core: core.for_replica_worker(self.device),
                     data_dir: data_dir.to_path_buf(),
                     runtime: Arc::downgrade(runtime),
                     active_epoch: active_epoch.clone(),
@@ -1582,7 +1630,7 @@ impl Runtime {
                     credentials: credentials.clone(),
                 },
                 self.profile.key()?.ok_or_else(invalid)?,
-                device.to_string(),
+                self.device.to_string(),
                 remote.clone(),
             )
         });
@@ -1593,7 +1641,6 @@ impl Runtime {
 pub struct SyncService {
     core: CoreService,
     data_dir: PathBuf,
-    device: Uuid,
     incoming: PathBuf,
     runtime: Arc<Mutex<Runtime>>,
     remote_epoch: Arc<AtomicU64>,
@@ -1676,6 +1723,7 @@ impl SyncService {
         let (capacity, local_only_records) = Self::usage(core, paired)?;
         Ok(SyncStatus {
             paired,
+            group_id: profile.group_id()?,
             pairing_active: false,
             history_backup_folder: None,
             lan_enabled: profile.lan,
@@ -1688,6 +1736,7 @@ impl SyncService {
             remote_progress: None,
             remote_last_sync: None,
             remote_synced_records: None,
+            remote_partial: None,
             local_only_records,
             capacity,
             remote_error: None,
@@ -1718,17 +1767,16 @@ impl SyncService {
         let device = block(core.replica_device())?
             .parse()
             .map_err(|_| storage())?;
-        let runtime = Arc::new(Mutex::new(Runtime::new(profile, running)));
+        let runtime = Arc::new(Mutex::new(Runtime::new(profile, running, device)));
         let remote_epoch = Arc::new(AtomicU64::new(0));
         {
             let mut state = runtime.lock().map_err(|_| storage())?;
             if running && state.profile.code.is_some() {
                 block(core.enroll_replica())?;
-                state.start_lan(&core, device);
+                state.start_lan(&core);
                 state.start_remote(
                     &core,
                     data_dir,
-                    device,
                     &runtime,
                     &remote_epoch,
                     &connector,
@@ -1739,7 +1787,6 @@ impl SyncService {
         Ok(Self {
             core,
             data_dir: data_dir.to_path_buf(),
-            device,
             incoming,
             runtime,
             remote_epoch,
@@ -1776,7 +1823,7 @@ impl SyncService {
             Some(Err(error)) => (SyncRole::Discovering, 0, None, Some(error.clone())),
             None => (SyncRole::Off, 0, None, None),
         };
-        let (remote_progress, remote_success, remote_error, remote_cleanup_warning) =
+        let (remote_progress, remote_success, remote_error, remote_cleanup_warning, remote_partial) =
             match &state.remote {
                 Some(Ok(remote)) => {
                     let report = remote.report.lock().map_err(|_| storage())?;
@@ -1785,10 +1832,11 @@ impl SyncService {
                         report.success,
                         report.error.clone(),
                         report.cleanup_warning.clone(),
+                        report.partial.clone(),
                     )
                 }
-                Some(Err(error)) => (None, None, Some(error.clone()), None),
-                None => (None, None, None, None),
+                Some(Err(error)) => (None, None, Some(error.clone()), None, None),
+                None => (None, None, None, None, None),
             };
         let paired = state.profile.code.is_some();
         let lan_enabled = state.profile.lan;
@@ -1800,6 +1848,7 @@ impl SyncService {
             .is_ok_and(|offer| offer.as_ref().is_some_and(pairing::Offer::active));
         Ok(SyncStatus {
             paired,
+            group_id: state.profile.group_id()?,
             pairing_active,
             history_backup_folder,
             lan_enabled,
@@ -1812,6 +1861,7 @@ impl SyncService {
             remote_progress,
             remote_last_sync: remote_success.map(|(time, _)| time.to_string()),
             remote_synced_records: remote_success.map(|(_, records)| records),
+            remote_partial,
             local_only_records: None,
             capacity: None,
             remote_error,
@@ -1868,11 +1918,13 @@ impl SyncService {
         let next_remote: Option<StoredRemote> = match remote {
             None => None,
             Some(SyncRemoteInput::Webdav {
+                trusted_certificate_pem,
                 url,
                 username,
                 password,
             }) => {
                 let stored = StoredRemote::Webdav {
+                    trusted_certificate_pem,
                     url,
                     username,
                     password,
@@ -1995,7 +2047,6 @@ impl SyncService {
                 state.start_remote(
                     &self.core,
                     &self.data_dir,
-                    self.device,
                     &self.runtime,
                     &self.remote_epoch,
                     &self.connector,
@@ -2024,6 +2075,7 @@ impl SyncService {
             action,
             UpdateSync::CreateFromNow | UpdateSync::JoinFromNow { .. }
         );
+        let switching = matches!(action, UpdateSync::SwitchGroup { .. });
         let mut join_mode = None;
         let (lan, remote) = match action {
             UpdateSync::Create | UpdateSync::CreateFromNow => {
@@ -2046,8 +2098,9 @@ impl SyncService {
                 next.lan = true;
                 (true, false)
             }
-            UpdateSync::FinishJoin { id, mode } => {
-                if next.code.is_some() {
+            UpdateSync::FinishJoin { id, mode } | UpdateSync::SwitchGroup { id, mode } => {
+                // Old clients and the CLI's ordinary join must never switch a paired device.
+                if next.code.is_some() != switching {
                     return Err(AppError::new(ErrorCode::Conflict));
                 }
                 let pending = state
@@ -2055,7 +2108,8 @@ impl SyncService {
                     .as_ref()
                     .filter(|pending| pending.id == id && pending.expires > Instant::now())
                     .ok_or_else(|| AppError::new(ErrorCode::SyncAuthentication))?;
-                if matches!(mode, SyncJoinMode::Replace) && !pending.verified_on_lan {
+                if matches!(mode, SyncJoinMode::Replace) && (switching || !pending.verified_on_lan)
+                {
                     return Err(AppError::new(ErrorCode::Restricted));
                 }
                 next = pending.profile.clone();
@@ -2100,7 +2154,19 @@ impl SyncService {
         };
         let encoded = serde_json::to_string(&next).map_err(|_| storage())?;
         if let Some(mode) = join_mode {
-            let backup = block(self.core.join_replica_profile(encoded, mode))?;
+            let backup = if switching {
+                if self.transfer.load(Ordering::Acquire)
+                    || self.remote_file_transfer.load(Ordering::Acquire)
+                {
+                    return Err(AppError::new(ErrorCode::Busy));
+                }
+                let device = Uuid::new_v4();
+                let backup = block(self.core.switch_replica_profile(encoded, mode, device))?;
+                state.device = device;
+                Some(backup)
+            } else {
+                block(self.core.join_replica_profile(encoded, mode))?
+            };
             state.history_backup_folder = backup
                 .as_deref()
                 .and_then(Path::parent)
@@ -2117,7 +2183,7 @@ impl SyncService {
             if let Some(Ok(old)) = &state.lan {
                 old.stop();
             }
-            state.start_lan(&self.core, self.device);
+            state.start_lan(&self.core);
         }
         if state.running && remote {
             self.remote_epoch.fetch_add(1, Ordering::AcqRel);
@@ -2125,7 +2191,6 @@ impl SyncService {
             state.start_remote(
                 &self.core,
                 &self.data_dir,
-                self.device,
                 &self.runtime,
                 &self.remote_epoch,
                 &self.connector,
@@ -2163,13 +2228,13 @@ impl SyncService {
     }
 
     pub fn prepare_join(&self, code: &str) -> Result<SyncJoinPreview, AppError> {
-        self.prepare_profile(|| {
+        self.prepare_profile(|local_lan| {
             if let Ok(key) = decode_code(code) {
                 // Existing groups remain joinable with their long key, including offline setups.
                 Ok((
                     PairingProfile {
                         code: Some(format_code(&key)),
-                        lan: true,
+                        lan: local_lan.unwrap_or(true),
                         remote: None,
                     },
                     false,
@@ -2185,7 +2250,7 @@ impl SyncService {
 
     fn prepare_profile(
         &self,
-        read: impl FnOnce() -> Result<(PairingProfile, bool), AppError>,
+        read: impl FnOnce(Option<bool>) -> Result<(PairingProfile, bool), AppError>,
     ) -> Result<(SyncJoinPreview, bool), AppError> {
         let _preparing = self
             .preparing_join
@@ -2194,14 +2259,15 @@ impl SyncService {
                 std::sync::TryLockError::WouldBlock => AppError::new(ErrorCode::Busy),
                 std::sync::TryLockError::Poisoned(_) => storage(),
             })?;
-        {
+        let (version, local_lan) = {
             let mut state = self.runtime.lock().map_err(|_| storage())?;
-            if state.profile.code.is_some() {
-                return Err(AppError::new(ErrorCode::Conflict));
-            }
             state.pending_join = None;
-        }
-        let (received, verified_on_lan) = read()?;
+            (
+                state.config_version,
+                state.profile.code.as_ref().map(|_| state.profile.lan),
+            )
+        };
+        let (received, verified_on_lan) = read(local_lan)?;
         let mut profile = Profile {
             code: received.code,
             lan: received.lan,
@@ -2213,11 +2279,18 @@ impl SyncService {
         }
         let lan = profile.lan;
         let id = Uuid::new_v4().to_string();
-        let remote = profile.view();
         let mut state = self.runtime.lock().map_err(|_| storage())?;
-        if state.profile.code.is_some() {
+        if state.config_version != version || state.profile.code == profile.code {
             return Err(AppError::new(ErrorCode::Conflict));
         }
+        // WebDAV credentials, local certificate trust and cloud accounts stay on this device.
+        // A different group has a different archive, even under the same storage root.
+        if let Some(mut saved) = state.profile.remote.clone() {
+            saved.set_archive_established(false);
+            profile.remote = Some(saved);
+        }
+        let group_id = profile.group_id()?.ok_or_else(invalid)?;
+        let remote = profile.view();
         state.pending_join = Some(PendingJoin {
             id: id.clone(),
             profile,
@@ -2227,6 +2300,7 @@ impl SyncService {
         Ok((
             SyncJoinPreview {
                 id,
+                group_id,
                 remote,
                 verified_on_lan,
             },
@@ -2391,7 +2465,91 @@ mod tests {
             false,
             |_| {},
         )
-        .map(|(records, _)| records.is_some())
+        .map(|(round, _)| round.is_some_and(|round| round.partial.is_none()))
+    }
+
+    #[test]
+    fn switching_needs_a_fresh_confirmation_and_retires_old_workers_and_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = block(CoreService::open(dir.path().join("db.sqlite3"))).unwrap();
+        let local = block(core.create_text("local only".into())).unwrap();
+        let service = SyncService::configure(core.clone(), dir.path()).unwrap();
+        service.update(UpdateSync::CreateFromNow).unwrap();
+        let shared = block(core.create_text("shared".into())).unwrap();
+        let file = block(core.create_clip_version(
+            uclip_core::ClipPayload::Files(vec![
+                dir.path().join("notes.txt").to_string_lossy().into_owned(),
+            ]),
+            None,
+        ))
+        .unwrap();
+        let (ticket, _) = block(core.ensure_local_file_ticket(file.clone())).unwrap();
+        let old_device = block(core.replica_device()).unwrap();
+        let worker = core.for_replica_worker(old_device.parse().unwrap());
+        assert!(block(worker.replica_grant(ticket.token.clone())).is_ok());
+        let key = format_code(&[41; 32]);
+        let old_key = service.pairing_code().unwrap();
+        let preview = service.prepare_join(&key).unwrap();
+        assert!(!serde_json::to_string(&preview).unwrap().contains(&key));
+        let switch = |id: &str, mode| {
+            service.update(UpdateSync::SwitchGroup {
+                id: id.to_owned(),
+                mode,
+            })
+        };
+        let id = &preview.id;
+        let result = service.update(UpdateSync::FinishJoin {
+            id: id.clone(),
+            mode: SyncJoinMode::Merge,
+        });
+        assert_eq!(result.err().unwrap().code, ErrorCode::Conflict);
+        assert_eq!(
+            switch(id, SyncJoinMode::Replace).err().unwrap().code,
+            ErrorCode::Restricted
+        );
+        service
+            .update(UpdateSync::CancelJoin { id: id.clone() })
+            .unwrap();
+        assert_eq!(
+            switch(id, SyncJoinMode::Merge).err().unwrap().code,
+            ErrorCode::SyncAuthentication
+        );
+        let stale = service.prepare_join(&key).unwrap();
+        service.update(UpdateSync::Lan { enabled: false }).unwrap();
+        assert!(switch(&stale.id, SyncJoinMode::Merge).is_err());
+        assert_eq!(service.pairing_code().unwrap(), old_key);
+        assert_eq!(block(core.replica_device()).unwrap(), old_device);
+        let preview = service.prepare_join(&key).unwrap();
+        let status = switch(&preview.id, SyncJoinMode::Merge).unwrap();
+        assert_eq!(status.local_only_records, Some(1));
+        assert!(status.history_backup_folder.is_some());
+        assert_eq!(service.pairing_code().unwrap(), key);
+        assert_ne!(block(core.replica_device()).unwrap(), old_device);
+        assert_eq!(
+            block(worker.replica_inventory()).err().unwrap().code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            block(worker.replica_paste_order()).err().unwrap().code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            block(worker.apply_replica_paste_order(Default::default()))
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::Conflict
+        );
+        assert!(block(core.replica_grant(ticket.token.clone())).is_err());
+        let (new_ticket, _) = block(core.ensure_local_file_ticket(file)).unwrap();
+        assert_ne!(ticket.token, new_ticket.token);
+        let inventory = block(core.replica_inventory()).unwrap();
+        assert_eq!(inventory.len(), 2);
+        assert!(inventory.iter().any(|stamp| stamp.id.id == shared));
+        assert!(!inventory.iter().any(|stamp| stamp.id.id == local));
+        assert!(inventory.iter().all(|stamp| stamp.writer != old_device));
+        assert!(switch(&preview.id, SyncJoinMode::Merge).is_err());
+        assert!(service.prepare_join(&key).is_err());
     }
 
     #[test]
@@ -2479,6 +2637,7 @@ mod tests {
                     url: "https://127.0.0.1:1/uclip/".into(),
                     username: "pairing-fixture".into(),
                     password: "fixture-webdav-password".into(),
+                    trusted_certificate_pem: None,
                 },
                 SyncJoinMode::Merge,
             ),
@@ -2588,6 +2747,7 @@ mod tests {
             code: Some(format_code(&[41; 32])),
             lan: false,
             remote: Some(StoredRemote::Webdav {
+                trusted_certificate_pem: None,
                 url: "https://127.0.0.1:1/".into(),
                 username: String::new(),
                 password: String::new(),
@@ -2824,10 +2984,18 @@ mod tests {
         let url = std::env::var("UCLIP_TEST_DAV").unwrap();
         let namespace = format!("uclip-test-{}", Uuid::new_v4());
         let objects = fixture_objects("UCLIP_TEST_DAV_FIXTURE", &namespace);
+        let certificate =
+            std::env::var_os("UCLIP_TEST_DAV_CERT").map(|path| fs::read_to_string(path).unwrap());
         remote_smoke(
             || {
-                dav::Dav::connect(&url, "uclip-test", "disposable-test-password", &namespace)
-                    .unwrap()
+                dav::Dav::connect(
+                    &url,
+                    "uclip-test",
+                    "disposable-test-password",
+                    &namespace,
+                    certificate.as_deref(),
+                )
+                .unwrap()
             },
             objects,
         );
@@ -2842,6 +3010,7 @@ mod tests {
         getrandom::fill(&mut secret).unwrap();
         let code = format_code(&secret);
         let remote = StoredRemote::Webdav {
+            trusted_certificate_pem: None,
             url,
             username: "uclip-test".into(),
             password: "disposable-test-password".into(),

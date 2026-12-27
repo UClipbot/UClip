@@ -26,6 +26,14 @@ use uclip_runtime::clipboard::write_rich as write;
 use uclip_runtime::clipboard::{Captured, Context as ClipboardContext, MARKER};
 type Reply<T> = oneshot::Sender<Result<T, AppError>>;
 enum Request {
+    Queue {
+        clip: uclip_core::ClipVersion,
+        staged: Option<crate::sync::StagedFiles>,
+        previous: Option<u64>,
+        active: Arc<AtomicBool>,
+        reply: Reply<Option<u64>>,
+    },
+    Generation(Reply<u64>),
     Policy(UpdateCapturePolicy, Reply<CapturePolicy>),
     Copy(
         CopyRequest,
@@ -401,6 +409,59 @@ impl ClipboardService {
                             }
                             let _ = reply.send(response);
                         }
+                        Ok(Request::Generation(reply)) => {
+                            let _ = reply.send(watch.generation());
+                        }
+                        Ok(Request::Queue {
+                            clip,
+                            mut staged,
+                            previous,
+                            active,
+                            reply,
+                        }) => {
+                            // Preload without marking the row used or synthesizing a key.
+                            // Check ownership again after potentially slow file staging.
+                            let result = (|| {
+                                let payload = block(
+                                    core.clipboard_payload(
+                                        vec![clip.id.clone()],
+                                        None,
+                                        Some(clip.expected_revision),
+                                        staged
+                                            .as_ref()
+                                            .map(crate::sync::StagedFiles::replacements)
+                                            .unwrap_or_default(),
+                                    ),
+                                )?;
+                                let rich = match &payload {
+                                    ClipPayload::Text(text) => {
+                                        block(core.formats(clip.id, text.clone()))?
+                                    }
+                                    _ => Default::default(),
+                                };
+                                if !active.load(Ordering::Acquire)
+                                    || previous.is_some_and(|expected| {
+                                        watch.generation().ok() != Some(expected)
+                                    })
+                                {
+                                    return Err(AppError::new(ErrorCode::Conflict));
+                                }
+                                write(&context, payload, MARKER, &marker, rich)?;
+                                if let Some(files) = &mut staged {
+                                    files.preserve();
+                                }
+                                #[cfg(target_os = "linux")]
+                                match &context {
+                                    ClipboardContext::Foreground(_)
+                                    | ClipboardContext::Wayland(_) => return Ok(None),
+                                    ClipboardContext::X11 { .. } => {
+                                        quick_selection_owner(&marker)?;
+                                    }
+                                }
+                                watch.generation().map(Some)
+                            })();
+                            let _ = reply.send(result);
+                        }
                         Ok(Request::Copy(request, mut staged, reply)) => {
                             let replacements = staged
                                 .as_ref()
@@ -750,6 +811,31 @@ impl ClipboardService {
     }
     pub fn capture_target(&self) {
         self.paste.capture_target();
+    }
+    pub(crate) fn return_to_receiver(&self) {
+        self.paste.return_to_receiver();
+    }
+    pub(crate) async fn generation(&self) -> Result<u64, AppError> {
+        let (tx, rx) = oneshot::channel();
+        self.submit(Request::Generation(tx))?;
+        rx.await.map_err(|_| error())?
+    }
+    pub(crate) async fn prepare_queue(
+        &self,
+        clip: uclip_core::ClipVersion,
+        previous: Option<u64>,
+        active: Arc<AtomicBool>,
+    ) -> Result<Option<u64>, AppError> {
+        let staged = self.stage_files(vec![clip.id.clone()]).await?;
+        let (tx, rx) = oneshot::channel();
+        self.submit(Request::Queue {
+            clip,
+            staged,
+            previous,
+            active,
+            reply: tx,
+        })?;
+        rx.await.map_err(|_| error())?
     }
     pub(crate) async fn stage_files(
         &self,

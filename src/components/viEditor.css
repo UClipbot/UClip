@@ -1,0 +1,448 @@
+/* Scoped layout & CodeMirror 6 styling for ViEditorPanel */
+
+.modal:has(.vi-editor-panel) {
+  display: flex;
+  flex-direction: column;
+  width: min(840px, 100%);
+  max-width: 100%;
+  height: min(640px, 100%);
+  max-height: 100%;
+  padding: 16px 18px 14px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.modal:has(.vi-editor-panel) .modal-heading {
+  flex-shrink: 0;
+  margin-bottom: 10px;
+}
+
+.modal:has(.vi-editor-panel) > .clip-editor {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.modal:has(.vi-editor-panel) .form-actions {
+  flex-shrink: 0;
+  margin-top: 4px;
+}
+
+.vi-editor-panel {
+  --vi-mono-font:
+    ui-monospace, 'SF Mono', 'JetBrains Mono', 'Cascadia Code', Menlo, Consolas, monospace;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 148px;
+  max-width: 100%;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--code-background);
+  overflow: hidden;
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.vi-editor-panel:focus-within {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.vi-editor-host {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 120px;
+  overflow: hidden;
+  background: var(--code-background);
+  color: var(--code-text);
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* CodeMirror 6 core surface */
+.vi-editor-panel .cm-editor {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--code-background);
+  color: var(--code-text);
+  font-family: var(--vi-mono-font);
+  font-size: 13px;
+  line-height: 1.55;
+  outline: none;
+}
+
+.vi-editor-panel .cm-editor.cm-focused,
+.vi-editor-panel .cm-content:focus-visible {
+  outline: none;
+}
+
+.vi-editor-panel .cm-scroller {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--code-background);
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.vi-editor-panel .cm-content {
+  padding: 6px 0;
+  color: var(--code-text);
+  caret-color: var(--accent);
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.vi-editor-panel .cm-line {
+  padding: 0 10px;
+}
+
+/* Line numbers & gutters */
+.vi-editor-panel .cm-editor .cm-gutters {
+  background: var(--surface-rail);
+  color: var(--muted);
+  border-right: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.vi-editor-panel .cm-editor .cm-lineNumbers .cm-gutterElement {
+  min-width: 34px;
+  padding: 0 8px 0 6px;
+  text-align: right;
+}
+
+/* Active line & active gutter */
+.vi-editor-panel .cm-editor .cm-activeLine {
+  background-color: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.vi-editor-panel .cm-editor .cm-lineNumbers .cm-activeLineGutter {
+  background-color: color-mix(in srgb, var(--accent) 16%, var(--surface-rail));
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+/* Selection */
+.vi-editor-panel .cm-editor .cm-selectionLayer .cm-selectionBackground,
+.vi-editor-panel .cm-editor .cm-selectionBackground {
+  background-color: color-mix(in srgb, var(--blue) 18%, transparent);
+}
+
+.vi-editor-panel .cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground,
+.vi-editor-panel .cm-editor.cm-focused .cm-selectionBackground {
+  background-color: color-mix(in srgb, var(--blue) 30%, transparent);
+}
+
+.vi-editor-panel .cm-editor .cm-content ::selection {
+  background-color: color-mix(in srgb, var(--blue) 30%, transparent);
+}
+
+/* Cursors (insert bar & Vim block/underline) */
+.vi-editor-panel .cm-editor .cm-cursor,
+.vi-editor-panel .cm-editor .cm-dropCursor {
+  border-left: 2px solid var(--accent);
+}
+
+.vi-editor-panel .cm-editor .cm-fat-cursor {
+  background: var(--accent);
+  color: var(--on-accent) !important;
+  border: none;
+  border-radius: 1px;
+}
+
+.vi-editor-panel .cm-editor .cm-fat-cursor[style*='transparent'] {
+  color: transparent !important;
+}
+
+.vi-editor-panel .cm-editor:not(.cm-focused) .cm-fat-cursor {
+  background: transparent;
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1px;
+  color: transparent !important;
+}
+
+/* Search & match highlights */
+.vi-editor-panel .cm-editor .cm-searchMatch {
+  background-color: color-mix(in srgb, var(--accent) 28%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+  border-radius: 2px;
+}
+
+.vi-editor-panel .cm-editor .cm-searchMatch-selected {
+  background-color: color-mix(in srgb, var(--peach) 38%, transparent);
+  box-shadow: inset 0 0 0 1px var(--peach);
+  border-radius: 2px;
+}
+
+.vi-editor-panel .cm-editor .cm-selectionMatch {
+  background-color: color-mix(in srgb, var(--green) 22%, transparent);
+  border-radius: 2px;
+}
+
+.vi-editor-panel .cm-editor .cm-matchingBracket {
+  background-color: color-mix(in srgb, var(--green) 22%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--green) 50%, transparent);
+  border-radius: 2px;
+}
+
+.vi-editor-panel .cm-editor .cm-nonmatchingBracket {
+  background-color: var(--danger-background);
+  outline: 1px solid var(--danger-border);
+  border-radius: 2px;
+}
+
+/* Vim search (/) and ex-command (:) panel; isolated from global .new-form input */
+.vi-editor-panel .cm-editor .cm-panels {
+  background: var(--surface-input);
+  color: var(--code-text);
+}
+
+.vi-editor-panel .cm-editor .cm-panels.cm-panels-bottom {
+  border-top: 1px solid var(--border);
+}
+
+.vi-editor-panel .cm-editor .cm-panels.cm-panels-top {
+  border-bottom: 1px solid var(--border);
+}
+
+.vi-editor-panel .cm-vim-panel {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 28px;
+  padding: 4px 10px;
+  background: var(--surface-input);
+  color: var(--code-text);
+  font-family: var(--vi-mono-font);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.vi-editor-panel .cm-vim-panel > div {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vi-editor-panel .cm-vim-panel :is(div, span, label):has(> input) {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--accent);
+  font-size: inherit;
+}
+
+.vi-editor-panel .cm-vim-panel input {
+  flex: 1 1 0;
+  width: 0;
+  min-width: 4ch;
+  height: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--code-text);
+  font: inherit;
+  line-height: inherit;
+  resize: none;
+  outline: none;
+  caret-color: var(--accent);
+}
+
+.vi-editor-panel .cm-vim-panel input:focus,
+.vi-editor-panel .cm-vim-panel input:focus-visible {
+  border: 0;
+  border-radius: 0;
+  outline: none;
+  box-shadow: none;
+}
+
+/* Single-line compact status bar */
+.vi-editor-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  min-width: 0;
+  min-height: 28px;
+  padding: 3px 8px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-rail);
+  color: var(--muted);
+  font-family: var(--vi-mono-font);
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.vi-editor-mode {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border: 1px solid var(--accent-border);
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.4;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+.vi-editor-mode[data-mode='insert'] {
+  border-color: color-mix(in srgb, var(--green) 38%, transparent);
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+  color: var(--green);
+}
+
+.vi-editor-mode[data-mode='visual'],
+.vi-editor-mode[data-mode='line'],
+.vi-editor-mode[data-mode='block'] {
+  border-color: color-mix(in srgb, var(--lavender) 38%, transparent);
+  background: color-mix(in srgb, var(--lavender) 14%, transparent);
+  color: var(--lavender);
+}
+
+.vi-editor-mode[data-mode='replace'] {
+  border-color: color-mix(in srgb, var(--peach) 38%, transparent);
+  background: color-mix(in srgb, var(--peach) 14%, transparent);
+  color: var(--peach);
+}
+
+.vi-editor-keys {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 12ch;
+  padding: 0 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--surface-pill);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vi-editor-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+  flex-shrink: 0;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.vi-editor-position {
+  color: var(--prose);
+}
+
+.vi-editor-sep {
+  color: var(--faint);
+}
+
+.vi-editor-lines {
+  color: var(--muted);
+}
+
+/* Minimal key hint strip (hidden on compact/short windows) */
+.vi-editor-hint {
+  margin: 0;
+  flex-shrink: 0;
+  min-width: 0;
+  padding: 3px 10px 4px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface-rail);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+@media (max-height: 460px), (max-width: 520px) {
+  .modal:has(.vi-editor-panel) {
+    padding: 10px 12px;
+  }
+
+  .modal:has(.vi-editor-panel) .modal-heading {
+    margin-bottom: 6px;
+  }
+
+  .modal:has(.vi-editor-panel) .modal-heading h2 {
+    font-size: 15px;
+  }
+
+  .modal:has(.vi-editor-panel) .clip-editor {
+    gap: 6px;
+  }
+
+  .modal:has(.vi-editor-panel) .form-actions {
+    margin-top: 2px;
+    gap: 6px;
+  }
+
+  .modal:has(.vi-editor-panel) .form-actions :is(.text-button, .secondary-button, .primary-button) {
+    min-height: 28px;
+    padding: 3px 9px;
+    font-size: 12px;
+  }
+
+  .vi-editor-panel {
+    min-height: 112px;
+  }
+
+  .vi-editor-host {
+    min-height: 88px;
+  }
+
+  .vi-editor-status {
+    min-height: 24px;
+    padding: 2px 7px;
+    gap: 6px;
+  }
+
+  .vi-editor-hint {
+    display: none;
+  }
+}

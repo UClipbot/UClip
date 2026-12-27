@@ -45,6 +45,7 @@ interface View {
   filters: Filters;
 }
 interface State {
+  sequence: { done: number; automatic: boolean; paused: boolean } | null;
   desk: { queue: { id: string; label: string }[]; bindings: Record<string, string> };
   prefs: typeof initial;
   peers: string[];
@@ -85,6 +86,7 @@ function command<T = State>(action: string, args: Record<string, unknown> = {}) 
 export function useHistoryTools(
   enabled: boolean,
   windows: boolean,
+  mac: boolean,
   query: string,
   regex: boolean,
   apply: (query: string, regex: boolean) => void,
@@ -108,6 +110,19 @@ export function useHistoryTools(
   const generation = useRef(0);
   const locking = useRef(false);
   const started = useRef(false);
+  const running = useRef(false);
+  const dirty = useRef(false);
+  const [refreshId, setRefreshId] = useState(0);
+  function applyState(next: State, manageQueue = false) {
+    setState(next);
+    if (next.sequence || manageQueue) {
+      setPanel('queue');
+    } else if (running.current) {
+      setPanel(undefined);
+      setMessage('');
+    }
+    running.current = !!next.sequence;
+  }
   const [today, setToday] = useState(() => new Date().setHours(0, 0, 0, 0));
   const source = state?.source;
   const options = useMemo<SearchOptions | undefined>(() => {
@@ -125,12 +140,16 @@ export function useHistoryTools(
     if (!enabled) return;
     let disposed = false;
     function refresh() {
-      if (document.hidden || locking.current) return;
+      if (document.hidden) return;
+      if (locking.current) {
+        dirty.current = true;
+        return;
+      }
       const n = ++generation.current;
       void command(panel === 'item' ? 'discover' : 'status')
         .then((s) => {
           if (disposed || n !== generation.current) return;
-          setState(s);
+          applyState(s);
           if (!started.current) {
             started.current = true;
             setPrefs(s.prefs);
@@ -145,6 +164,7 @@ export function useHistoryTools(
       setToday(new Date().setHours(0, 0, 0, 0));
     }
     refresh();
+    document.addEventListener('visibilitychange', refresh);
     window.addEventListener('focus', refresh);
     const off = listen('workflow-changed', refresh);
     const timer = window.setInterval(
@@ -154,10 +174,11 @@ export function useHistoryTools(
     return () => {
       disposed = true;
       window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
       window.removeEventListener('focus', refresh);
       void off.then((f) => f());
     };
-  }, [enabled, panel]);
+  }, [enabled, panel, refreshId]);
   useEffect(() => {
     if (
       !enabled ||
@@ -194,6 +215,10 @@ export function useHistoryTools(
       }
   }, [enabled, recent, views]);
   function close() {
+    if (running.current) {
+      void run('queueStop');
+      return;
+    }
     if (!locking.current) {
       setPanel(undefined);
       setInspection('');
@@ -201,10 +226,13 @@ export function useHistoryTools(
     }
   }
   function open(p: Panel, c?: Clip) {
-    if (locking.current) return;
+    if (locking.current || running.current) return;
     setMessage(state?.conflict ? t('ht_binding_failed') : '');
     setPanel(p);
     setInspection('');
+    // Start only on explicit navigation. Refreshes, adding clips and returning
+    // to the editor must never replace the clipboard or re-arm a stopped queue.
+    if (p === 'queue' && panel !== 'queue') void run('queueStart');
     if (p === 'privacy') setPrefs(state?.prefs ?? initial);
     if (c) {
       setItem(c);
@@ -219,7 +247,7 @@ export function useHistoryTools(
   }
   async function run(action: string, value?: string, target = item, ids?: string[]) {
     if (locking.current) return;
-    const report = panel ? setMessage : notify;
+    const report = panel || action.startsWith('queue') ? setMessage : notify;
     if (action === 'reset') {
       setFilters(defaults);
       return;
@@ -259,14 +287,16 @@ export function useHistoryTools(
     setMessage('');
     if (action === 'inspect' || action === 'backup') setInspection('');
     try {
-      const s = await command(action, {
+      const manageQueue = action === 'queueManage';
+      const s = await command(manageQueue ? 'queueStop' : action, {
         ids: ids ?? (value && ['remove', 'up', 'down'].includes(action) ? [value] : undefined),
         value: action === 'bind' ? binding.trim() : value,
         clip: version(target),
         prefs: action === 'settings' ? prefs : undefined,
         labels: action === 'metadata' ? { title, tags: tags.split(/[,，、\n]/) } : undefined,
       });
-      setState(s);
+      applyState(s, manageQueue);
+      if (action.startsWith('queue')) return;
       if (action === 'inspect') {
         if (s.count != null) setInspection(t('ht_inspected') + ' ' + s.count);
         return;
@@ -294,10 +324,15 @@ export function useHistoryTools(
           ),
         );
     } catch (e) {
+      if (action.startsWith('queue')) dirty.current = true;
       report(safeError(e).message);
     } finally {
       locking.current = false;
       setBusy(false);
+      if (dirty.current) {
+        dirty.current = false;
+        setRefreshId((id) => id + 1);
+      }
     }
   }
   const filePress = useRef<{ x: number; y: number; id: string } | null>(null);
@@ -347,12 +382,15 @@ export function useHistoryTools(
     panel,
     item,
     windows,
+    mac,
+    sequence: state?.sequence,
     secret: state?.secret ?? false,
     message: message || (filters.follow && !source ? t('ht_no_source') : ''),
     inspection,
     busy,
     open,
     close,
+    manageQueue: () => void run('queueManage'),
     filters,
     filter,
     options,

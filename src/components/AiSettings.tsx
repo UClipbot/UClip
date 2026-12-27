@@ -37,6 +37,7 @@ const timeoutLabels = {
 
 const DEMO_SNAPSHOT: AiSettingsSnapshot = {
   enabled: false,
+  allowScripts: false,
   provider: AI_DEFAULT_PROVIDER,
   baseUrl: '',
   cliPath: '',
@@ -129,7 +130,7 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
   if (!active) return null;
 
   const busy = saving || testing;
-  const { enabled, provider, baseUrl, cliPath, testTimeoutSeconds, apiKey } = draft;
+  const { enabled, allowScripts, provider, baseUrl, cliPath, testTimeoutSeconds, apiKey } = draft;
   const connectionMode = getAiConnectionMode(provider);
   const cliProvider = isCliProvider(provider) ? provider : null;
   const reusesSavedKey = canReuseSavedKey(snapshot, provider, baseUrl);
@@ -263,7 +264,25 @@ export default function AiSettings({ active, native }: AiSettingsProps) {
               }}
             />
           </label>
+          <label className="setting-row" htmlFor="ai-scripts-toggle">
+            <span>{t('ai_allow_scripts')}</span>
+            <input
+              id="ai-scripts-toggle"
+              type="checkbox"
+              data-testid="ai-scripts-toggle"
+              aria-describedby="ai-scripts-hint"
+              checked={enabled && allowScripts}
+              disabled={!enabled || !native || !snapshot || busy || loading}
+              onChange={(event) => {
+                clearFeedback();
+                setDraft((current) => ({ ...current, allowScripts: event.target.checked }));
+              }}
+            />
+          </label>
         </div>
+        <p id="ai-scripts-hint" className="settings-feedback">
+          {t('ai_allow_scripts_hint')}
+        </p>
 
         <div className="settings-card settings-card--padded">
           <div className="policy-field ai-mode-field">

@@ -107,7 +107,7 @@ impl SyncService {
         passphrase: &str,
     ) -> Result<(SyncJoinPreview, bool), AppError> {
         // An offline backup does not prove a live peer is available to restore history.
-        self.prepare_profile(|| Ok((open(text, passphrase)?, false)))
+        self.prepare_profile(|_| Ok((open(text, passphrase)?, false)))
     }
 }
 
@@ -134,6 +134,7 @@ mod tests {
         host.update(UpdateSync::Lan { enabled: false }).unwrap();
         host.update(UpdateSync::Remote {
             remote: Some(SyncRemoteInput::Webdav {
+                trusted_certificate_pem: None,
                 url: "https://example.test/private/".into(),
                 username: "测试".into(),
                 password: "server-password".into(),
@@ -186,6 +187,40 @@ mod tests {
         assert_eq!(
             block(client.core.read_clip(local)).unwrap(),
             ClipPayload::Text("local".into())
+        );
+    }
+
+    #[test]
+    fn qr_switch_previews_local_storage_and_does_not_import_other_credentials() {
+        let (_a, original) = device();
+        let (_b, local) = device();
+        for (service, name) in [(&original, "original"), (&local, "local")] {
+            service.update(UpdateSync::Create).unwrap();
+            service
+                .update(UpdateSync::Remote {
+                    remote: Some(SyncRemoteInput::Webdav {
+                        url: format!("https://{name}.example.test/dav/"),
+                        trusted_certificate_pem: None,
+                        username: name.into(),
+                        password: format!("{name}-secret"),
+                    }),
+                })
+                .unwrap();
+        }
+        let text = original.export_sync_qr(PASSWORD).unwrap();
+        let (preview, _) = local.prepare_sync_qr_join(&text, PASSWORD).unwrap();
+        let view = serde_json::to_string(&preview).unwrap();
+        assert!(view.contains("local.example.test"));
+        assert!(!view.contains("original.example.test") && !view.contains("-secret"));
+        let result = local
+            .update(UpdateSync::SwitchGroup {
+                id: preview.id,
+                mode: SyncJoinMode::NewRecords,
+            })
+            .unwrap();
+        assert_eq!(result.group_id, original.status().unwrap().group_id);
+        assert!(
+            matches!(Profile::load(&local.core).unwrap().remote, Some(StoredRemote::Webdav { password, .. }) if password=="local-secret")
         );
     }
 

@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { t } from '../i18n';
 import { Icon } from './Icon';
 
@@ -12,6 +13,7 @@ type RowActions = {
   showPin?: boolean;
   showDelete?: boolean;
   showMore?: boolean;
+  pluginButtons?: ReactNode;
   onCopy: () => void;
   onPin: () => void;
   onDelete: () => void;
@@ -31,6 +33,7 @@ export function ClipRowActions({
   showPin = true,
   showDelete = true,
   showMore = true,
+  pluginButtons,
   onCopy,
   onPin,
   onDelete,
@@ -42,7 +45,12 @@ export function ClipRowActions({
   const canPin = !deleted && showPin;
   const canDelete = showDelete;
   const canMore = showMore;
-  if (!onExclude && !canMore && (singleDisabled || (!canCopy && !canPin && !canDelete))) {
+  if (
+    !onExclude &&
+    !pluginButtons &&
+    !canMore &&
+    (singleDisabled || (!canCopy && !canPin && !canDelete))
+  ) {
     return null;
   }
 
@@ -77,6 +85,7 @@ export function ClipRowActions({
           </svg>
         </button>
       )}
+      {pluginButtons}
       {canCopy && (
         <button
           type="button"

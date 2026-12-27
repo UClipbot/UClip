@@ -56,6 +56,11 @@ pub async fn configure(
             let code = String::from_utf8(bytes).map_err(|_| crate::invalid())?;
             if !is_pairing_code(&code) {
                 let service = SyncService::configure(core.clone(), directory)?;
+                // A CLI join cannot confirm a switch. Never consume a one-use
+                // LAN code for an already paired library.
+                if service.live_status()?.paired {
+                    return Err(AppError::new(ErrorCode::Conflict));
+                }
                 let pairing = service.prepare_join(&code)?;
                 let mode = if from_now {
                     SyncJoinMode::NewRecords
@@ -127,10 +132,16 @@ fn report_remote_progress(
         let completed = previous.and_then(|last| last.remote_last_sync.as_deref())
             != status.remote_last_sync.as_deref();
         let changed = previous.is_none_or(|last| {
-            last.remote_synced_records != Some(records) || last.remote_error.is_some()
+            last.remote_synced_records != Some(records)
+                || last.remote_error.is_some()
+                || last.remote_partial != status.remote_partial
         });
         if completed && (*saw_transfer || changed) {
-            crate::i18n::sync_remote_complete(records);
+            if let Some(partial) = &status.remote_partial {
+                crate::i18n::sync_remote_partial(records, partial);
+            } else {
+                crate::i18n::sync_remote_complete(records);
+            }
         }
     }
     *saw_transfer = false;

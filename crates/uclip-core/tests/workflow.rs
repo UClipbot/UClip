@@ -433,3 +433,57 @@ async fn rich_formats_and_ocr_do_not_consume_sync_capacity() {
     // Only the UTF-8 body and four RGBA bytes are replicated.
     assert_eq!(before, "shared".len() as i64 + 4);
 }
+
+#[tokio::test]
+async fn sequential_paste_checks_the_exact_head_and_restores_in_reverse_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("queue");
+    let core = CoreService::open(path.clone()).await.unwrap();
+    let a = core.create_text("first".into()).await.unwrap();
+    let b = core.create_text("second".into()).await.unwrap();
+    let ids = vec![a.clone(), b.clone()];
+    let rows = core.queue("add".into(), ids.clone()).await.unwrap().queue;
+    let version = |i: usize| ClipVersion {
+        id: rows[i].id.clone(),
+        expected_revision: rows[i].revision.clone(),
+    };
+    assert!(core.step_queue(version(1), false).await.is_err());
+    assert!(core.step_queue(version(0), true).await.is_err());
+    let first = core.step_queue(version(0), false).await.unwrap();
+    assert!(core.step_queue(version(0), true).await.is_err());
+    let second = core.step_queue(version(1), false).await.unwrap();
+    assert!(core.desk().await.unwrap().queue.is_empty());
+    core.step_queue(second.clone(), true).await.unwrap();
+    assert!(core.step_queue(second, true).await.is_err());
+    core.step_queue(first.clone(), true).await.unwrap();
+    let restored = core.desk().await.unwrap().queue;
+    assert_eq!(
+        restored.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+        ids
+    );
+    assert_eq!(restored[0].revision, first.expected_revision);
+    assert!(core.step_queue(version(0), false).await.is_err());
+    core.mark_used(a).await.unwrap();
+    assert!(core.step_queue(first, false).await.is_err());
+    core.shutdown().await.unwrap();
+    let core = CoreService::open(path).await.unwrap();
+    let remaining = core.desk().await.unwrap().queue;
+    assert_eq!(
+        remaining.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+        ids
+    );
+    let used = core
+        .step_queue(
+            ClipVersion {
+                id: remaining[0].id.clone(),
+                expected_revision: remaining[0].revision.clone(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    core.delete_clip(used.id.clone()).await.unwrap();
+    assert!(core.step_queue(used, true).await.is_err());
+    assert_eq!(core.desk().await.unwrap().queue[0].id, b);
+    core.shutdown().await.unwrap();
+}

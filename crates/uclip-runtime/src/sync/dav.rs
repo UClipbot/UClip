@@ -54,12 +54,55 @@ pub(super) fn endpoint(raw: &str) -> Result<Url, AppError> {
     Ok(url)
 }
 
+// Accept exactly one public certificate. Reject extra PEM sections (especially keys)
+// before the configuration is persisted or shown in sync status.
+pub(super) fn trusted_certificate(pem: &str) -> Result<reqwest::Certificate, AppError> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    let invalid_cert = || AppError::new(ErrorCode::SyncCertificate);
+    let text = pem.trim();
+    if pem.len() > 8192
+        || !text.starts_with("-----BEGIN CERTIFICATE-----")
+        || !text.ends_with("-----END CERTIFICATE-----")
+        || text.matches("-----").count() != 4
+    {
+        return Err(invalid_cert());
+    }
+    let der = CertificateDer::from_pem_slice(text.as_bytes()).map_err(|_| invalid_cert())?;
+    // reqwest defers parsing until client construction. Check the DER before saving.
+    rustls::RootCertStore::empty()
+        .add(der.clone())
+        .map_err(|_| invalid_cert())?;
+    reqwest::Certificate::from_der(der.as_ref()).map_err(|_| invalid_cert())
+}
+
+fn request_error(error: reqwest::Error) -> AppError {
+    use std::error::Error;
+    let mut cause = error.source();
+    while let Some(err) = cause {
+        if matches!(
+            err.downcast_ref::<rustls::Error>(),
+            Some(rustls::Error::InvalidCertificate(_))
+        ) {
+            return AppError::new(ErrorCode::SyncCertificate);
+        }
+        cause = match err
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+        {
+            Some(inner) => Some(inner),
+            None => err.source(),
+        };
+    }
+    unavailable()
+}
+
 impl Dav {
     pub fn connect(
         raw: &str,
         username: &str,
         password: &str,
         namespace: &str,
+        trusted_certificate_pem: Option<&str>,
     ) -> Result<Self, AppError> {
         let mut root = endpoint(raw)?;
         root.path_segments_mut()
@@ -67,12 +110,17 @@ impl Dav {
             .pop_if_empty()
             .push(namespace)
             .push("");
-        let client = Client::builder()
+        let mut builder = Client::builder()
+            .use_rustls_tls()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(45))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| unavailable())?;
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(pem) = trusted_certificate_pem {
+            builder = builder
+                .tls_built_in_root_certs(false)
+                .add_root_certificate(trusted_certificate(pem)?);
+        }
+        let client = builder.build().map_err(|_| unavailable())?;
         let bulk = bulk::Nextcloud::from_root(&root, username);
         let this = Self {
             client,
@@ -113,7 +161,7 @@ impl Dav {
         let response = self
             .request("GET", self.object(area, name)?)?
             .send()
-            .map_err(|_| unavailable())?;
+            .map_err(request_error)?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -124,10 +172,7 @@ impl Dav {
     }
 
     fn directory(&self, url: Url) -> Result<(), AppError> {
-        let response = self
-            .request("MKCOL", url)?
-            .send()
-            .map_err(|_| unavailable())?;
+        let response = self.request("MKCOL", url)?.send().map_err(request_error)?;
         if response.status().is_success() || response.status() == StatusCode::METHOD_NOT_ALLOWED {
             return Ok(());
         }
@@ -146,7 +191,7 @@ impl Dav {
             .header("Destination", destination.as_str())
             .header("Overwrite", "F")
             .send()
-            .map_err(|_| unavailable())?;
+            .map_err(request_error)?;
         Ok(response.status())
     }
 
@@ -158,7 +203,7 @@ impl Dav {
                 .request("PUT", temporary.clone())?
                 .body(data)
                 .send()
-                .map_err(|_| unavailable())?;
+                .map_err(request_error)?;
             if !response.status().is_success() {
                 return Err(status_error(response.status()));
             }
@@ -472,7 +517,7 @@ impl ArchiveStore for Dav {
                 r#"<d:propfind xmlns:d="DAV:"><d:prop>{properties}</d:prop></d:propfind>"#
             ))
             .send()
-            .map_err(|_| unavailable())?;
+            .map_err(request_error)?;
         if response.status() != StatusCode::MULTI_STATUS {
             return Err(status_error(response.status()));
         }
@@ -489,7 +534,7 @@ impl ArchiveStore for Dav {
         let response = self
             .request("HEAD", self.object(Area::Objects, name)?)?
             .send()
-            .map_err(|_| unavailable())?;
+            .map_err(request_error)?;
         match response.status() {
             StatusCode::OK => {
                 let headers = response.headers();
@@ -590,7 +635,7 @@ impl ArchiveStore for Dav {
             .header("Content-Type", "application/xml; charset=utf-8")
             .body(r#"<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/></d:prop></d:propfind>"#)
             .send()
-            .map_err(|_| unavailable())?;
+            .map_err(request_error)?;
         match response.status() {
             StatusCode::NOT_FOUND => return Ok(()),
             StatusCode::MULTI_STATUS => {}
@@ -600,7 +645,7 @@ impl ArchiveStore for Dav {
         if let Some(etag) = file_etag_for_delete(&read_response(response, 64 * 1024)?)? {
             delete = delete.header("If-Match", etag);
         }
-        match delete.send().map_err(|_| unavailable())?.status() {
+        match delete.send().map_err(request_error)?.status() {
             StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(()),
             StatusCode::PRECONDITION_FAILED => Err(AppError::new(ErrorCode::Conflict)),
             status => Err(status_error(status)),

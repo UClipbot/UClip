@@ -9,8 +9,8 @@ use tokio::process::{Child, Command};
 
 // CLI launchers (notably npm) can have long-lived children. Cancellation drops
 // the request future, so teardown must not rely on a subsequent await.
-pub(super) struct Process {
-    pub(super) child: Child,
+pub(in crate::ai) struct Process {
+    pub(in crate::ai) child: Child,
     #[cfg(windows)]
     _job: std::os::windows::io::OwnedHandle,
 }
@@ -233,7 +233,7 @@ pub(super) fn spawn(
     start(cmd)
 }
 
-fn start(mut cmd: Command) -> Result<Process, AiError> {
+pub(in crate::ai) fn start(mut cmd: Command) -> Result<Process, AiError> {
     let child = cmd.spawn().map_err(|err| match err.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => AiError::CliNotFound,
         _ => AiError::CliFailed,

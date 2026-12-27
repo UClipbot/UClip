@@ -5,6 +5,7 @@ import {
   Suspense,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -13,6 +14,7 @@ import {
 } from 'react';
 import { PanelResizer } from './components/PanelResizer';
 import { AiPanelResizer } from './components/AiPanelResizer';
+import { AI_PANEL_NARROW_MIN_WIDTH, LEFT_PANEL_NARROW_MIN_WIDTH } from './platform/aiPanelWidth';
 import {
   collectionSidebarWidthBounds,
   resolveCollectionSidebarWidth,
@@ -112,13 +114,14 @@ import { WindowTitlebar } from './components/WindowTitlebar';
 import { useWindowFrame, windowFrame } from './platform/windowFrame';
 import {
   clipMenuActionsVisibility,
+  inlinePluginActionsForClip,
   inlineRowActions,
   menuPluginActionsForClip,
   useHistoryDisplay,
 } from './platform/historyDisplay';
 import { useRowMetadata } from './platform/useRowMetadata';
 import { HistoryDisplaySettings } from './components/HistoryDisplaySettings';
-import { HoverPluginButtons } from './components/HoverPluginButtons';
+import { RowPluginButtons } from './components/RowPluginButtons';
 import { Highlighted } from './components/Highlighted';
 import { HistoryViewport } from './components/HistoryViewport';
 import { useHistoryTools } from './platform/historyTools';
@@ -224,10 +227,10 @@ export function App({
   const [historyRegex, setRegex] = useState(false);
   const [oldest, setOldest] = useState(false);
   const [grid, setGrid] = useState(false);
-  const [isNarrow, setIsNarrow] = useState(() => matchMedia('(max-width: 880px)').matches);
-  const [compactInspector, setCompactInspector] = useState(
-    () => matchMedia('(max-width: 479px)').matches,
-  );
+  const workspaceRef = useRef<HTMLElement>(null);
+  const sidebarRef = useRef<HTMLElement>(null);
+  const [sidebarWidth, setSidebarWidth] = useState(0);
+  const [compactInspector, setCompactInspector] = useState(false);
   const [collectionsOpen, setCollectionsOpen] = useState(false);
   const [collectionWidth, setCollectionWidth] = useState<number | null>(null);
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
@@ -338,22 +341,6 @@ export function App({
   aiTabActiveRef.current = aiTabActive;
   const detailTabActive = rightPanelOpen && rightTab === 'detail';
   useEffect(() => {
-    const media = matchMedia('(max-width: 880px)');
-    const compact = matchMedia('(max-width: 479px)');
-    const update = () => {
-      setCompactInspector(compact.matches);
-      setIsNarrow(media.matches);
-      if (media.matches && rightPanelOpenRef.current) setCollectionsOpen(false);
-    };
-    update();
-    media.addEventListener('change', update);
-    compact.addEventListener('change', update);
-    return () => {
-      media.removeEventListener('change', update);
-      compact.removeEventListener('change', update);
-    };
-  }, []);
-  useEffect(() => {
     if (!appearance.native || settingsWindow) return;
     void aiClient.setPanelOpen(rightPanelOpen).catch(() => {});
   }, [rightPanelOpen, appearance.native, settingsWindow]);
@@ -383,7 +370,7 @@ export function App({
   const pluginsState = usePlugins(
     appearance.native && (!settingsWindow || settingsPage === 'appearance'),
   );
-  const hoverPlugins = useMemo(
+  const rowPlugins = useMemo(
     () =>
       rowPreferences.display.hoverPlugins.flatMap((id) => {
         const plugin = pluginsState.plugins.find((plugin) => plugin.manifest.id === id);
@@ -394,6 +381,7 @@ export function App({
   const tools = useHistoryTools(
     appearance.native && !settingsWindow,
     os === 'windows',
+    os === 'macos',
     query,
     regex,
     (q, r) => {
@@ -916,9 +904,26 @@ export function App({
         }
       : previewCandidate;
   const sidebarVisible = !settingsWindow && collectionsOpen;
-  // The minimum desktop window expands from 480 to 840 px. Keep the list usable
-  // beside either tab, even when the expanded window is below the sidebar breakpoint.
-  const narrowOverlayOpen = (isNarrow && sidebarVisible) || (rightPanelOpen && compactInspector);
+  // Only the inspector adapts to the space left by the docked sidebar.
+  useLayoutEffect(() => {
+    const workspace = workspaceRef.current;
+    if (!workspace || !rightPanelOpen) return;
+    const sidebar = sidebarRef.current;
+    const measure = () => {
+      const width = sidebar?.offsetWidth ?? 0;
+      setSidebarWidth(width);
+      setCompactInspector(
+        window.innerWidth < 480 ||
+          workspace.clientWidth - width < LEFT_PANEL_NARROW_MIN_WIDTH + AI_PANEL_NARROW_MIN_WIDTH,
+      );
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(workspace);
+    if (sidebar) observer.observe(sidebar);
+    return () => observer.disconnect();
+  }, [rightPanelOpen, sidebarVisible]);
+  const narrowOverlayOpen = rightPanelOpen && compactInspector;
   const collectionCounts = useCollectionCounts(
     appearance.native && sidebarVisible && live.collections.length > 0,
     live.status?.historyRevision,
@@ -982,8 +987,8 @@ export function App({
   const menuFromRow = menu?.source !== 'detail';
   const menuClipPluginActions =
     appearance.native && selectedClips.length <= 1
-      ? menuPluginActionsForClip(pluginsState.plugins, hoverPlugins, menuClip, {
-          deduplicateHover: menuFromRow && ready && !batchBusy,
+      ? menuPluginActionsForClip(pluginsState.plugins, rowPlugins, menuClip, {
+          deduplicateInline: menuFromRow && ready && !batchBusy,
         })
       : [];
   const menuActionsVisibility = menuClip
@@ -1217,14 +1222,11 @@ export function App({
   function toggleLeftSidebar() {
     clearViPrefix();
     clearPendingTarget();
-    const next = !collectionsOpen;
-    if (next && isNarrow && rightPanelOpenRef.current) closeRightPanel();
-    setCollectionsOpen(next);
+    setCollectionsOpen((current) => !current);
   }
   function openPreview(clip: Clip) {
     if (!ready || batchLock.current) return;
     setSelectedId(clip.id);
-    if (isNarrow) setCollectionsOpen(false);
     setDetailSearch(aiSearch);
     setRightTab('detail');
     setRightPanelOpen(true);
@@ -1245,7 +1247,7 @@ export function App({
       return;
     }
     setRightPanelOpen(false);
-    if (isNarrow || hadDetailFocus || preview?.focusPanel) {
+    if (compactInspector || hadDetailFocus || preview?.focusPanel) {
       requestAnimationFrame(() => {
         (previous?.getClientRects().length ? previous : list.current)?.focus({
           preventScroll: true,
@@ -1267,7 +1269,6 @@ export function App({
       closeRightPanel();
       return;
     }
-    if (isNarrow) setCollectionsOpen(false);
     setRightTab('detail');
     setRightPanelOpen(true);
     if (selected) {
@@ -1279,7 +1280,6 @@ export function App({
     clearPendingTarget();
     if (tab === 'ai') {
       if (!aiSettings?.enabled) return;
-      if (isNarrow) setCollectionsOpen(false);
       setMenu(null);
       setDetailSearch(undefined);
       setRightTab('ai');
@@ -2073,9 +2073,8 @@ export function App({
     }
     clearViPrefix();
     clearPendingTarget();
-    if (isNarrow && !searchVisible) {
-      setCollectionsOpen(false);
-      if (rightPanelOpenRef.current) closeRightPanel();
+    if (narrowOverlayOpen && !searchVisible) {
+      closeRightPanel();
     }
     if (searchVisible) {
       explicitSearchFocusRef.current = false;
@@ -2112,7 +2111,7 @@ export function App({
       settingsWindow ||
       modalRef.current ||
       menuRef.current ||
-      (isNarrow && (rightPanelOpenRef.current || collectionsOpen)) ||
+      narrowOverlayOpen ||
       (aiOpenRef.current && rightTabRef.current === 'ai' && !explicitSearchFocusRef.current)
     )
       return;
@@ -2153,9 +2152,8 @@ export function App({
     clearFilters();
     setDetailSearch(undefined);
     setAiPreview(null);
-    setCollectionsOpen(false);
     clearSelection();
-    if (request.intent === 'actions' && isNarrow && rightPanelOpenRef.current) closeRightPanel();
+    if (request.intent === 'actions' && narrowOverlayOpen) closeRightPanel();
     setPendingQuick(request);
   });
   // A slot's order can differ from the main list, particularly after searching.
@@ -2536,10 +2534,7 @@ export function App({
         } else if (aiTabActive && (inAiPanel || aiTrashActive)) {
           event.preventDefault();
           closeAi();
-        } else if (isNarrow && sidebarVisible) {
-          event.preventDefault();
-          setCollectionsOpen(false);
-        } else if (isNarrow && rightPanelOpenRef.current) {
+        } else if (narrowOverlayOpen) {
           event.preventDefault();
           closeRightPanel();
         } else if (
@@ -3330,24 +3325,16 @@ export function App({
           </div>
         )}
         <main
+          ref={workspaceRef}
           className={`content-workspace ${sidebarVisible ? 'workspace-with-collections' : ''} ${aiVisible ? 'workspace-with-ai' : ''} ${rightPanelOpen ? 'workspace-with-right' : ''}`}
           data-left={sidebarVisible ? 'open' : 'closed'}
           data-right={rightPanelOpen ? 'open' : 'closed'}
           data-right-tab={rightTab}
           data-overlay={narrowOverlayOpen || undefined}
         >
-          {narrowOverlayOpen && (
-            <div
-              className="uc-panel-scrim"
-              aria-hidden="true"
-              onClick={() => {
-                setCollectionsOpen(false);
-                if (rightPanelOpen) closeRightPanel();
-              }}
-            />
-          )}
           {sidebarVisible && (
             <nav
+              ref={sidebarRef}
               id="collection-sidebar"
               aria-label={t('collections_sidebar')}
               className="collection-sidebar"
@@ -3371,10 +3358,7 @@ export function App({
                     className="collection-sidebar-link"
                     type="button"
                     aria-current={view === viewId ? 'page' : undefined}
-                    onClick={() => {
-                      setView(viewId);
-                      if (isNarrow) setCollectionsOpen(false);
-                    }}
+                    onClick={() => setView(viewId)}
                   >
                     <Icon
                       name={viewId === 'all' ? 'history' : viewId === 'trash' ? 'trash' : 'pin'}
@@ -3393,10 +3377,7 @@ export function App({
                     type="button"
                     className={`uc-type-chip is-full ${type === 'all' ? 'is-active' : ''}`}
                     aria-pressed={type === 'all'}
-                    onClick={() => {
-                      setType('all');
-                      if (isNarrow) setCollectionsOpen(false);
-                    }}
+                    onClick={() => setType('all')}
                   >
                     <span>{t('all_types')}</span>
                   </button>
@@ -3407,10 +3388,7 @@ export function App({
                       className={`uc-type-chip ${type === key ? 'is-active' : ''}`}
                       disabled={appearance.native && key === 'link'}
                       aria-pressed={type === key}
-                      onClick={() => {
-                        setType(key);
-                        if (isNarrow) setCollectionsOpen(false);
-                      }}
+                      onClick={() => setType(key)}
                     >
                       <Icon name={key} size={13} />
                       <span>{t(label)}</span>
@@ -3446,10 +3424,7 @@ export function App({
                               type="button"
                               aria-current={view === value ? 'page' : undefined}
                               title={collection.name}
-                              onClick={() => {
-                                setView(value as AppView);
-                                if (isNarrow) setCollectionsOpen(false);
-                              }}
+                              onClick={() => setView(value as AppView)}
                             >
                               <Icon name="folder" size={14} />
                               <span className="collection-sidebar-name">{collection.name}</span>
@@ -3489,10 +3464,7 @@ export function App({
                               type="button"
                               aria-current={view === key ? 'page' : undefined}
                               title={t(label)}
-                              onClick={() => {
-                                setView(key);
-                                if (isNarrow) setCollectionsOpen(false);
-                              }}
+                              onClick={() => setView(key)}
                             >
                               <Icon name="folder" size={14} />
                               <span className="collection-sidebar-name">{t(label)}</span>
@@ -3504,7 +3476,7 @@ export function App({
               </div>
             </nav>
           )}
-          {sidebarVisible && !isNarrow && (
+          {sidebarVisible && (
             <PanelResizer
               panel="collection-sidebar"
               side="left"
@@ -3612,7 +3584,12 @@ export function App({
                   deleted: clip.deleted,
                   multi: selectedClips.length > 1,
                 });
-                const actionCount = rowActionVisibility.count + Number(canExclude);
+                const rowPluginActions =
+                  selectedClips.length <= 1 && rowPlugins.length
+                    ? inlinePluginActionsForClip(rowPlugins, clip)
+                    : [];
+                const actionCount =
+                  rowActionVisibility.count + Number(canExclude) + rowPluginActions.length;
                 return (
                   <article
                     key={clip.id}
@@ -3843,21 +3820,20 @@ export function App({
                         )}
                       </span>
                     </button>
-                    {ready &&
-                      !menu &&
-                      !batchBusy &&
-                      selectedClips.length <= 1 &&
-                      hoverPlugins.length > 0 && (
-                        <HoverPluginButtons
-                          clip={clip}
-                          plugins={hoverPlugins}
-                          locale={appearance.locale}
-                          run={runItemPlugin}
-                        />
-                      )}
                     <ClipRowActions
                       onExclude={canExclude ? () => excludeFromResults(clip) : undefined}
                       excludeCount={selectedIds.has(clip.id) ? selectedClips.length : 1}
+                      pluginButtons={
+                        rowPluginActions.length ? (
+                          <RowPluginButtons
+                            clip={clip}
+                            actions={rowPluginActions}
+                            locale={appearance.locale}
+                            run={runItemPlugin}
+                            disabled={!ready || batchBusy || live.mutating}
+                          />
+                        ) : null
+                      }
                       pinned={clip.pinned}
                       deleted={clip.deleted}
                       expanded={menu?.clipId === clip.id}
@@ -3944,15 +3920,7 @@ export function App({
               </div>
             )}
           </section>
-          {rightPanelOpen && !narrowOverlayOpen && (
-            <AiPanelResizer
-              reservedWidth={
-                sidebarVisible
-                  ? resolveCollectionSidebarWidth(collectionWidth, window.innerWidth)
-                  : 0
-              }
-            />
-          )}
+          {rightPanelOpen && !narrowOverlayOpen && <AiPanelResizer reservedWidth={sidebarWidth} />}
           {rightPanelOpen && (
             <div className="right-inspector-topbar" id="right-inspector-panel">
               <div
@@ -4491,6 +4459,7 @@ export function App({
                   <button
                     role="menuitem"
                     data-testid="paste-queue"
+                    title={tools.queue.length > 0 ? t('ht_queue_open_hint') : undefined}
                     onClick={() => {
                       setMenu(null);
                       tools.open('queue');
@@ -4726,7 +4695,9 @@ export function App({
       )}
       {modal === 'edit' && editingClip && (
         <ClipEditor
+          key={editingClip.id}
           clip={editingClip}
+          viMode={viMode}
           load={live.editableContent}
           save={live.editClip}
           onClose={closeModal}

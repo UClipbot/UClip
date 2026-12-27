@@ -1,3 +1,12 @@
+if [[ -o interactive ]]; then
+  if (( ! $+functions[compdef] )); then
+    autoload -Uz compinit && compinit -i -D
+  fi
+  if (( $+functions[compdef] )); then
+    source <(command uclip completion zsh)
+  fi
+fi
+
 uclip() {
   builtin emulate -L zsh
   builtin setopt no_xtrace no_verbose
@@ -19,7 +28,7 @@ uclip() {
     done
 
     # The final dot keeps command substitution from stripping trailing newlines.
-    value=$(command uclip "$1" --print-text "${@:2}" && builtin printf '.') || return $?
+    value=$(UCLIP_SHELL_PROMPT=1 command uclip "$@" && builtin printf '.') || return $?
     value=${value%.}
     [[ -n "$value" ]] || return 0
     builtin print -rz -- "$value"

@@ -14,7 +14,9 @@ window.add(view)
 clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
 
 def paste(_view, event):
-    if event.keyval not in (Gdk.KEY_v, Gdk.KEY_V) or not event.state & Gdk.ModifierType.CONTROL_MASK:
+    ctrl_v = event.keyval in (Gdk.KEY_v, Gdk.KEY_V) and event.state & Gdk.ModifierType.CONTROL_MASK
+    shift_insert = event.keyval == Gdk.KEY_Insert and event.state & Gdk.ModifierType.SHIFT_MASK
+    if not (ctrl_v or shift_insert):
         return False
     ok, targets = clipboard.wait_for_targets()
     names = [target.name() for target in targets] if ok else []

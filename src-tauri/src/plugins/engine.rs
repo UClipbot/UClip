@@ -19,8 +19,6 @@ const MAX_MEMORY_PAGES: u64 = (MAX_MEMORY_BYTES / WASM_PAGE_BYTES) as u64;
 const MAX_TABLE_ELEMENTS: usize = 16_384;
 const MAX_RECURSION_DEPTH: usize = 512;
 const MAX_STACK_HEIGHT: usize = 1024 * 1024;
-// Sized so `rqrr` reliably decodes 1000x800 (and up to 1280x1280) grayscale images
-// while deterministically halting infinite loops.
 const FUEL_BUDGET: u64 = 1_000_000_000;
 
 const MAX_INPUT_TEXT_BYTES: usize = 64 * 1024;
@@ -38,6 +36,13 @@ const ERR_INVALID_INPUT: i64 = -1;
 const ERR_LIMIT_EXCEEDED: i64 = -2;
 const ERR_QR_NOT_FOUND: i64 = -3;
 const ERR_MULTIPLE_QR_CODES: i64 = -4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum V1Profile {
+    Standard,
+    QrEncoder,
+    QrScanner,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum ExecutionOutput {
@@ -69,7 +74,27 @@ pub(super) fn run(
     input: ClipPayload,
     output: OutputKind,
 ) -> Result<ClipPayload, PluginError> {
-    run_with_fuel(wasm, action, input, output, FUEL_BUDGET)
+    run_v1(wasm, action, input, output, V1Profile::Standard)
+}
+
+pub(super) fn run_v1(
+    wasm: &[u8],
+    action: usize,
+    input: ClipPayload,
+    output: OutputKind,
+    profile: V1Profile,
+) -> Result<ClipPayload, PluginError> {
+    // Version 40 takes ~1.32B to encode. Detecting two dense symbols on a
+    // 1280² canvas takes ~2.58B before the scanner can report Multiple.
+    let budget = match profile {
+        V1Profile::Standard => FUEL_BUDGET,
+        V1Profile::QrEncoder => 1_600_000_000,
+        V1Profile::QrScanner => 3_000_000_000,
+    };
+    let prepared = prepare_input(input, profile)?;
+    execute_wasm(wasm, action, &prepared, budget, |memory, raw| {
+        decode_output(memory, raw, output)
+    })
 }
 
 pub(super) fn run_v2(
@@ -98,19 +123,6 @@ pub(super) fn run_v2(
         }
     }
     Ok(result)
-}
-
-fn run_with_fuel(
-    wasm: &[u8],
-    action: usize,
-    input: ClipPayload,
-    output: OutputKind,
-    budget: u64,
-) -> Result<ClipPayload, PluginError> {
-    let prepared = prepare_input(input)?;
-    execute_wasm(wasm, action, &prepared, budget, |memory, raw| {
-        decode_output(memory, raw, output)
-    })
 }
 
 fn execute_wasm<T>(
@@ -244,7 +256,7 @@ fn compile_and_check(wasm: &[u8]) -> Result<(Engine, Module), PluginError> {
     Ok((engine, module))
 }
 
-fn prepare_input(input: ClipPayload) -> Result<PreparedInput, PluginError> {
+fn prepare_input(input: ClipPayload, profile: V1Profile) -> Result<PreparedInput, PluginError> {
     match input {
         ClipPayload::Text(text) => prepare_text(text, MAX_INPUT_TEXT_BYTES),
         ClipPayload::Image {
@@ -253,7 +265,7 @@ fn prepare_input(input: ClipPayload) -> Result<PreparedInput, PluginError> {
             rgba,
         } => {
             validate_dimensions(width, height, &rgba)?;
-            prepare_image_input(width, height, &rgba)
+            prepare_image_input(width, height, &rgba, profile)
         }
         ClipPayload::Files(_) => Err(PluginError::Invalid),
     }
@@ -284,7 +296,38 @@ fn validate_dimensions(width: u32, height: u32, rgba: &[u8]) -> Result<(), Plugi
     Ok(())
 }
 
-fn prepare_image_input(width: u32, height: u32, rgba: &[u8]) -> Result<PreparedInput, PluginError> {
+// A screen-sized image can lose entire QR modules at the v1 input resolution.
+// Locate a single grid before resizing and let the Wasm scanner decode it.
+// Keep the whole frame when the detection is ambiguous or the grid is too large.
+fn qr_region(image: &GrayImage) -> Option<GrayImage> {
+    // Match the scanner's per-axis limit before allocating detector row buffers.
+    if image.width().max(image.height()) > 16_384 || image.width().min(image.height()) < 21 {
+        return None;
+    }
+    let mut prepared = rqrr::PreparedImage::prepare(image.clone());
+    let grids = prepared.detect_grids();
+    let [grid] = grids.as_slice() else {
+        return None;
+    };
+    let span = |points: [i32; 4], edge: u32| {
+        let min = (*points.iter().min()?).clamp(0, edge as i32) as u32;
+        let max = (*points.iter().max()?).clamp(0, edge as i32) as u32;
+        // Include the quiet zone and tolerate small corner estimation errors.
+        let start = min.saturating_sub(32);
+        let len = (max + 32).min(edge) - start;
+        (min < max && len <= MAX_INPUT_IMAGE_EDGE).then_some((start, len))
+    };
+    let (x, w) = span(grid.bounds.map(|p| p.x), image.width())?;
+    let (y, h) = span(grid.bounds.map(|p| p.y), image.height())?;
+    Some(image::imageops::crop_imm(image, x, y, w, h).to_image())
+}
+
+fn prepare_image_input(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    profile: V1Profile,
+) -> Result<PreparedInput, PluginError> {
     let pixel_count =
         usize::try_from(u64::from(width) * u64::from(height)).map_err(|_| PluginError::Limit)?;
     let mut gray = Vec::new();
@@ -303,10 +346,16 @@ fn prepare_image_input(width: u32, height: u32, rgba: &[u8]) -> Result<PreparedI
     }
 
     let (out_w, out_h, bytes) = if width > MAX_INPUT_IMAGE_EDGE || height > MAX_INPUT_IMAGE_EDGE {
-        let (new_w, new_h) = scaled_dimensions(width, height, MAX_INPUT_IMAGE_EDGE);
         let image = GrayImage::from_raw(width, height, gray).ok_or(PluginError::Invalid)?;
-        let resized = resize(&image, new_w, new_h, FilterType::Triangle);
-        (new_w, new_h, resized.into_raw())
+        let region = match profile {
+            V1Profile::QrScanner => qr_region(&image),
+            _ => None,
+        };
+        let scaled = region.unwrap_or_else(|| {
+            let (w, h) = scaled_dimensions(width, height, MAX_INPUT_IMAGE_EDGE);
+            resize(&image, w, h, FilterType::Triangle)
+        });
+        (scaled.width(), scaled.height(), scaled.into_raw())
     } else {
         (width, height, gray)
     };
@@ -990,7 +1039,7 @@ mod tests {
             255, 255, 255, 255, // opaque white -> 255
             0, 0, 0, 128, // ~50% black over white -> 127
         ];
-        let prepared = prepare_image_input(2, 2, &rgba);
+        let prepared = prepare_image_input(2, 2, &rgba, V1Profile::Standard);
         let Ok(prepared) = prepared else {
             panic!("expected valid 2x2 image");
         };
@@ -1007,6 +1056,27 @@ mod tests {
             (640, 1280)
         );
         assert_eq!(scaled_dimensions(4000, 1, MAX_INPUT_IMAGE_EDGE), (1280, 1));
+    }
+
+    #[test]
+    fn qr_region_preserves_dense_modules_at_the_screen_edge_and_skips_multiple_grids() {
+        let text = "x".repeat(2900);
+        let code = qrcode::QrCode::with_error_correction_level(&text, qrcode::EcLevel::L)
+            .unwrap()
+            .render::<image::Luma<u8>>()
+            .module_dimensions(3, 3)
+            .build();
+        let mut screen = GrayImage::from_pixel(1920, 1080, image::Luma([255]));
+        let x = screen.width() - code.width();
+        let y = screen.height() - code.height();
+        image::imageops::replace(&mut screen, &code, x.into(), y.into());
+        let region = qr_region(&screen).unwrap();
+        assert!(region.width().max(region.height()) <= MAX_INPUT_IMAGE_EDGE);
+        let mut prepared = rqrr::PreparedImage::prepare(region);
+        assert_eq!(prepared.detect_grids()[0].decode().unwrap().1, text);
+
+        image::imageops::replace(&mut screen, &code, 0, 0);
+        assert!(qr_region(&screen).is_none());
     }
 
     #[test]
@@ -1076,12 +1146,12 @@ mod tests {
         let loop_wasm =
             ModuleSpec::minimal(&[0x03, 0x40, 0x0c, 0x00, 0x0b, 0x42, 0x00, 0x0b]).build();
         assert!(matches!(
-            run_with_fuel(
+            execute_wasm(
                 &loop_wasm,
                 0,
-                ClipPayload::Text("x".into()),
-                OutputKind::Text,
-                10_000
+                &prepare_text("x".into(), 1).unwrap(),
+                10_000,
+                |_, _| Ok(())
             ),
             Err(PluginError::Limit)
         ));

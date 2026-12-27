@@ -1,8 +1,21 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from 'react';
 import type { ClipVersion, EditableContent, EditClip } from '../generated/contracts';
 import { t } from '../i18n';
 import { safeError } from '../platform/client';
+import { useEditorKeyboard } from '../platform/useEditorKeyboard';
 import { Modal } from './Modal';
+import type { ViControls, ViDraft } from './ViTextEditor';
+
+const ViTextEditor = lazy(() => import('./ViTextEditor'));
 
 type Draft = { original: EditableContent; entries: EditableContent[]; cursor: number };
 
@@ -17,25 +30,33 @@ function equal(left: EditableContent, right: EditableContent) {
 
 export function ClipEditor({
   clip,
+  viMode,
   load,
   save,
   onClose,
   onSaved,
 }: {
   clip: ClipVersion;
+  viMode: boolean;
   load: (clip: ClipVersion) => Promise<EditableContent>;
   save: (request: EditClip) => Promise<void>;
   onClose: () => void;
   onSaved: () => void;
 }) {
   const [draft, setDraft] = useState<Draft | null>(null);
+  // A settings change must not replace an open editor and lose its unsaved draft.
+  const [useVi] = useState(viMode);
+  const vi = useRef<ViControls | null>(null);
+  const [viDraft, setViDraft] = useState<ViDraft>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const committing = useRef(false);
+  useLayoutEffect(() => {
+    if (error && !saving) vi.current?.focus();
+  }, [error, saving]);
   const loader = useRef(load);
   loader.current = load;
-  const firstField = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     let active = true;
     void loader
@@ -52,13 +73,20 @@ export function ClipEditor({
   }, [clip.id, clip.expectedRevision]);
 
   const content = draft?.entries[draft.cursor];
-  const loaded = !!content;
-  useEffect(() => {
-    if (loaded) firstField.current?.focus();
-  }, [loaded]);
-  const dirty = draft && content && !equal(content, draft.original);
-  const valid =
-    content?.kind === 'text' ? !!content.value : content?.value.every((path) => path.length > 0);
+  const viText = useVi && content?.kind === 'text';
+  const { form, insertMode, onKeyDownCapture, resetMotion } = useEditorKeyboard(
+    clip.id,
+    useVi,
+    viText ? undefined : content,
+    change,
+    step,
+  );
+  const dirty = viText ? viDraft?.dirty : draft && content && !equal(content, draft.original);
+  const valid = viText
+    ? viDraft?.valid
+    : content?.kind === 'text'
+      ? !!content.value
+      : content?.value.every((path) => path.length > 0);
 
   function change(next: EditableContent) {
     setConfirmDiscard(false);
@@ -73,6 +101,11 @@ export function ClipEditor({
   }
   function step(delta: number) {
     setConfirmDiscard(false);
+    if (viText) {
+      if (delta < 0) vi.current?.undo();
+      else vi.current?.redo();
+      return;
+    }
     setDraft(
       (current) =>
         current && {
@@ -83,6 +116,8 @@ export function ClipEditor({
   }
   function handleUndo(event: KeyboardEvent<HTMLFormElement>) {
     if (
+      event.defaultPrevented ||
+      (viText && event.target instanceof HTMLInputElement) ||
       committing.current ||
       event.nativeEvent.isComposing ||
       event.keyCode === 229 ||
@@ -101,12 +136,20 @@ export function ClipEditor({
   }
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!content || !dirty || !valid || committing.current) return;
+    if (!content || committing.current) return;
+    if (viText && !dirty) {
+      onClose();
+      return;
+    }
+    if (!dirty || !valid || (viText && !vi.current)) return;
     committing.current = true;
     setSaving(true);
     setError('');
     try {
-      await save({ clip, content });
+      const edited: EditableContent = viText
+        ? { kind: 'text', value: vi.current!.read() }
+        : content;
+      await save({ clip, content: edited });
       onSaved();
     } catch (failure) {
       setError(safeError(failure).message);
@@ -117,12 +160,50 @@ export function ClipEditor({
   }
   return (
     <Modal title={t('edit_record')} onClose={close} wide>
-      <form className="new-form clip-editor" onSubmit={submit} onKeyDown={handleUndo}>
-        {content?.kind === 'text' && (
+      <form
+        ref={form}
+        className="new-form clip-editor"
+        onSubmit={submit}
+        onKeyDown={handleUndo}
+        onKeyDownCapture={onKeyDownCapture}
+        onPointerDown={resetMotion}
+      >
+        {content?.kind === 'files' && useVi && (
+          <div
+            className="clip-editor-vi-bar"
+            data-testid="editor-vi-mode"
+            data-mode={insertMode ? 'insert' : 'normal'}
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            <span className="clip-editor-vi-badge">
+              {t(insertMode ? 'editor_vi_insert' : 'editor_vi_normal')}
+            </span>
+            <span className="clip-editor-vi-hint">
+              {t(insertMode ? 'editor_vi_insert_hint' : 'editor_vi_normal_hint')}
+            </span>
+          </div>
+        )}
+        {viText && (
+          <Suspense fallback={<p role="status">{t('loading_full_content')}</p>}>
+            <ViTextEditor
+              id={clip.id}
+              initial={content.value}
+              saving={saving}
+              controls={vi}
+              onChange={(next) => {
+                setConfirmDiscard(false);
+                setViDraft(next);
+              }}
+              onClose={close}
+            />
+          </Suspense>
+        )}
+        {content?.kind === 'text' && !viText && (
           <label>
             {t('record_text')}
             <textarea
-              ref={firstField}
               rows={8}
               value={content.value}
               readOnly={saving}
@@ -139,7 +220,6 @@ export function ClipEditor({
                   <label>
                     {t('file_path_number', { 0: index + 1 })}
                     <textarea
-                      ref={index === 0 ? firstField : undefined}
                       rows={1}
                       value={path}
                       readOnly={saving}
@@ -188,7 +268,10 @@ export function ClipEditor({
             <button
               type="button"
               className="secondary-button"
-              onClick={() => setConfirmDiscard(false)}
+              onClick={() => {
+                setConfirmDiscard(false);
+                vi.current?.focus();
+              }}
             >
               {t('keep_editing')}
             </button>
@@ -203,7 +286,7 @@ export function ClipEditor({
               <button
                 type="button"
                 className="text-button"
-                disabled={saving || draft.cursor === 0}
+                disabled={saving || (viText ? !viDraft?.canUndo : draft.cursor === 0)}
                 onClick={() => step(-1)}
               >
                 {t('undo')}
@@ -211,7 +294,9 @@ export function ClipEditor({
               <button
                 type="button"
                 className="text-button"
-                disabled={saving || draft.cursor === draft.entries.length - 1}
+                disabled={
+                  saving || (viText ? !viDraft?.canRedo : draft.cursor === draft.entries.length - 1)
+                }
                 onClick={() => step(1)}
               >
                 {t('redo_edit')}
@@ -220,7 +305,7 @@ export function ClipEditor({
                 type="button"
                 className="text-button"
                 disabled={saving || !dirty}
-                onClick={() => change(draft.original)}
+                onClick={() => (viText ? vi.current?.reset() : change(draft.original))}
               >
                 {t('reset_edit')}
               </button>

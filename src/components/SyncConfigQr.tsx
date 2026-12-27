@@ -32,6 +32,9 @@ export function SyncConfigQr({ busy, run, onPreview }: Props) {
           case 'invalid_input':
             setError('sync_qr_invalid');
             break;
+          case 'conflict':
+            setError('sync_group_conflict');
+            break;
           case 'sync_authentication':
             setError('sync_qr_decrypt_failed');
             break;

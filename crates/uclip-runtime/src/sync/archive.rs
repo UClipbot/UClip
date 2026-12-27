@@ -17,7 +17,7 @@ use serde::{ser::SerializeMap, Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use uclip_core::{
     replica_paste_time_ceiling, validate_replica_paste_order, AppError, CoreService, ErrorCode,
-    ReplicaEntry, ReplicaPasteOrder, ReplicaStamp, ReplicaType,
+    ReplicaEntry, ReplicaPasteOrder, ReplicaStamp, ReplicaType, SyncRecordField,
 };
 use uuid::Uuid;
 
@@ -329,6 +329,8 @@ impl StoredLocation {
 pub(super) struct ArchiveCache {
     manifests: HashMap<String, (Option<FileRevision>, ManifestV5)>,
     packs: HashMap<String, VerifiedPack>,
+    // Only rejected version keys, never clipboard data. A new version is eligible immediately.
+    quarantine: HashMap<String, (SyncRecordField, Instant)>,
 }
 
 struct VerifiedPack {
@@ -338,6 +340,10 @@ struct VerifiedPack {
 }
 
 impl ArchiveCache {
+    pub fn retry_rejected(&mut self) {
+        self.quarantine.clear();
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -1285,6 +1291,23 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
         true
     }
 
+    fn quarantined(&self, stamp: &ReplicaStamp) -> Option<SyncRecordField> {
+        let cache = self.cache.as_deref()?;
+        if cache.quarantine.is_empty() {
+            return None;
+        }
+        cache.quarantine.get(&stamp.key()).map(|(field, _)| *field)
+    }
+
+    fn quarantine(&mut self, stamp: &ReplicaStamp, field: SyncRecordField) {
+        if let Some(cache) = self.cache.as_deref_mut() {
+            cache.quarantine.insert(
+                stamp.key(),
+                (field, Instant::now() + Duration::from_secs(300)),
+            );
+        }
+    }
+
     fn inventory(&mut self) -> Result<Vec<ReplicaStamp>, AppError> {
         let mut unique = HashSet::new();
         let mut result = Vec::new();
@@ -1376,6 +1399,10 @@ impl<S: ArchiveStore> ReplicaTransport for Archive<'_, S> {
         }
         self.sort_candidates();
         if let Some(cache) = self.cache.as_deref_mut() {
+            let now = Instant::now();
+            cache
+                .quarantine
+                .retain(|key, (_, until)| *until > now && self.candidates.contains_key(key));
             let live_packs: HashSet<_> = self
                 .candidates
                 .values()
@@ -1797,7 +1824,7 @@ mod tests {
     use uclip_core::{ChangeClipPin, ClipPayload, CoreService, SyncRemoteProgress};
 
     use super::*;
-    use crate::sync::transport::{block, reconcile, reconcile_with_progress};
+    use crate::sync::transport::{block, reconcile, reconcile_with_progress, SyncRound};
 
     #[derive(Default)]
     struct MemoryStore {
@@ -1926,7 +1953,10 @@ mod tests {
         let mut archive = Archive::new(&mut store, [23; 32], device);
         assert_eq!(
             reconcile_with_progress(&core, &mut archive, |_| {}).unwrap(),
-            Some(3)
+            Some(SyncRound {
+                records: 3,
+                partial: None
+            })
         );
         assert_eq!(
             store
@@ -2252,6 +2282,138 @@ mod tests {
                 labels: None,
             }),
         }
+    }
+
+    #[test]
+    fn capture_host_and_labels_survive_download_storage_and_republication() {
+        use uclip_core::ReplicaBody;
+        let directory = tempfile::tempdir().unwrap();
+        let mut original = MemoryStore::default();
+        let key = [47; 32];
+        let mut untagged = text_entry(0, 0, 1, 20);
+        let mut tagged = text_entry(0, 1, 1, 20);
+        let good_labels = r#"{"title":"Manual","tags":["book"]}"#;
+        if let Some(ReplicaBody::Clip { source_host, .. }) = &mut untagged.body {
+            *source_host = Some("MacBook1".into());
+        }
+        if let Some(ReplicaBody::Clip {
+            labels,
+            source_host,
+            ..
+        }) = &mut tagged.body
+        {
+            *labels = Some(good_labels.into());
+            *source_host = Some("Desk2".into());
+        }
+        let stamps = [untagged.stamp.clone(), tagged.stamp.clone()];
+        let mut writer = Archive::new(&mut original, key, untagged.stamp.writer.clone());
+        for result in writer.publish_batch(vec![untagged, tagged]) {
+            result.unwrap();
+        }
+        writer.commit(stamps.to_vec(), true).unwrap();
+        let mut relay = MemoryStore::default();
+        for name in ["receiver", "third"] {
+            let store = if name == "receiver" {
+                &mut original
+            } else {
+                &mut relay
+            };
+            let core = block(CoreService::open(directory.path().join(name))).unwrap();
+            block(core.enroll_replica()).unwrap();
+            let device = block(core.replica_device()).unwrap();
+            assert!(reconcile(&core, &mut Archive::new(store, key, device.clone())).unwrap());
+            for (stamp, host, expected) in [
+                (&stamps[0], "MacBook1", None),
+                (&stamps[1], "Desk2", Some(good_labels)),
+            ] {
+                let entry = block(core.replica_entry(stamp.clone())).unwrap().unwrap();
+                let Some(ReplicaBody::Clip {
+                    labels,
+                    source_host,
+                    ..
+                }) = entry.body
+                else {
+                    panic!()
+                };
+                assert_eq!(labels.as_deref(), expected);
+                assert_eq!(source_host.as_deref(), Some(host));
+            }
+            if name == "receiver" {
+                assert!(reconcile(&core, &mut Archive::new(&mut relay, key, device)).unwrap());
+            }
+            block(core.shutdown()).unwrap();
+        }
+    }
+
+    #[test]
+    fn malformed_metadata_is_quarantined_by_version_and_a_successor_clears_the_warning() {
+        use uclip_core::{ReplicaBody, SyncPartial, SyncRecordIssue};
+        let directory = tempfile::tempdir().unwrap();
+        let core = block(CoreService::open(directory.path().join("reader"))).unwrap();
+        block(core.enroll_replica()).unwrap();
+        let device = block(core.replica_device()).unwrap();
+        let mut store = MemoryStore::default();
+        let key = [21; 32];
+        let mut bad = text_entry(0, 0, 1, 20);
+        let good = text_entry(0, 1, 1, 20);
+        let writer = bad.stamp.writer.clone();
+        if let Some(ReplicaBody::Clip { labels, .. }) = &mut bad.body {
+            *labels = Some(r#"{"tags":"not an array"}"#.into());
+        }
+        let stamps = [bad.stamp.clone(), good.stamp.clone()];
+        let mut archive = Archive::new(&mut store, key, writer.clone());
+        for result in archive.publish_batch(vec![bad, good]) {
+            result.unwrap();
+        }
+        archive.commit(stamps.to_vec(), true).unwrap();
+
+        let mut cache = ArchiveCache::new();
+        let read = |store: &mut MemoryStore, cache: &mut ArchiveCache| {
+            let mut archive = Archive::with_cache(store, key, device.clone(), cache);
+            reconcile_with_progress(&core, &mut archive, |_| {})
+                .unwrap()
+                .unwrap()
+        };
+        let partial = SyncRound {
+            records: 1,
+            partial: Some(SyncPartial {
+                skipped: 1,
+                issues: vec![SyncRecordIssue {
+                    id: stamps[0].id.id.clone(),
+                    field: SyncRecordField::Labels,
+                }],
+            }),
+        };
+        assert_eq!(read(&mut store, &mut cache), partial);
+        assert!(block(core.read_clip(stamps[0].id.id.clone())).is_err());
+        assert!(block(core.read_clip(stamps[1].id.id.clone())).is_ok());
+        store.reads.clear();
+        assert_eq!(read(&mut store, &mut cache), partial);
+        assert!(!store.reads.iter().any(|name| name.ends_with(".pack")));
+        cache.retry_rejected();
+        assert_eq!(read(&mut store, &mut cache), partial);
+        assert!(store.reads.iter().any(|name| name.ends_with(".pack")));
+
+        let mut fixed = text_entry(0, 0, 1, 20);
+        fixed.stamp.counter = 3;
+        fixed.stamp.clock.insert(writer.clone(), 3);
+        fixed.stamp.changed_at = 3;
+        let mut archive = Archive::new(&mut store, key, writer);
+        archive.inventory().unwrap();
+        let latest = fixed.stamp.clone();
+        archive.publish(fixed).unwrap();
+        archive
+            .commit(vec![latest, stamps[1].clone()], true)
+            .unwrap();
+        assert_eq!(
+            read(&mut store, &mut cache),
+            SyncRound {
+                records: 2,
+                partial: None
+            }
+        );
+        assert!(block(core.read_clip(stamps[0].id.id.clone())).is_ok());
+        block(core.shutdown()).unwrap();
     }
 
     #[test]

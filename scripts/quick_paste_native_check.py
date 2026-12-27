@@ -808,7 +808,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         previous_paste = received()
         xdo('key', 'i')
         main_focused()
-        wait(lambda: execute('return document.querySelector(".clip-editor textarea")?.value === arguments[0]', [older_text]), 'i edits the exact searched record')
+        wait(lambda: execute('return document.activeElement.matches(".clip-editor .cm-content") && document.activeElement.textContent === arguments[0]', [older_text]), 'i edits the exact searched record')
         assert received() == previous_paste
         xdo('key', 'Escape')
         wait(lambda: execute('return !document.querySelector(".clip-editor") && document.activeElement === document.querySelector(".history-scroll")'), 'main editor closed and restored history list focus')

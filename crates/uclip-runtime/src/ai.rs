@@ -1,10 +1,12 @@
 //! Opt-in, stateless text and image requests. Only text planning can request history tools.
 mod cli;
 mod models;
+mod script;
 mod semantic;
 mod tools;
 mod vision;
 pub use models::{codex_models, ModelChoice, ModelOptions};
+pub use script::{Script, ScriptLanguage};
 pub use semantic::TextScan;
 pub use tools::{Filters, Question, Reply};
 pub use vision::ImageScan;
@@ -86,6 +88,10 @@ pub enum AiError {
     Clipboard,
     CliNotFound,
     CliFailed,
+    ScriptFailed,
+    ScriptUnavailable,
+    ScriptExpired,
+    ScriptTimeout,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -149,6 +155,7 @@ fn default_test_timeout_seconds() -> u32 {
 #[serde(rename_all = "camelCase")]
 pub struct AiSettings {
     pub enabled: bool,
+    pub allow_scripts: bool,
     pub provider: AiProvider,
     pub base_url: String,
     pub model: String,
@@ -164,6 +171,8 @@ pub struct AiSettings {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AiConfig {
     pub enabled: bool,
+    #[serde(default)]
+    pub allow_scripts: bool,
     pub provider: AiProvider,
     #[serde(default)]
     pub base_url: String,
@@ -182,6 +191,7 @@ impl fmt::Debug for AiConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AiConfig")
             .field("enabled", &self.enabled)
+            .field("allow_scripts", &self.allow_scripts)
             .field("provider", &self.provider)
             .field("base_url", &self.base_url)
             .field("model", &self.model)
@@ -205,6 +215,8 @@ impl Drop for AiConfig {
 #[serde(rename_all = "camelCase")]
 struct PersistedAiConfig {
     enabled: bool,
+    #[serde(default)]
+    allow_scripts: bool,
     provider: AiProvider,
     #[serde(default)]
     base_url: String,
@@ -222,6 +234,7 @@ impl Default for PersistedAiConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            allow_scripts: false,
             provider: AiProvider::Codex,
             base_url: String::new(),
             model: String::new(),
@@ -250,6 +263,7 @@ impl ServiceState {
     fn to_settings(&self) -> AiSettings {
         AiSettings {
             enabled: self.config.enabled,
+            allow_scripts: self.config.allow_scripts,
             provider: self.config.provider,
             base_url: self.config.base_url.clone(),
             model: self.config.model.clone(),
@@ -336,28 +350,22 @@ enum PreparedTarget {
 }
 
 impl PersistedAiConfig {
-    fn validated(
-        enabled: bool,
-        provider: AiProvider,
-        base_url: &str,
-        model: &str,
-        reasoning_effort: Option<&str>,
-        cli_path: &str,
-        test_timeout_seconds: u32,
-    ) -> Result<Self, AiError> {
-        let options = ModelOptions::validated(provider, model, reasoning_effort, enabled)?;
-        if !TEST_TIMEOUT_SECONDS.contains(&test_timeout_seconds) {
+    fn validated(mut self) -> Result<Self, AiError> {
+        let options = ModelOptions::validated(
+            self.provider,
+            &self.model,
+            self.reasoning_effort.as_deref(),
+            self.enabled,
+        )?;
+        if !TEST_TIMEOUT_SECONDS.contains(&self.test_timeout_seconds) {
             return Err(AiError::Config);
         }
-        Ok(Self {
-            enabled,
-            provider,
-            base_url: normalize_base_url(provider, base_url)?,
-            model: options.model,
-            reasoning_effort: options.reasoning_effort,
-            cli_path: normalize_cli_path(provider, cli_path)?,
-            test_timeout_seconds,
-        })
+        self.allow_scripts &= self.enabled;
+        self.base_url = normalize_base_url(self.provider, &self.base_url)?;
+        self.model = options.model;
+        self.reasoning_effort = options.reasoning_effort;
+        self.cli_path = normalize_cli_path(self.provider, &self.cli_path)?;
+        Ok(self)
     }
 
     fn target(
@@ -399,15 +407,17 @@ impl PersistedAiConfig {
 
 impl AiConfig {
     fn validated(&self, enabled: bool) -> Result<PersistedAiConfig, AiError> {
-        PersistedAiConfig::validated(
+        PersistedAiConfig {
             enabled,
-            self.provider,
-            &self.base_url,
-            &self.model,
-            self.reasoning_effort.as_deref(),
-            &self.cli_path,
-            self.test_timeout_seconds,
-        )
+            allow_scripts: self.allow_scripts,
+            provider: self.provider,
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            cli_path: self.cli_path.clone(),
+            test_timeout_seconds: self.test_timeout_seconds,
+        }
+        .validated()
     }
 }
 
@@ -704,6 +714,7 @@ impl AiService {
                 if let Some(send) = preview { send(StreamEvent::Stage("preparing")); }
                 let attachment = attachment.await?;
                 let previous_matches = previous_matches.filter(|_| attachment.is_none());
+                let mut script_texts = Vec::new();
                 let (user, images) = match attachment {
                     Some(AssistantInput::Image(image)) => (prompt.trim().to_owned(),
                         vec![vision::encode(image, vision::ATTACHMENT_EDGE).await?]),
@@ -721,11 +732,15 @@ impl AiService {
                         if texts.iter().map(String::len).sum::<usize>() > MAX_TEXT_BYTES {
                             return Err(AiError::Limit);
                         }
-                        (format_multi_text_instruction(&prompt, &texts), vec![])
+                        let user = format_multi_text_instruction(&prompt, &texts);
+                        script_texts = texts;
+                        (user, vec![])
                     }
                     Some(AssistantInput::Text(text)) => {
                         if text.len() > MAX_TEXT_BYTES { return Err(AiError::Limit); }
-                        (format_user_instruction(&prompt, Some(&text)), vec![])
+                        let user = format_user_instruction(&prompt, Some(&text));
+                        script_texts.push(text);
+                        (user, vec![])
                     }
                     None => (prompt.trim().to_owned(), vec![]),
                 };
@@ -740,6 +755,9 @@ impl AiService {
                 let mut reply = self.execute_target(&target, &messages, current_user_index, mode, &images, self.limits.request_timeout, preview).await?;
                 if let (Some(_), Reply::Search(filters)) = (previous_matches, &mut reply) {
                     filters.infer_followup_scope(&prompt);
+                }
+                if let Reply::Script(script) = &mut reply {
+                    script.bind_input(prompt, script_texts);
                 }
                 Ok(reply)
             },
@@ -939,16 +957,7 @@ fn load_persisted_state(dir: &Path) -> Option<ServiceState> {
 
     let persisted: PersistedAiConfig = serde_json::from_slice(&raw).ok()?;
     Some(ServiceState {
-        config: PersistedAiConfig::validated(
-            persisted.enabled,
-            persisted.provider,
-            &persisted.base_url,
-            &persisted.model,
-            persisted.reasoning_effort.as_deref(),
-            &persisted.cli_path,
-            persisted.test_timeout_seconds,
-        )
-        .ok()?,
+        config: persisted.validated().ok()?,
         api_key: None,
         revision: Uuid::new_v4().to_string(),
     })

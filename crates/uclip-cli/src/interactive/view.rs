@@ -135,6 +135,27 @@ fn image_text_rows(height: u32) -> u32 {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SplitLayout {
+    left_cols: u16,
+    divider_x: u16,
+    right_x: u16,
+    pub(super) right_cols: u16,
+}
+
+fn draw_image(
+    out: &mut impl Write,
+    image: &ImagePreview,
+    left: u16,
+    text_end: u16,
+    bottom: u16,
+    cols: u16,
+) -> io::Result<()> {
+    let remaining = bottom.saturating_sub(text_end);
+    let gap = u16::from(remaining >= 3);
+    image.draw(out, left, text_end + gap, cols, remaining - gap)
+}
+
 // Help and record previews share the same terminal-cell wrapping and scroll limits.
 pub(super) struct TextView {
     content: String,
@@ -143,7 +164,7 @@ pub(super) struct TextView {
     target: Option<Range<usize>>,
     initial_scroll: u32,
     pub(super) scroll: u32,
-    image: Option<ImagePreview>,
+    pub(super) image: Option<ImagePreview>,
 }
 
 impl TextView {
@@ -156,12 +177,16 @@ impl TextView {
             SelectAction::Copy => messages::HELP_COPY,
             SelectAction::PrintId => messages::HELP_PRINT,
             SelectAction::PrintText => messages::HELP_PRINT_TEXT,
+            SelectAction::ShellPrompt => messages::HELP_SHELL_PROMPT,
         };
         let mut content = format!("{select:15}{}", text(label));
         let search_enter = match (mode, action) {
             (InputMode::Direct, _) => None,
             (_, SelectAction::PrintText) => Some(("Enter", messages::HELP_PRINT_TEXT)),
-            _ => Some(("Enter", messages::HELP_KEEP_QUERY)),
+            (_, SelectAction::ShellPrompt) => Some(("Enter", messages::HELP_SHELL_PROMPT)),
+            (_, SelectAction::Copy | SelectAction::PrintId) => {
+                Some(("Enter", messages::HELP_KEEP_QUERY))
+            }
         };
         for &(keys, label) in shortcuts
             .iter()
@@ -184,6 +209,7 @@ impl TextView {
         search: Option<(&str, bool)>,
         cols: u16,
         height: u32,
+        compact: bool,
     ) -> Result<Self, uclip_core::AppError> {
         let matcher = search.and_then(|(q, regex)| uclip_core::history_pattern(q, !regex).ok());
         let find_match = |value: &str| {
@@ -197,15 +223,20 @@ impl TextView {
                 .map(|m| m.range())
         };
         let modified = sanitize_single_line(&history::modified_at(&item.captured_at));
-        let id = sanitize_single_line(&item.id);
-        let mut content = if item.kind == ClipKind::Image {
-            format!("{} · {modified} · {id}", dimensions(item))
+        let label = if item.kind == ClipKind::Image {
+            dimensions(item)
         } else {
-            format!(
-                "{}  ·  {modified}  ·  {id}\n{}",
-                kind_label(item.kind),
-                "-".repeat(32)
-            )
+            kind_label(item.kind).to_owned()
+        };
+        let mut content = if compact {
+            fit(&format!("{label} · {modified}"), usize::from(cols))
+        } else {
+            let id = sanitize_single_line(&item.id);
+            if item.kind == ClipKind::Image {
+                format!("{label} · {modified} · {id}")
+            } else {
+                format!("{label}  ·  {modified}  ·  {id}\n{}", "-".repeat(32))
+            }
         };
         let mut target = None;
         if let Some(note) = &item.note {
@@ -412,8 +443,28 @@ fn append_preview(
 }
 
 impl PickerState {
+    pub(super) fn split_layout(&self) -> Option<SplitLayout> {
+        if self.size.0 < 80 || self.size.1 < 8 || self.help.is_some() || self.detail.is_some() {
+            return None;
+        }
+        let left_cols = (self.size.0 - 3) / 2;
+        let divider_x = left_cols + 1;
+        let right_x = divider_x + 2;
+        let right_cols = self.size.0 - right_x;
+        Some(SplitLayout {
+            left_cols,
+            divider_x,
+            right_x,
+            right_cols,
+        })
+    }
+
     pub(super) fn image_scroll(&self) -> Option<u32> {
-        let view = self.help.as_ref().or(self.detail.as_ref())?;
+        let view = self
+            .help
+            .as_ref()
+            .or(self.detail.as_ref())
+            .or(self.side.as_ref())?;
         view.image.as_ref().map(|_| view.scroll)
     }
 
@@ -490,11 +541,13 @@ impl PickerState {
             }
         };
         if let Some(pending) = self.pending_vi_key() {
-            let tag = match (pending, self.action) {
+            let tag = match (pending, self.effective_action()) {
                 ('g', _) => text(messages::VI_PENDING_G),
                 (_, SelectAction::Copy) => text(messages::VI_PENDING_Y_COPY),
                 (_, SelectAction::PrintId) => text(messages::VI_PENDING_Y_PRINT),
-                (_, SelectAction::PrintText) => text(messages::VI_PENDING_Y_TEXT),
+                (_, SelectAction::PrintText | SelectAction::ShellPrompt) => {
+                    text(messages::VI_PENDING_Y_TEXT)
+                }
             };
             format!("{tag}  |  {base}")
         } else {
@@ -506,42 +559,46 @@ impl PickerState {
         let raw = if self.help.is_some() {
             messages::INTERACTIVE_HELP_HINT
         } else {
-            match (&self.mode, self.detail.is_some(), self.action) {
-                (InputMode::Search, _, SelectAction::PrintText) => messages::VI_SEARCH_TEXT_HINT,
-                (InputMode::Search, _, _) => messages::VI_SEARCH_HINT,
-                (InputMode::Normal(_), true, SelectAction::Copy) => messages::VI_PREVIEW_COPY,
-                (InputMode::Normal(_), true, SelectAction::PrintId) => messages::VI_PREVIEW_PRINT,
-                (InputMode::Normal(_), true, SelectAction::PrintText) => messages::VI_PREVIEW_TEXT,
-                (InputMode::Normal(_), false, SelectAction::Copy) if self.size.0 < 50 => {
-                    messages::VI_COMPACT_COPY
-                }
-                (InputMode::Normal(_), false, SelectAction::PrintId) if self.size.0 < 50 => {
-                    messages::VI_COMPACT_PRINT
-                }
-                (InputMode::Normal(_), false, SelectAction::PrintText) if self.size.0 < 50 => {
-                    messages::VI_COMPACT_TEXT
-                }
-                (InputMode::Normal(_), false, SelectAction::Copy) => messages::VI_NORMAL_COPY,
-                (InputMode::Normal(_), false, SelectAction::PrintId) => messages::VI_NORMAL_PRINT,
-                (InputMode::Normal(_), false, SelectAction::PrintText) => messages::VI_NORMAL_TEXT,
-                (InputMode::Direct, false, SelectAction::Copy) => {
-                    messages::INTERACTIVE_HINTS_LIST_COPY
-                }
-                (InputMode::Direct, false, SelectAction::PrintId) => {
-                    messages::INTERACTIVE_HINTS_LIST_PRINT
-                }
-                (InputMode::Direct, false, SelectAction::PrintText) => {
-                    messages::INTERACTIVE_HINTS_LIST_TEXT
-                }
-                (InputMode::Direct, true, SelectAction::Copy) => {
-                    messages::INTERACTIVE_HINTS_DETAIL_COPY
-                }
-                (InputMode::Direct, true, SelectAction::PrintId) => {
-                    messages::INTERACTIVE_HINTS_DETAIL_PRINT
-                }
-                (InputMode::Direct, true, SelectAction::PrintText) => {
-                    messages::INTERACTIVE_HINTS_DETAIL_TEXT
-                }
+            match &self.mode {
+                InputMode::Search => match self.action {
+                    SelectAction::PrintText | SelectAction::ShellPrompt => {
+                        messages::VI_SEARCH_TEXT_HINT
+                    }
+                    SelectAction::Copy | SelectAction::PrintId => messages::VI_SEARCH_HINT,
+                },
+                InputMode::Normal(_) => match (self.detail.is_some(), self.effective_action()) {
+                    (true, SelectAction::Copy) => messages::VI_PREVIEW_COPY,
+                    (true, SelectAction::PrintId) => messages::VI_PREVIEW_PRINT,
+                    (true, SelectAction::PrintText | SelectAction::ShellPrompt) => {
+                        messages::VI_PREVIEW_TEXT
+                    }
+                    (false, SelectAction::Copy) if self.size.0 < 50 => messages::VI_COMPACT_COPY,
+                    (false, SelectAction::PrintId) if self.size.0 < 50 => {
+                        messages::VI_COMPACT_PRINT
+                    }
+                    (false, SelectAction::PrintText | SelectAction::ShellPrompt)
+                        if self.size.0 < 50 =>
+                    {
+                        messages::VI_COMPACT_TEXT
+                    }
+                    (false, SelectAction::Copy) => messages::VI_NORMAL_COPY,
+                    (false, SelectAction::PrintId) => messages::VI_NORMAL_PRINT,
+                    (false, SelectAction::PrintText | SelectAction::ShellPrompt) => {
+                        messages::VI_NORMAL_TEXT
+                    }
+                },
+                InputMode::Direct => match (self.detail.is_some(), self.effective_action()) {
+                    (false, SelectAction::Copy) => messages::INTERACTIVE_HINTS_LIST_COPY,
+                    (false, SelectAction::PrintId) => messages::INTERACTIVE_HINTS_LIST_PRINT,
+                    (false, SelectAction::PrintText | SelectAction::ShellPrompt) => {
+                        messages::INTERACTIVE_HINTS_LIST_TEXT
+                    }
+                    (true, SelectAction::Copy) => messages::INTERACTIVE_HINTS_DETAIL_COPY,
+                    (true, SelectAction::PrintId) => messages::INTERACTIVE_HINTS_DETAIL_PRINT,
+                    (true, SelectAction::PrintText | SelectAction::ShellPrompt) => {
+                        messages::INTERACTIVE_HINTS_DETAIL_TEXT
+                    }
+                },
             }
         };
         fit_hints(text(raw), usize::from(self.size.0))
@@ -558,6 +615,10 @@ impl PickerState {
                 .map(|line| (fit(line, cols), false))
                 .collect();
         }
+        let cols = usize::from(
+            self.split_layout()
+                .map_or(self.size.0, |split| split.left_cols),
+        );
         let Some(page) = &self.page else {
             return Vec::new();
         };
@@ -594,6 +655,7 @@ impl PickerState {
             queue!(buf, Print(fit(text(messages::INTERACTIVE_SMALL), cols)))?;
             return buf.flush();
         }
+        let split = self.split_layout();
         let (header, cursor_x) = if self.help.is_some() {
             let title = if matches!(self.mode, InputMode::Direct) {
                 messages::INTERACTIVE_HELP_TITLE_DIRECT
@@ -618,11 +680,26 @@ impl PickerState {
         } else {
             queue!(buf, SetAttribute(Attribute::Dim))?;
         }
+        let row_cols = usize::from(split.map_or(width, |split| split.left_cols));
         queue!(
             buf,
-            Print(fit(&self.status(), cols)),
+            Print(fit(&self.status(), row_cols)),
             SetAttribute(Attribute::Reset)
         )?;
+        if let Some(split) = split {
+            queue!(
+                buf,
+                cursor::MoveTo(split.divider_x, 1),
+                SetAttribute(Attribute::Dim),
+                Print('│'),
+                cursor::MoveTo(split.right_x, 1),
+                Print(fit(
+                    text(messages::INTERACTIVE_DETAIL_TITLE),
+                    usize::from(split.right_cols),
+                )),
+                SetAttribute(Attribute::Reset)
+            )?;
+        }
         let rows = self.rows();
         let row_count = rows.len() as u16;
         for (i, (row, selected)) in rows.into_iter().enumerate() {
@@ -632,23 +709,62 @@ impl PickerState {
                     buf,
                     SetAttribute(Attribute::Reverse),
                     Print(&row),
-                    Print(" ".repeat(cols.saturating_sub(row.width()))),
+                    Print(" ".repeat(row_cols.saturating_sub(row.width()))),
                     SetAttribute(Attribute::Reset)
                 )?;
             } else {
                 queue!(buf, Print(row))?;
             }
         }
-        if let Some(image) = self
+        if let Some(split) = split {
+            queue!(buf, SetAttribute(Attribute::Dim))?;
+            for y in 2..height - 1 {
+                queue!(buf, cursor::MoveTo(split.divider_x, y), Print('│'))?;
+            }
+            queue!(buf, SetAttribute(Attribute::Reset))?;
+            if let Some(side) = &self.side {
+                let side_cols = usize::from(split.right_cols);
+                let max_rows = side.visible_rows(self.page_size()) as usize;
+                let mut side_row_count = 0u16;
+                for (i, line) in side
+                    .lines
+                    .iter()
+                    .skip(side.scroll as usize)
+                    .take(max_rows)
+                    .enumerate()
+                {
+                    queue!(buf, cursor::MoveTo(split.right_x, 2 + i as u16))?;
+                    let fitted = fit(line, side_cols);
+                    if side.scroll == 0 && i == 0 {
+                        queue!(
+                            buf,
+                            SetAttribute(Attribute::Dim),
+                            Print(fitted),
+                            SetAttribute(Attribute::Reset)
+                        )?;
+                    } else {
+                        queue!(buf, Print(fitted))?;
+                    }
+                    side_row_count = i as u16 + 1;
+                }
+                if let Some(image) = side.image.as_ref() {
+                    draw_image(
+                        &mut buf,
+                        image,
+                        split.right_x,
+                        2 + side_row_count,
+                        height - 1,
+                        split.right_cols,
+                    )?;
+                }
+            }
+        } else if let Some(image) = self
             .help
             .as_ref()
             .or(self.detail.as_ref())
             .and_then(|view| view.image.as_ref())
         {
-            let text_end = 2 + row_count;
-            let remaining = (height - 1).saturating_sub(text_end);
-            let gap = u16::from(remaining >= 3);
-            image.draw(&mut buf, text_end + gap, width, remaining - gap)?;
+            draw_image(&mut buf, image, 0, 2 + row_count, height - 1, width)?;
         }
         queue!(
             buf,

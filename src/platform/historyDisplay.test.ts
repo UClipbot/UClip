@@ -6,9 +6,10 @@ import { setLocale } from '../i18n';
 import { ClipMenuActions } from '../components/ClipMenuActions';
 import { ClipRowActions } from '../components/ClipRowActions';
 import { HistoryDisplaySettings } from '../components/HistoryDisplaySettings';
-import { HoverPluginButtons } from '../components/HoverPluginButtons';
+import { RowPluginButtons } from '../components/RowPluginButtons';
 import {
   clipMenuActionsVisibility,
+  inlinePluginActionsForClip,
   inlineRowActions,
   menuPluginActionsForClip,
   parseHistoryDisplay,
@@ -198,7 +199,7 @@ describe('inline row action preferences and menu deduplication', () => {
     });
   });
 
-  test('hover plugin deduplication removes only the exact available hover action and keeps sibling actions', () => {
+  test('inline plugin deduplication removes only the exact available inline action and keeps sibling actions', () => {
     const multiActionPlugin = makePlugin({
       id: 'app.example.multi',
       manifest: {
@@ -219,9 +220,9 @@ describe('inline row action preferences and menu deduplication', () => {
     const otherPlugin = makePlugin({ id: 'app.example.other' });
     const plugins = [multiActionPlugin, otherPlugin];
 
-    // On a text clip, hover uses the first compatible action (`fmt`), so menu keeps `minify` and `otherPlugin`.
+    // On a text clip, the button uses the first compatible action (`fmt`), so menu keeps `minify` and `otherPlugin`.
     const deduped = menuPluginActionsForClip(plugins, [multiActionPlugin], textClip, {
-      deduplicateHover: true,
+      deduplicateInline: true,
     });
     expect(deduped.map(({ plugin, action }) => `${plugin.manifest.id}:${action.id}`)).toEqual([
       'app.example.multi:minify',
@@ -230,7 +231,7 @@ describe('inline row action preferences and menu deduplication', () => {
 
     // Non-inline menu keeps all compatible actions.
     const full = menuPluginActionsForClip(plugins, [multiActionPlugin], textClip, {
-      deduplicateHover: false,
+      deduplicateInline: false,
     });
     expect(full.map(({ plugin, action }) => `${plugin.manifest.id}:${action.id}`)).toEqual([
       'app.example.multi:fmt',
@@ -239,7 +240,7 @@ describe('inline row action preferences and menu deduplication', () => {
     ]);
   });
 
-  test('transform-choice hover plugin leaves no phantom non-primary menu entries behind', () => {
+  test('transform-choice inline plugin leaves no phantom non-primary menu entries behind', () => {
     const colorPlugin = makePlugin({
       id: 'app.uclip.color',
       bundled: true,
@@ -260,17 +261,17 @@ describe('inline row action preferences and menu deduplication', () => {
     });
 
     expect(
-      menuPluginActionsForClip([colorPlugin], [], textClip, { deduplicateHover: true }).map(
+      menuPluginActionsForClip([colorPlugin], [], textClip, { deduplicateInline: true }).map(
         ({ action }) => action.id,
       ),
     ).toEqual(['hex']);
 
     expect(
-      menuPluginActionsForClip([colorPlugin], [colorPlugin], textClip, { deduplicateHover: true }),
+      menuPluginActionsForClip([colorPlugin], [colorPlugin], textClip, { deduplicateInline: true }),
     ).toEqual([]);
   });
 
-  test('official translate plugin merges into a single menu action and hover button while spoofed packages do not', () => {
+  test('official translate plugin merges into a single menu action and row button while spoofed packages do not', () => {
     const translatePlugin = makePlugin({
       id: 'app.uclip.translate',
       bundled: true,
@@ -297,34 +298,88 @@ describe('inline row action preferences and menu deduplication', () => {
     };
 
     expect(
-      menuPluginActionsForClip([translatePlugin], [], textClip, { deduplicateHover: true }).map(
+      menuPluginActionsForClip([translatePlugin], [], textClip, { deduplicateInline: true }).map(
         ({ plugin, action }) => `${plugin.manifest.id}:${action.id}`,
       ),
     ).toEqual(['app.uclip.translate:auto']);
     expect(
       menuPluginActionsForClip([translatePlugin], [translatePlugin], textClip, {
-        deduplicateHover: true,
+        deduplicateInline: true,
       }),
     ).toEqual([]);
 
     setLocale('en');
-    const hoverHtml = renderToStaticMarkup(
-      createElement(HoverPluginButtons, {
+    const buttonHtml = renderToStaticMarkup(
+      createElement(RowPluginButtons, {
         clip: textClip,
-        plugins: [translatePlugin],
+        actions: inlinePluginActionsForClip([translatePlugin], textClip),
+        disabled: false,
         locale: 'en',
         run: () => {},
       }),
     );
-    expect(hoverHtml).toContain('data-testid="hover-plugin-app.uclip.translate"');
-    expect(hoverHtml).toContain('Translate…');
+    expect(buttonHtml).toContain('data-testid="row-plugin-app.uclip.translate"');
+    expect(buttonHtml).toContain('aria-label="Translate…"');
+    expect(buttonHtml).toContain('<svg');
+    expect(buttonHtml).not.toContain('>Translate…<');
 
     // A spoofed package is never collapsed as an official transform choice.
     expect(
-      menuPluginActionsForClip([spoofedTranslate], [], textClip, { deduplicateHover: true }).map(
+      menuPluginActionsForClip([spoofedTranslate], [], textClip, { deduplicateInline: true }).map(
         ({ action }) => action.id,
       ),
     ).toEqual(['auto', 'zh', 'en']);
+  });
+
+  test('existing choices render in order on a plugin-only row with an icon fallback', () => {
+    const plugins = [
+      makePlugin({ id: 'org.example.custom' }),
+      makePlugin({ id: 'app.uclip.base64' }),
+      makePlugin({ id: 'org.example.inactive', enabled: false }),
+    ];
+    const display = parseHistoryDisplay(
+      JSON.stringify({ hoverPlugins: plugins.map(({ manifest }) => manifest.id) }),
+    );
+    expect(display.hoverPlugins).toEqual([
+      'org.example.custom',
+      'app.uclip.base64',
+      'org.example.inactive',
+    ]);
+    const actions = inlinePluginActionsForClip(plugins, textClip);
+    expect(actions.map(({ plugin }) => plugin.manifest.id)).toEqual(
+      display.hoverPlugins.slice(0, 2),
+    );
+    expect(inlinePluginActionsForClip(plugins, { ...textClip, deleted: true })).toEqual([]);
+    const noop = () => {};
+    const html = renderToStaticMarkup(
+      createElement(ClipRowActions, {
+        pinned: false,
+        expanded: false,
+        label: 'More',
+        showCopy: false,
+        showPin: false,
+        showDelete: false,
+        showMore: false,
+        onCopy: noop,
+        onPin: noop,
+        onDelete: noop,
+        onMore: noop,
+        pluginButtons: createElement(RowPluginButtons, {
+          clip: textClip,
+          actions,
+          disabled: true,
+          locale: 'en',
+          run: noop,
+        }),
+      }),
+    );
+    expect(html).toContain('<div class="row-actions"><button');
+    expect(html.match(/<svg/g)).toHaveLength(2);
+    expect(html.match(/disabled=""/g)).toHaveLength(2);
+    expect(html.match(/data-testid="row-plugin-[^"]+"/g)).toEqual([
+      'data-testid="row-plugin-org.example.custom"',
+      'data-testid="row-plugin-app.uclip.base64"',
+    ]);
   });
 
   test('ClipRowActions and ClipMenuActions render cleanly without empty containers or stray separators', () => {

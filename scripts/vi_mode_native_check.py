@@ -32,13 +32,41 @@ def dispatch_key(execute, target_selector, key, **props):
     )
 
 
-def run_pre_restart(invoke, invoke_current, execute, execute_main, click, close_settings, wait):
+EDIT_SAMPLE = '周五发布清单\n\n确认桌面端版本\n检查同步结果\n整理本周更新'
+
+
+def open_editor(execute, click, wait, index):
+    row = f'[data-history-index="{index}"] .row-more'
+    wait(lambda: execute('return !!document.querySelector(arguments[0])', [row + ':enabled']), 'row menu ready')
+    click(row)
+    wait(lambda: execute('return !!document.querySelector("[data-testid=edit-clip]:enabled")'), 'edit action ready')
+    click('[data-testid=edit-clip]')
+    wait(lambda: execute('return document.activeElement.matches(".clip-editor textarea, .clip-editor .cm-content")'), 'editor focused')
+
+
+def caret(execute):
+    return execute("""
+        const t = document.querySelector(".clip-editor textarea");
+        if (t) return [t.selectionStart,t.selectionEnd];
+        const sel = document.querySelector(".clip-editor .cm-content")?.cmTile?.root.view.state.selection.main;
+        return sel && [sel.from, sel.to];
+    """)
+
+
+def vi_text(execute):
+    return execute('return document.querySelector(".clip-editor .cm-content")?.cmTile?.root.view.state.doc.toString()')
+
+
+def run_pre_restart(invoke, invoke_current, execute, execute_main, click, close_settings, wait, capture):
     # 1. Default opt-out on fresh database.
     initial = invoke('desktop_status')['value']['keyboard']
     assert initial['viMode'] is False, initial
+    settings = invoke('get_settings')['value']
+    assert invoke('update_settings', {'request': dict(theme='light', language='zh-CN', showSearchByDefault=True,
+                                                       expectedRevision=settings['revision'])})['ok']
     wait(
         lambda: execute('return !!document.querySelector(".topbar:not([hidden]) #history-search")'),
-        'search visible by default',
+        'search visible in the Vi fixture',
     )
     # Pause capture and seed two rows to verify opt-out ignores Vi keys.
     policy = invoke('clipboard_status')['value']['policy']
@@ -53,7 +81,7 @@ def run_pre_restart(invoke, invoke_current, execute, execute_main, click, close_
             }
         },
     )['ok']
-    for text in ('vi-optout-first', 'vi-optout-second'):
+    for text in ('\n'.join(f'第 {i} 行' for i in range(80)), EDIT_SAMPLE):
         assert invoke('create_text', {'text': text, 'collectionId': None})['ok']
     wait(
         lambda: execute('return document.querySelectorAll(".clip-row").length >= 2'),
@@ -65,6 +93,22 @@ def run_pre_restart(invoke, invoke_current, execute, execute_main, click, close_
     assert execute('return document.querySelectorAll(".clip-row.selected").length === 0'), 'vi mode off must ignore j'
     dispatch_key(execute, '.history-scroll', 'i', code='KeyI')
     assert execute('return !document.querySelector(".clip-editor")'), 'vi mode off must ignore i'
+    # Non-Vi printable keys start a search. Restore both rows before editing.
+    click('.search-clear-btn')
+    open_editor(execute, click, wait, 1)
+    assert execute("""
+        const t = document.activeElement;
+        return !document.querySelector('[data-testid=editor-vi-mode]') && t.selectionStart === t.value.length
+            && t.scrollTop > 0 && t.scrollTop + t.clientHeight >= t.scrollHeight - 1;
+    """), 'ordinary editor places the caret at the visible end of long text'
+    assert not dispatch_key(execute, None, 'h', code='KeyH')['prevented']
+    execute('document.activeElement.setSelectionRange(0,0)')
+    dispatch_key(execute, None, 'Escape')
+    wait(lambda: execute('return !document.querySelector(".clip-editor")'), 'ordinary editor closes')
+    open_editor(execute, click, wait, 1)
+    assert caret(execute) == [0, 0], 'restore offset zero without Vi'
+    dispatch_key(execute, None, 'Escape')
+    wait(lambda: execute('return !document.querySelector(".clip-editor")'), 'ordinary editor reopened and closed')
 
     # 2. Settings > Shortcuts > Window shortcuts: toggle works even with an invalid standard-binding draft,
     #    preserves unsaved draft, and Restore + Save preserves viMode.
@@ -121,6 +165,86 @@ def run_pre_restart(invoke, invoke_current, execute, execute_main, click, close_
         lambda: execute_main('return !!document.querySelector("#history-search")'),
         'returned to main window',
     )
+    open_editor(execute, click, wait, 0)
+    mode = lambda: execute('return document.querySelector("[data-testid=editor-vi-mode]")?.dataset.mode')
+    wait(lambda: mode() == 'normal', 'editor inherits Vi mode')
+    assert caret(execute) == [len(EDIT_SAMPLE)] * 2, 'new record has its own cursor at the end'
+    wait(lambda: execute('return document.querySelector(".cm-lineNumbers")?.textContent.endsWith("5")'),
+         'line numbers visible through the last line')
+    capture('editor-vi-normal')
+    assert not dispatch_key(execute, None, 'h', isComposing=True)['prevented']
+    assert not dispatch_key(execute, None, 'Escape', keyCode=229)['prevented']
+    assert caret(execute) == [len(EDIT_SAMPLE)] * 2
+    def keys(*names):
+        subprocess.run(['xdotool', 'key', '--delay', '55', *names], check=True, timeout=5)
+    keys('h', 'h', 'i')
+    wait(lambda: mode() == 'insert', 'i enters insert mode')
+    assert caret(execute) == [len(EDIT_SAMPLE) - 2] * 2
+    capture('editor-vi-insert')
+    keys('j', 'Escape')
+    wait(lambda: mode() == 'normal', 'Escape leaves insert mode without closing')
+    edited = EDIT_SAMPLE[:-2] + 'j' + EDIT_SAMPLE[-2:]
+    assert vi_text(execute) == edited
+    keys('u')
+    wait(lambda: vi_text(execute) == EDIT_SAMPLE, 'undo in Vi mode')
+    keys('ctrl+r')
+    wait(lambda: vi_text(execute) == edited, 'redo in Vi mode')
+    # Keyboard shortcuts, toolbar buttons and reset all share one undo history.
+    click('.clip-editor .form-actions button:nth-child(3)')
+    wait(lambda: vi_text(execute) == EDIT_SAMPLE, 'reset to original')
+    keys('u')
+    wait(lambda: vi_text(execute) == edited, 'undo reset recovers the draft')
+    click('.clip-editor .form-actions button:nth-child(1)')
+    wait(lambda: vi_text(execute) == EDIT_SAMPLE, 'undo using toolbar')
+    click('.clip-editor .form-actions button:nth-child(2)')
+    wait(lambda: vi_text(execute) == edited, 'redo using toolbar')
+    keys('g', 'g', 'V', 'j', 'j', 'j')
+    wait(lambda: mode() == 'line', 'visual line mode')
+    capture('editor-vi-visual')
+    keys('greater')
+    wait(lambda: vi_text(execute).startswith('  周五'), 'indent selected lines')
+    keys('u')
+    wait(lambda: vi_text(execute) == edited, 'undo block indentation as one change')
+    keys('g', 'g', 'd', 'd', 'd', 'd')
+    wait(lambda: vi_text(execute) == edited.split('\n', 2)[2], 'two consecutive line deletes')
+    keys('u')
+    wait(lambda: vi_text(execute) == edited.split('\n', 1)[1], 'undo only the second delete')
+    keys('u')
+    wait(lambda: vi_text(execute) == edited, 'undo first delete')
+    keys('g', 'g', 'o', 'a', 'b', 'c', 'Escape')
+    wait(lambda: vi_text(execute) == edited.replace('\n', '\nabc\n', 1), 'type on a new line')
+    keys('0', 'c', 'w', 'x', 'y', 'Escape')
+    wait(lambda: vi_text(execute).split('\n')[1] == 'xy', 'replace a word')
+    keys('u')
+    wait(lambda: vi_text(execute).split('\n')[1] == 'abc', 'one undo restores the entire word')
+    keys('u')
+    wait(lambda: vi_text(execute) == edited, 'one undo removes the opened line and its text')
+    keys('slash', 'j', 'Return')
+    wait(lambda: caret(execute) == [edited.index('j')] * 2, 'search in the editor')
+    keys('g', 'g', 'l', 'l')
+    wait(lambda: caret(execute) == [2, 2], 'Vi movement before save')
+    click('.clip-editor button[type=submit]')
+    wait(lambda: execute('return !document.querySelector(".clip-editor")'), 'save edited record')
+    open_editor(execute, click, wait, 0)
+    assert vi_text(execute) == edited
+    assert mode() == 'normal' and caret(execute) == [2, 2], 'cursor survives save and revision change'
+    # A concurrent change must leave the draft, keyboard focus and undo history intact.
+    def pin_first(pinned):
+        first = invoke('history_query', {'request': dict(query='', regex=False, offset=0)})['value']['items'][0]
+        assert invoke('change_clip_pin', {'request': dict(id=first['id'], expectedRevision=first['revision'], pinned=pinned)})['ok']
+    keys('x')
+    pin_first(True)
+    click('.clip-editor button[type=submit]')
+    wait(lambda: execute('return !!document.querySelector(".clip-editor .settings-feedback[role=alert]") && document.activeElement.matches(".cm-content")'),
+         'save conflict returns focus to the editor')
+    assert vi_text(execute) == edited[:2] + edited[3:]
+    keys('u')
+    wait(lambda: vi_text(execute) == edited, 'undo after failed save')
+    keys('Escape')
+    wait(lambda: execute('return !document.querySelector(".clip-editor")'), 'normal-mode Escape closes clean editor')
+    pin_first(False)
+    print('PASS line numbers, visual indent, search, multi-step undo, toolbar, undoable reset and save conflict')
+    print('PASS normal/insert, IME guards, real typing, undo/redo, per-record caret and long text')
 
 
 def run_post_restart(invoke, invoke_current, execute, execute_main, click, close_settings, wait, env):
@@ -138,6 +262,25 @@ def run_post_restart(invoke, invoke_current, execute, execute_main, click, close
         lambda: execute('return document.querySelector(".clip-row.selected")?.dataset.historyIndex === "1"'),
         'immediate j navigation on open in vi mode',
     )
+
+    open_editor(execute, click, wait, 0)
+    assert caret(execute) == [2, 2], 'cursor survives app restart'
+    dispatch_key(execute, None, 'Escape')
+    wait(lambda: execute('return !document.querySelector(".clip-editor")'), 'editor closed after restart')
+    open_editor(execute, click, wait, 1)
+    assert caret(execute) == [0, 0], 'remember caret across Vi setting changes'
+    for _ in range(20):
+        dispatch_key(execute, None, 'j', code='KeyJ')
+    wait(lambda: execute('return document.querySelector(".clip-editor .cm-scroller").scrollTop > 0'), 'Vi motion reveals the caret')
+    middle = caret(execute)
+    assert middle == [len(''.join(f'第 {i} 行\n' for i in range(20)))] * 2
+    dispatch_key(execute, None, 'Escape')
+    wait(lambda: execute('return !document.querySelector(".clip-editor")'), 'close long record')
+    open_editor(execute, click, wait, 1)
+    assert caret(execute) == middle and execute('return document.querySelector(".clip-editor .cm-scroller").scrollTop > 0')
+    dispatch_key(execute, None, 'Escape')
+    wait(lambda: execute('return !document.querySelector(".clip-editor")'), 'close restored long record')
+    print('PASS cursor after restart, Vi scrolling and mid-document restore')
 
     # Seed 220 records so last item is beyond the first 100-item virtual window.
     ids = []
@@ -164,7 +307,7 @@ def run_post_restart(invoke, invoke_current, execute, execute_main, click, close
     assert total_expected >= 222, total_expected
     wait(
         lambda: execute(
-            'return document.querySelector(".capture-toggle [aria-live=polite]")?.textContent === String(arguments[0]) && document.querySelector(".history-scroll").getAttribute("aria-busy") === "false"',
+            'return document.querySelector(".uc-status-summary")?.textContent === arguments[0] + " 条记录" && document.querySelector(".history-scroll").getAttribute("aria-busy") === "false"',
             [total_expected],
         ),
         'all seeded rows visible in count',
@@ -210,9 +353,9 @@ def run_post_restart(invoke, invoke_current, execute, execute_main, click, close
         ),
         'G jumps across unloaded virtual window to final record',
     )
-    assert execute('return !document.querySelector(".history-panel").hidden'), 'Space must be blocked during jump gap'
+    assert execute('return !document.querySelector(".detail-panel")'), 'Space must be blocked during jump gap'
     assert execute(
-        'return document.querySelector(".capture-toggle [aria-live=polite]")?.textContent === String(arguments[0])',
+        'return document.querySelector(".uc-status-summary")?.textContent === arguments[0] + " 条记录"',
         [total_expected],
     ), 'dd must be blocked during jump gap'
     assert execute(
@@ -273,7 +416,7 @@ def run_post_restart(invoke, invoke_current, execute, execute_main, click, close
         '''
     )
     wait(
-        lambda: execute('return document.querySelector(".capture-toggle [aria-live=polite]")?.textContent === "10" && document.querySelector(".history-scroll").getAttribute("aria-busy") === "false"'),
+        lambda: execute('return document.querySelector(".uc-status-summary")?.textContent === "10 条记录" && document.querySelector(".history-scroll").getAttribute("aria-busy") === "false"'),
         'filtered search shows 10 rows',
     )
     # IME Escape (keyCode 229) must not leave search.
@@ -320,21 +463,14 @@ def run_post_restart(invoke, invoke_current, execute, execute_main, click, close
     dispatch_key(execute, '.history-scroll', 'Escape', code='Escape')
     wait(
         lambda: execute(
-            'return document.querySelector("#history-search-panel").hidden === true && document.querySelector(".capture-toggle [aria-live=polite]")?.textContent === String(arguments[0])',
+            'return document.querySelector("#history-search-panel").hidden === true && document.querySelector(".uc-status-summary")?.textContent === arguments[0] + " 条记录"',
             [total_expected],
         ),
         'second Escape closes search and restores full history',
     )
 
     # 9. Grid view navigation.
-    click('.app-more')
-    execute(
-        '''
-        const btn = [...document.querySelectorAll('.action-menu [role="menuitem"]')].find((b) => b.textContent.includes('网格'));
-        btn.click();
-        return true;
-        '''
-    )
+    click('.uc-stream-view-btn')
     wait(lambda: execute('return document.querySelector(".history-scroll").classList.contains("clip-grid")'), 'grid view active')
     execute('document.querySelector(".history-scroll").focus({ preventScroll: true }); return true')
     dispatch_key(execute, '.history-scroll', 'g', code='KeyG')
@@ -344,14 +480,7 @@ def run_post_restart(invoke, invoke_current, execute, execute_main, click, close
     wait(lambda: execute('return document.querySelector(".clip-row.selected")?.dataset.historyIndex === "1"'), 'grid j moves one logical card')
     dispatch_key(execute, '.history-scroll', 'k', code='KeyK')
     wait(lambda: execute('return document.querySelector(".clip-row.selected")?.dataset.historyIndex === "0"'), 'grid k moves back')
-    click('.app-more')
-    execute(
-        '''
-        const btn = [...document.querySelectorAll('.action-menu [role="menuitem"]')].find((b) => b.textContent.includes('列表'));
-        btn.click();
-        return true;
-        '''
-    )
+    click('.uc-stream-view-btn')
     wait(lambda: execute('return !document.querySelector(".history-scroll").classList.contains("clip-grid")'), 'list view restored')
 
     # 10. Highlighted row with empty explicit selection: dd is no-op, i opens ClipEditor and restores focus, yy/p work.
@@ -360,7 +489,7 @@ def run_post_restart(invoke, invoke_current, execute, execute_main, click, close
     dispatch_key(execute, '.history-scroll', 'd', code='KeyD')
     dispatch_key(execute, '.history-scroll', 'd', code='KeyD')
     assert execute(
-        'return document.querySelector(".capture-toggle [aria-live=polite]")?.textContent === String(arguments[0])',
+        'return document.querySelector(".uc-status-summary")?.textContent === arguments[0] + " 条记录"',
         [total_expected],
     ), 'dd must require explicit selection'
 
@@ -368,7 +497,7 @@ def run_post_restart(invoke, invoke_current, execute, execute_main, click, close
     dispatch_key(execute, '.history-scroll', 'i', code='KeyI', repeat=True)
     assert execute('return !document.querySelector(".clip-editor")'), 'repeated i must not open editor'
     dispatch_key(execute, '.history-scroll', 'i', code='KeyI')
-    wait(lambda: execute('return !!document.querySelector(".clip-editor textarea")'), 'i opens clip editor')
+    wait(lambda: execute('return document.activeElement.matches(".clip-editor .cm-content")'), 'i opens clip editor')
     click('[aria-label="关闭面板"]')
     wait(lambda: execute('return !document.querySelector(".clip-editor") && document.activeElement === document.querySelector(".history-scroll")'), 'closing editor restores focus to list')
 
@@ -376,7 +505,7 @@ def run_post_restart(invoke, invoke_current, execute, execute_main, click, close
     execute('document.querySelector(\'[data-history-index="0"] [data-row-main]\').click(); return true')
     execute('document.querySelector(\'[data-history-index="1"] [data-row-main]\').focus(); return true')
     dispatch_key(execute, None, 'i', code='KeyI')
-    wait(lambda: execute('return document.querySelector(".clip-editor textarea")?.value === "vi-row-218"'), 'i edits the focused row')
+    wait(lambda: vi_text(execute) == 'vi-row-218', 'i edits the focused row')
     dispatch_key(execute, None, 'Escape', code='Escape')
     wait(lambda: execute('return document.activeElement.closest("[data-history-index]")?.dataset.historyIndex === "1"'), 'editor returns focus to its row')
     dispatch_key(execute, None, 'd', code='KeyD')
@@ -398,12 +527,12 @@ def run_post_restart(invoke, invoke_current, execute, execute_main, click, close
     dispatch_key(execute, '.history-scroll', 'g', code='KeyG')
     wait(lambda: execute('return document.querySelector(".clip-row.selected")?.dataset.historyIndex === "0"'), 'explicitly selected index 0')
     dispatch_key(execute, '.history-scroll', ' ', code='Space')
-    wait(lambda: execute('return document.querySelector(".history-panel").hidden === true'), 'Space keeps preview')
+    wait(lambda: execute('return !!document.querySelector(".detail-panel")'), 'Space opens preview')
     # Inside preview, Vi keys do nothing.
     dispatch_key(execute, None, 'd', code='KeyD')
     dispatch_key(execute, None, 'd', code='KeyD')
     dispatch_key(execute, None, 'Escape', code='Escape')
-    wait(lambda: execute('return document.querySelector(".history-panel").hidden === false'), 'Escape closes preview')
+    wait(lambda: execute('return !document.querySelector(".detail-panel")'), 'Escape closes preview')
 
     # Non-row control (.row-more) ignores Vi keys.
     execute('document.querySelector(".clip-row .row-more").focus({ preventScroll: true }); return true')
@@ -432,7 +561,7 @@ def run_post_restart(invoke, invoke_current, execute, execute_main, click, close
     dispatch_key(execute, '.history-scroll', 'd', code='KeyD')
     wait(
         lambda: execute(
-            'return document.querySelector(".capture-toggle [aria-live=polite]")?.textContent === String(arguments[0]) && !!document.querySelector(".toast .text-button")',
+            'return document.querySelector(".uc-status-summary")?.textContent === arguments[0] + " 条记录" && !!document.querySelector(".toast .text-button")',
             [total_expected - 1],
         ),
         'dd moves single selected record to Trash with undo',
@@ -440,7 +569,7 @@ def run_post_restart(invoke, invoke_current, execute, execute_main, click, close
     click('.toast .text-button')
     wait(
         lambda: execute(
-            'return document.querySelector(".capture-toggle [aria-live=polite]")?.textContent === String(arguments[0])',
+            'return document.querySelector(".uc-status-summary")?.textContent === arguments[0] + " 条记录"',
             [total_expected],
         ),
         'undo restores dd record',
@@ -457,7 +586,7 @@ def run_post_restart(invoke, invoke_current, execute, execute_main, click, close
     dispatch_key(execute, '.history-scroll', 'd', code='KeyD')
     dispatch_key(execute, '.history-scroll', 'd', code='KeyD')
     assert execute(
-        'return document.querySelector(".capture-toggle [aria-live=polite]")?.textContent === String(arguments[0])',
+        'return document.querySelector(".uc-status-summary")?.textContent === arguments[0] + " 条记录"',
         [total_expected],
     ), 'multi-selection blocks vi dd'
     rev_before_yy = execute('return document.querySelector(".clip-row")?.dataset.clipRevision')
@@ -482,7 +611,7 @@ def run_post_restart(invoke, invoke_current, execute, execute_main, click, close
     dispatch_key(execute, '.history-scroll', 'd', code='KeyD')
     wait(
         lambda: execute(
-            'return document.querySelector(".capture-toggle [aria-live=polite]")?.textContent === String(arguments[0])',
+            'return document.querySelector(".uc-status-summary")?.textContent === arguments[0] + " 条记录"',
             [total_expected - 1],
         ),
         'record moved to trash',
@@ -507,7 +636,7 @@ def run_post_restart(invoke, invoke_current, execute, execute_main, click, close
     click('.action-menu button[value="all"]')
     wait(
         lambda: execute(
-            'return document.querySelector(".capture-toggle [aria-live=polite]")?.textContent === String(arguments[0])',
+            'return document.querySelector(".uc-status-summary")?.textContent === arguments[0] + " 条记录"',
             [total_expected - 1],
         ),
         'returned to all history',
@@ -539,9 +668,9 @@ def run_post_restart(invoke, invoke_current, execute, execute_main, click, close
     close_settings()
     wait(lambda: execute_main('return document.querySelector(".history-scroll") !== null'), 'back on main after opt-out')
     execute('document.querySelector(".history-scroll").focus({ preventScroll: true }); return true')
-    before_optout = execute('return document.querySelector(".clip-row.selected")?.dataset.historyIndex')
     dispatch_key(execute, '.history-scroll', 'j', code='KeyJ')
-    assert execute('return document.querySelector(".clip-row.selected")?.dataset.historyIndex') == before_optout, 'opt-out disables vi keys'
+    wait(lambda: execute('return document.activeElement === document.querySelector("#history-search") && document.activeElement.value === "j"'),
+         'opting out restores type-to-search instead of Vi navigation')
 
     print(
         'PASS vi-mode: opt-out default, settings/draft/restore persistence, immediate open/wake, empty/grid/filtered/cross-page G/gg/j/k, gap blocking, races, yy/p/dd/i/Space, Trash & guard blocks',

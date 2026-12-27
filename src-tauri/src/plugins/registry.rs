@@ -339,6 +339,22 @@ fn read(path: &Path, max: usize) -> Result<Vec<u8>, Error> {
 }
 
 impl Registry {
+    pub(super) fn v1_profile(&self, package: &Package, action: &Action) -> engine::V1Profile {
+        use engine::V1Profile;
+        let id = package.manifest.id.as_str();
+        let profile = match (id, action.id.as_str()) {
+            ("app.uclip.clip-item-encode", "qr") => V1Profile::QrEncoder,
+            ("app.uclip.qr-scanner", "scan") => V1Profile::QrScanner,
+            _ => return V1Profile::Standard,
+        };
+        // Only the exact bundled manifest and module qualify, including after restart.
+        if self.allows_transform(id, &package.digest(), &action.id) {
+            profile
+        } else {
+            V1Profile::Standard
+        }
+    }
+
     pub(super) fn allows_transform(&self, id: &str, digest: &str, action: &str) -> bool {
         self.entry(id, digest).is_ok_and(|entry| {
             entry.enabled
@@ -632,10 +648,58 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::{execute_package, Content};
     use uclip_core::ClipPayload;
 
     const ENCODER: &str = "app.uclip.clip-item-encode";
     const SCANNER: &str = "app.uclip.qr-scanner";
+
+    #[test]
+    fn qr_profile_requires_the_bundled_module_even_with_the_same_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::open(dir.path()).unwrap();
+        for id in [ENCODER, SCANNER] {
+            let digest = registry.bundled[id].digest();
+            registry.change(id, &digest, Change::Install).unwrap();
+            let other = &registry.bundled["app.uclip.redact"];
+            let package = Arc::new(Package {
+                manifest: registry.bundled[id].manifest.clone(),
+                wasm: other.wasm.clone(),
+                sha256: other.sha256.clone(),
+            });
+            package.validate().unwrap();
+            registry.installed.get_mut(id).unwrap().package = package.clone();
+            assert_eq!(
+                registry.v1_profile(&package, &package.manifest.actions[0]),
+                engine::V1Profile::Standard
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_qr_round_trips_a_full_byte_mode_symbol_without_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::open(dir.path()).unwrap();
+        for id in [ENCODER, SCANNER] {
+            let digest = registry.bundled[id].digest();
+            registry.change(id, &digest, Change::Install).unwrap();
+        }
+        registry.persist().unwrap();
+        let registry = Registry::open(dir.path()).unwrap();
+        let encoder = &registry.installed[ENCODER].package;
+        let scanner = &registry.installed[SCANNER].package;
+        // Version 40-L holds 2953 bytes in byte mode. Keep the Unicode and
+        // trailing whitespace at the end so a shortened result cannot pass.
+        let suffix = "中文🌍\r\n  ";
+        let text = "x".repeat(2953 - suffix.len()) + suffix;
+        let encode = |input| execute_package(&registry, encoder, 0, ClipPayload::Text(input));
+        let (Content::Legacy(image), _, _) = encode(text.clone()).unwrap() else {
+            panic!("expected an image");
+        };
+        let (_, _, decoded) = execute_package(&registry, scanner, 0, image).unwrap();
+        assert_eq!(decoded, text);
+        assert_eq!(encode(text + "x"), Err(Error::Limit));
+    }
 
     #[test]
     fn changed_native_ocr_requires_a_new_grant_without_breaking_other_plugins() {

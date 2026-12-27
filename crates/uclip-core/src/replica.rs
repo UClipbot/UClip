@@ -1,3 +1,5 @@
+pub(crate) mod legacy_host;
+
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashSet},
@@ -8,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{AppError, ClipPayload, ClipVersion, ErrorCode, Storage, SyncCapacity};
+use crate::{
+    AppError, ClipPayload, ClipVersion, ErrorCode, Storage, SyncCapacity, SyncRecordField,
+};
 
 pub(crate) const MAX_ENTITIES: u32 = 25_000;
 const MAX_PAYLOAD_BYTES: i64 = 2 * 1024 * 1024 * 1024;
@@ -106,7 +110,8 @@ pub enum ReplicaBody {
         file: Option<Box<FileTicket>>,
         #[serde(default)]
         note: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        // Keep every position even if a compact serializer is used.
+        #[serde(default)]
         labels: Option<Box<str>>,
         #[serde(default)]
         source_host: Option<String>,
@@ -679,18 +684,26 @@ impl ReplicaStamp {
     }
 }
 
+pub enum ReplicaApply {
+    Applied,
+    Unchanged,
+    Rejected(SyncRecordField),
+}
+
 impl ReplicaEntry {
-    fn validate(&self) -> Result<(), AppError> {
-        self.stamp.validate()?;
+    fn validate_body(&self) -> Result<(), SyncRecordField> {
+        use SyncRecordField as Field;
         if self.stamp.removed != self.body.is_none() {
-            return Err(invalid());
+            return Err(Field::Body);
         }
         match (&self.stamp.id.kind, &self.body) {
             (_, None) => Ok(()),
             (ReplicaType::Collection, Some(ReplicaBody::Collection { name, sequence, .. })) => {
-                crate::collections::collection_name(name)?;
-                if name.trim() != name || !(0..i64::MAX).contains(sequence) {
-                    return Err(invalid());
+                if name.trim() != name || crate::collections::collection_name(name).is_err() {
+                    return Err(Field::Name);
+                }
+                if !(0..i64::MAX).contains(sequence) {
+                    return Err(Field::Sequence);
                 }
                 Ok(())
             }
@@ -713,26 +726,35 @@ impl ReplicaEntry {
                     ..
                 }),
             ) => {
-                if crate::workflow::Labels::parse(labels.as_deref()).is_err()
-                    || collection.as_deref().is_some_and(|id| !canonical_uuid(id))
-                    || !(*captured_at >= 0 && (0..i64::MAX).contains(sequence))
-                    || source_host
-                        .as_deref()
-                        .is_some_and(|h| !crate::history::valid_host(h))
-                    || source_app.as_ref().is_some_and(|name| {
-                        name.trim().is_empty()
-                            || name.len() > 256
-                            || name.chars().any(char::is_control)
-                    })
-                    || note.as_deref().is_some_and(|value| {
-                        crate::history::normalize_note(Some(value))
-                            .ok()
-                            .flatten()
-                            .as_deref()
-                            != Some(value)
-                    })
+                crate::workflow::Labels::parse(labels.as_deref()).map_err(|_| Field::Labels)?;
+                if collection.as_deref().is_some_and(|id| !canonical_uuid(id)) {
+                    return Err(Field::Collection);
+                }
+                if *captured_at < 0 {
+                    return Err(Field::CapturedAt);
+                }
+                if !(0..i64::MAX).contains(sequence) {
+                    return Err(Field::Sequence);
+                }
+                if source_host
+                    .as_deref()
+                    .is_some_and(|h| !crate::history::valid_host(h))
                 {
-                    return Err(invalid());
+                    return Err(Field::SourceHost);
+                }
+                if source_app.as_ref().is_some_and(|name| {
+                    name.trim().is_empty() || name.len() > 256 || name.chars().any(char::is_control)
+                }) {
+                    return Err(Field::SourceApp);
+                }
+                if note.as_deref().is_some_and(|value| {
+                    crate::history::normalize_note(Some(value))
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        != Some(value)
+                }) {
+                    return Err(Field::Note);
                 }
                 match (kind.as_str(), width, height, file) {
                     ("text", None, None, None)
@@ -750,7 +772,7 @@ impl ReplicaEntry {
                         {
                             return Ok(());
                         }
-                        Err(invalid())
+                        Err(Field::Image)
                     }
                     ("files", None, None, Some(ticket))
                         if data.is_empty()
@@ -759,16 +781,19 @@ impl ReplicaEntry {
                             && text.len() <= 2 + 256 * (6 * 32768 + 3) =>
                     {
                         let paths: Vec<String> =
-                            serde_json::from_str(text).map_err(|_| invalid())?;
+                            serde_json::from_str(text).map_err(|_| Field::Files)?;
                         if portable_paths(&paths) {
                             return Ok(());
                         }
-                        Err(invalid())
+                        Err(Field::Files)
                     }
-                    _ => Err(invalid()),
+                    ("text", ..) => Err(Field::Text),
+                    ("image", ..) => Err(Field::Image),
+                    ("files", ..) => Err(Field::Files),
+                    _ => Err(Field::Body),
                 }
             }
-            _ => Err(invalid()),
+            _ => Err(Field::Body),
         }
     }
 }
@@ -886,7 +911,7 @@ fn save_head(tx: &Transaction<'_>, entry: &ReplicaEntry) -> Result<(), AppError>
         Some(ReplicaBody::Clip { text, data, .. }) => (text.len() + data.len()) as i64,
         _ => 0,
     };
-    let body = rmp_serde::to_vec(&entry.body).map_err(|_| storage_error())?;
+    let body = rmp_serde::to_vec_named(&entry.body).map_err(|_| storage_error())?;
     tx.execute(
         "INSERT INTO replica_heads(kind,id,key,writer,counter,clock,removed,body,payload_bytes,changed_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
@@ -972,7 +997,8 @@ fn read_head(
 /// immutable body before exporting it.
 fn flush_pending(tx: &Transaction<'_>, stamp: ReplicaStamp) -> Result<ReplicaEntry, AppError> {
     let entry = entry_for_stamp(tx, stamp)?;
-    entry.validate()?;
+    entry.stamp.validate()?;
+    entry.validate_body().map_err(|_| invalid())?;
     save_head(tx, &entry)?;
     let id = &entry.stamp.id;
     tx.execute(
@@ -1222,7 +1248,10 @@ fn normalize_names(conn: &rusqlite::Connection) -> Result<bool, AppError> {
 fn enroll(tx: &Transaction<'_>, from_now: bool) -> Result<(), AppError> {
     if !enrolled(tx)? {
         if from_now {
-            tx.execute("INSERT INTO replica_local_clips SELECT id FROM clips", [])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO replica_local_clips SELECT id FROM clips",
+                [],
+            )?;
         }
         tx.execute_batch(
             &format!("UPDATE replica_state SET counter=1,enrolled=1,change_time={CHANGE_TIME} WHERE singleton=1;
@@ -1317,6 +1346,48 @@ impl Storage {
             matches!(mode, crate::SyncJoinMode::NewRecords),
             Some(mode),
         )
+    }
+
+    /// Switch in one writer transaction. Leave the old group's clocks, deletions and
+    /// file grants in the backup, never in the new group's inventory.
+    pub(crate) fn switch_replica_profile(
+        &mut self,
+        profile: String,
+        mode: crate::SyncJoinMode,
+        device: Uuid,
+    ) -> Result<std::path::PathBuf, AppError> {
+        if profile.len() > 16384 || matches!(mode, crate::SyncJoinMode::Replace) {
+            return Err(invalid());
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !enrolled(&tx)? {
+            return Err(AppError::new(ErrorCode::Conflict));
+        }
+        // Only locally granted file tickets can safely be recreated from local paths.
+        // Keep foreign references local even when the user opts to merge old clips.
+        tx.execute_batch(
+            "DELETE FROM replica_files WHERE device=(SELECT device FROM replica_state)
+               AND EXISTS(SELECT 1 FROM replica_grant_refs r JOIN replica_grants g USING(token)
+                 JOIN clips c ON c.id=r.id WHERE r.id=replica_files.id
+                 AND r.token=replica_files.token AND g.paths=c.text);
+             INSERT OR IGNORE INTO replica_local_clips SELECT id FROM replica_files JOIN clips USING(id);
+             DELETE FROM replica_grant_refs;
+             DELETE FROM replica_grants;
+             DELETE FROM replica_heads;
+             DELETE FROM replica_entities;
+             DELETE FROM replica_names;",
+        )?;
+        tx.execute(
+            "UPDATE replica_state SET device=?1,profile=?2,enrolled=0 WHERE singleton=1",
+            params![device.to_string(), profile],
+        )?;
+        enroll(&tx, matches!(mode, crate::SyncJoinMode::NewRecords))?;
+        let path = std::path::Path::new(tx.path().ok_or_else(storage_error)?);
+        let backup = crate::archive::backup(path)?;
+        tx.commit()?;
+        Ok(backup)
     }
 
     fn write_replica_profile(
@@ -1521,15 +1592,33 @@ impl Storage {
     }
 
     pub fn apply_replica_entry(&mut self, incoming: ReplicaEntry) -> Result<bool, AppError> {
-        incoming.validate()?;
+        match self.receive_replica_entry(incoming)? {
+            ReplicaApply::Applied => Ok(true),
+            ReplicaApply::Unchanged => Ok(false),
+            ReplicaApply::Rejected(_) => Err(invalid()),
+        }
+    }
+
+    pub(crate) fn receive_replica_entry(
+        &mut self,
+        mut incoming: ReplicaEntry,
+    ) -> Result<ReplicaApply, AppError> {
+        incoming.stamp.validate()?;
+        let repair = legacy_host::recover(&mut incoming);
+        if let Err(field) = incoming.validate_body() {
+            return Ok(ReplicaApply::Rejected(field));
+        }
         let tx = self.connection.transaction()?;
         if !enrolled(&tx)? {
             return Err(AppError::new(ErrorCode::Unavailable));
         }
-        let id = &incoming.stamp.id;
         let IncomingAction::Apply { replacing } = incoming_action(&tx, &incoming.stamp)? else {
-            return Ok(false);
+            return Ok(ReplicaApply::Unchanged);
         };
+        if repair.is_some() {
+            legacy_host::advance(&tx, &mut incoming.stamp)?;
+        }
+        let id = &incoming.stamp.id;
         tx.execute(
             "DELETE FROM replica_entities WHERE kind=?1 AND id=?2",
             params![id.kind as i64, id.id],
@@ -1541,6 +1630,9 @@ impl Storage {
         save_head(&tx, &incoming)?;
         tx.execute("UPDATE replica_state SET applying=1 WHERE singleton=1", [])?;
         project_entry(&tx, &incoming, replacing, ClipProjectionSchema::Current)?;
+        if let Some(repair) = repair {
+            repair.backup(&tx, &id.id)?;
+        }
         if id.kind == ReplicaType::Collection {
             if incoming
                 .body
@@ -1574,7 +1666,7 @@ impl Storage {
             [],
         )?;
         tx.commit()?;
-        Ok(true)
+        Ok(ReplicaApply::Applied)
     }
 
     pub fn remote_file_ticket(&self, id: &str) -> Result<Option<FileTicket>, AppError> {
@@ -1697,6 +1789,76 @@ mod tests {
 
     thread_local! {
         pub(super) static CAPACITY_CHECKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn materialized_clip_preserves_host_and_labels_on_repeat_export() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Storage::open(&directory.path().join("history.sqlite3")).unwrap();
+        store.source_host = Some("MacBook1".into());
+        store.save_replica_profile("group".into(), false).unwrap();
+        for labels in [None, Some(r#"{"title":"Book","tags":["dev"]}"#)] {
+            let id = store.create_text("example".into()).unwrap();
+            store
+                .connection
+                .execute("UPDATE clips SET labels=?1 WHERE id=?2", (labels, &id))
+                .unwrap();
+            let stamp = store
+                .replica_inventory()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id.id == id)
+                .unwrap();
+            let first = store.replica_entry(&stamp).unwrap().unwrap();
+            let repeated = store.replica_entry(&stamp).unwrap().unwrap();
+            let Some(super::ReplicaBody::Clip {
+                source_host,
+                labels: actual,
+                ..
+            }) = &repeated.body
+            else {
+                panic!()
+            };
+            assert_eq!(actual.as_deref(), labels);
+            assert_eq!(source_host.as_deref(), Some("MacBook1"));
+            assert!(first.body == repeated.body);
+            let compact = rmp_serde::to_vec(&first.body).unwrap();
+            assert!(
+                rmp_serde::from_slice::<Option<super::ReplicaBody>>(&compact).unwrap()
+                    == first.body
+            );
+        }
+    }
+
+    #[test]
+    fn failed_group_switch_rolls_back_history_membership_and_replica_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Storage::open(&directory.path().join("history.sqlite3")).unwrap();
+        store.save_replica_profile("old".into(), false).unwrap();
+        let id = store.create_text("existing record".into()).unwrap();
+        let device = store.replica_device().unwrap();
+        let stamp = store.replica_inventory().unwrap().pop().unwrap();
+        store.replica_entry(&stamp).unwrap().unwrap();
+        store
+            .connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER simulate_switch_failure BEFORE UPDATE ON replica_state
+             WHEN NEW.enrolled=1 AND OLD.enrolled=0 BEGIN SELECT RAISE(ABORT,'fail switch'); END;",
+            )
+            .unwrap();
+        assert!(store
+            .switch_replica_profile(
+                "next".into(),
+                crate::SyncJoinMode::NewRecords,
+                uuid::Uuid::new_v4()
+            )
+            .is_err());
+        assert_eq!(store.replica_profile().unwrap().as_deref(), Some("old"));
+        assert_eq!(store.replica_device().unwrap(), device);
+        assert_eq!(store.replica_local_only_count().unwrap(), 0);
+        assert_eq!(store.replica_inventory().unwrap().len(), 1);
+        assert!(store.replica_entry(&stamp).unwrap().is_some());
+        assert!(store.read_clip(&id).is_ok());
     }
 
     #[test]

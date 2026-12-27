@@ -1,5 +1,5 @@
 //! Provider tool definitions and validation. No clipboard data is sent back to the model.
-use super::AiError;
+use super::{AiError, Script, ScriptLanguage};
 use chrono::{Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,6 +27,7 @@ pub enum Reply {
     Search(Filters),
     Trash(Filters),
     Questions(Vec<Question>),
+    Script(Script),
 }
 
 // A missing filter is optional. An explicit null is an invalid argument and
@@ -101,9 +102,11 @@ pub struct Filters {
 
 pub(super) fn instructions(previous_matches: Option<usize>) -> String {
     let mut instructions = format!(
-        "{}\nToday is {} in the user's local time.",
+        "{}\nToday is {} in the user's local time. Host OS: {}. Shell: {}.",
         include_str!("uclip.md"),
-        Local::now().date_naive()
+        Local::now().date_naive(),
+        std::env::consts::OS,
+        ScriptLanguage::Shell.interpreter()
     );
     if let Some(count) = previous_matches {
         instructions.push_str(&format!(
@@ -190,7 +193,23 @@ pub(super) fn definitions() -> Value {
     json!([
         function("search_history", "Show matching active clips in UClip, combining filters with AND.", search),
         function("trash_history", "Preview moving matching unpinned clips to Trash for user confirmation. Requires a content, kind, source, date or collection filter. All filters use AND.", literal),
-        ask_user
+        ask_user,
+        {
+            "type": "function",
+            "function": {
+                "name": "run_script",
+                "description": "Propose a script when computation or local automation helps. Choose the language yourself. UClip controls authorization and shows the output directly to the user.",
+                "parameters": {
+                    "type":"object", "additionalProperties":false,
+                    "required":["language","purpose","code"],
+                    "properties":{
+                        "language":{"type":"string","enum":["javascript","python","shell"]},
+                        "purpose":{"type":"string","description":"One brief line in the user's language, including any file changes or network access."},
+                        "code":{"type":"string","description":"Complete source, no Markdown. JavaScript: synchronous function body returning a string, with input.prompt and input.texts. Python 3 or host shell: read optional JSON input from stdin and print the final answer as UTF-8."}
+                    }
+                }
+            }
+        }
     ])
 }
 
@@ -356,6 +375,9 @@ pub(super) fn parse_call(calls: &Value) -> Result<Reply, AiError> {
             Ok(Reply::Trash(filters))
         }
         Some("ask_user") => parse_ask_user(&function["arguments"]),
+        Some("run_script") => Ok(Reply::Script(
+            parse_object_args::<Script>(&function["arguments"])?.validate()?,
+        )),
         _ => Err(AiError::Response),
     }
 }
@@ -548,6 +570,28 @@ mod tests {
 
     fn call(name: &str, args: Value) -> Result<Reply, AiError> {
         parse_call(&json!([{"function":{"name":name,"arguments":args}}]))
+    }
+
+    #[test]
+    fn script_requires_a_single_reviewable_proposal_without_extra_fields() {
+        let valid =
+            json!({"language":"javascript","purpose":"Add numbers","code":"return String(1+2);"});
+        for args in [valid.clone(), Value::String(valid.to_string())] {
+            assert!(matches!(call("run_script", args), Ok(Reply::Script(_))));
+        }
+        for (field, value) in [
+            ("language", json!("sh -c")),
+            ("purpose", json!(" ")),
+            ("code", json!("")),
+            ("code", json!("a\u{202e}b")),
+            ("code", json!("x".repeat(16385))),
+            ("input", json!({})),
+            ("approved", json!(true)),
+        ] {
+            let mut args = valid.clone();
+            args[field] = value;
+            assert_eq!(call("run_script", args), Err(AiError::Response));
+        }
     }
 
     #[test]
@@ -750,7 +794,8 @@ mod tests {
     fn schema_exposes_regex_and_format_only_on_search_history_and_adds_ask_user() {
         let defs = definitions();
         let list = defs.as_array().unwrap();
-        assert_eq!(list.len(), 3);
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[3]["function"]["name"], "run_script");
 
         let search_props = list[0]["function"]["parameters"]["properties"]
             .as_object()

@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
 use crate::{AppError, ErrorCode, Language, SettingsSnapshot, Theme, UpdateSettings};
 
-pub const SCHEMA_VERSION: u32 = 33;
+pub const SCHEMA_VERSION: u32 = 34;
 pub(crate) const APPLICATION_ID: i64 = 0x434c4e58; // Stable database format ID (CLNX), independent of the product name.
 
 /// Owned by one dedicated worker. No Tauri handles or frontend state enter storage.
@@ -340,6 +340,10 @@ impl Storage {
         if version < 33 {
             crate::workflow::migrate(&tx)?;
             tx.pragma_update(None, "user_version", 33)?;
+        }
+        if version < 34 {
+            crate::replica::legacy_host::migrate(&tx)?;
+            tx.pragma_update(None, "user_version", 34)?;
         }
         tx.commit()?;
         connection.pragma_update(None, "journal_mode", "WAL")?;

@@ -547,6 +547,20 @@ fn full_history_uses_one_snapshot_while_the_output_pipe_is_blocked() {
 }
 
 #[test]
+fn ordinary_join_keeps_the_current_group_and_rejects_lan_before_discovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let library = temp.path().join("profile");
+    successful(run(&library, &["sync", "create"], b""));
+    let before = successful(run(&library, &["sync", "status"], b""));
+    let status: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    assert!(status["groupId"].as_str().is_some_and(|id| id.len() == 14));
+    assert!(!String::from_utf8_lossy(&before).contains("uclip1-"));
+    let rejected = run(&library, &["sync", "join"], b"12345678");
+    assert_eq!(rejected.status.code(), Some(4));
+    assert_eq!(successful(run(&library, &["sync", "status"], b"")), before);
+}
+
+#[test]
 fn configures_remote_transport_offline_and_keeps_the_secret_out_of_status() {
     let temp = tempfile::tempdir().unwrap();
     let library = temp.path().join("profile");
@@ -909,6 +923,77 @@ fn image_get_on_a_terminal_previews_unless_raw() {
     assert_eq!(successful(on_tty("--position 1 --raw").unwrap()), png);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn active_image_probe_uses_the_rendering_tty_and_preserves_picker_keys() {
+    use std::io::{BufReader, ErrorKind};
+
+    let temp = tempfile::tempdir().unwrap();
+    let library = temp.path().join("profile");
+    let png = uclip_runtime::clipboard_native::png(1, 1, vec![50, 100, 200, 255]).unwrap();
+    let id = successful(run(&library, &["save", "--image", "-"], &png));
+    let output = temp.path().join("selection");
+
+    // script supplies a controlling terminal. Keep the picker's stdout
+    // separate so any probe or frame accidentally written there fails.
+    for (command, respond, expected) in [
+        ("get latest", false, 0),
+        ("get latest", true, 1),
+        ("i --print-id > \"$SELECTION\"", true, 2),
+    ] {
+        let script = format!(
+            "stty rows 20 cols 100; saved=$(stty -g); \
+             timeout --foreground 6 \"$UCLIP_BIN\" {command} && test \"$(stty -g)\" = \"$saved\""
+        );
+        let child = Command::new("script")
+            .args(["-E", "never", "-qefc", &script, "/dev/null"])
+            .env("SHELL", "/bin/sh")
+            .env("UCLIP_BIN", UCLIP)
+            .env("SELECTION", &output)
+            .env("UCLIP_DATA_DIR", &library)
+            .env("TERM", "xterm-256color")
+            .env("TERM_PROGRAM", "vscode")
+            .env_remove("UCLIP_IMAGE_PROTOCOL")
+            .env_remove("TMUX")
+            .env_remove("STY")
+            .env_remove("ZELLIJ")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Err(e) if e.kind() == ErrorKind::NotFound => return,
+            other => other.unwrap(),
+        };
+        let mut input = child.stdin.take().unwrap();
+        let mut screen = Vec::new();
+        let mut frames = 0;
+        for byte in BufReader::new(child.stdout.take().unwrap()).bytes() {
+            screen.push(byte.unwrap());
+            if respond && screen.ends_with(b"\x1b[c") {
+                input.write_all(b"\x1b_Gi=31;").unwrap();
+                input
+                    .write_all(b"OK\x1b\\\x1b[6;24;12t\x1b[?62;4c")
+                    .unwrap();
+            }
+            if screen.ends_with(b"\x1b_Ga=T,") {
+                frames += 1;
+                if command.starts_with('i') {
+                    input
+                        .write_all(if frames == 1 { b"v" } else { b"\r" })
+                        .unwrap();
+                }
+            }
+        }
+        assert!(child.wait().unwrap().success());
+        let screen = String::from_utf8(screen).unwrap();
+        assert_eq!(screen.matches("a=q,").count(), 1);
+        assert_eq!(frames, expected);
+        assert!(!screen.contains("Gi=31;OK"));
+        assert_eq!(screen.contains('▀'), !respond);
+    }
+    assert_eq!(std::fs::read(output).unwrap(), id);
+}
+
 #[cfg(unix)]
 #[test]
 fn zsh_picker_returns_an_editable_line_without_executing_it() {
@@ -916,6 +1001,15 @@ fn zsh_picker_returns_an_editable_line_without_executing_it() {
     let library = temp.path().join("profile");
     let body = "  echo '中文' $(touch executed) \\n\n\n";
     successful(run(&library, &["save"], body.as_bytes()));
+    let file = temp.path().join("doc.txt");
+    std::fs::write(&file, b"content").unwrap();
+    successful(run(
+        &library,
+        &["save", "--reference", file.to_str().unwrap()],
+        b"",
+    ));
+    let png = uclip_runtime::clipboard_native::png(1, 1, vec![1, 2, 3, 255]).unwrap();
+    successful(run(&library, &["save", "--image", "-"], &png));
 
     // Run the generated integration and the real picker under Zsh's own PTY.
     // Capture the next editable line before accepting any more input.
@@ -927,6 +1021,9 @@ fn zsh_picker_returns_an_editable_line_without_executing_it() {
         zpty -b picker zsh -f -i
         trap 'zpty -d picker' EXIT
         zpty -w picker 'stty rows 30 cols 100; setopt nounset; source <(command uclip shell zsh)'
+        # Capture the line after each real Tab without executing the command.
+        zpty -w picker 'capture() { print -r -- "$BUFFER" >>completed; BUFFER=""; }; zle -N capture; bindkey "^G" capture'
+        zpty -w -n picker $'uclip inter\t\x07uclip i --no-v\t\x07uclip sync sta\t\x07uclip completion z\t\x07'
         zpty -w picker 'uclip i --print-text; print -r -- $? >raw-status'
         zpty -w picker 'zle-line-init() { print -rn -- "$BUFFER" >buffer; BUFFER=""; : >done; }; zle -N zle-line-init; uclip i'
         screen=''
@@ -934,8 +1031,8 @@ fn zsh_picker_returns_an_editable_line_without_executing_it() {
             (( SECONDS < 10 )) || { print -ru2 -- "${(V)screen}"; exit 1; }
             if zpty -r picker chunk; then
                 screen+=$chunk
-                if [[ $screen == *'Vi [NORMAL]'* ]]; then
-                    zpty -w -n picker $'\r'
+                if [[ $screen == *'Vi [NORMAL]'*'[image]'*'[files]'*'[text]'* ]]; then
+                    zpty -w -n picker $'/echo\r'
                     screen=''
                 fi
             else
@@ -958,6 +1055,19 @@ fn zsh_picker_returns_an_editable_line_without_executing_it() {
         Ok(out) if out.status.code() == Some(77) => return,
         output => successful(output.unwrap()),
     };
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("completed"))
+            .unwrap()
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>(),
+        [
+            "uclip interactive",
+            "uclip i --no-vi",
+            "uclip sync status",
+            "uclip completion zsh"
+        ]
+    );
     assert_eq!(
         std::fs::read_to_string(temp.path().join("raw-status")).unwrap(),
         "2\n"

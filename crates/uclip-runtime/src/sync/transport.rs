@@ -5,8 +5,9 @@ use std::{
 
 use serde::{de::DeserializeOwned, Serialize};
 use uclip_core::{
-    validate_replica_paste_order, AppError, CoreService, ErrorCode, ReplicaBody, ReplicaEntry,
-    ReplicaPasteOrder, ReplicaStamp, ReplicaType, SyncRemoteProgress,
+    validate_replica_paste_order, AppError, CoreService, ErrorCode, ReplicaApply, ReplicaBody,
+    ReplicaEntry, ReplicaPasteOrder, ReplicaStamp, ReplicaType, SyncPartial, SyncRecordField,
+    SyncRecordIssue, SyncRemoteProgress,
 };
 
 pub(super) const MAX_RECORD: usize = 52 * 1024 * 1024;
@@ -81,6 +82,10 @@ pub(super) trait ReplicaTransport {
     fn inline_removals(&self) -> bool {
         false
     }
+    fn quarantined(&self, _stamp: &ReplicaStamp) -> Option<SyncRecordField> {
+        None
+    }
+    fn quarantine(&mut self, _stamp: &ReplicaStamp, _field: SyncRecordField) {}
     fn fetch_source(&self, _stamp: &ReplicaStamp) -> FetchSource<'_> {
         FetchSource::Single
     }
@@ -188,19 +193,27 @@ fn finish_batch(
     keep_going
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct SyncRound {
+    pub records: u32,
+    pub partial: Option<SyncPartial>,
+}
+
 /// All backends run the same pull, causal merge and push through the SQLite owner.
 pub(super) fn reconcile(
     core: &CoreService,
     transport: &mut impl ReplicaTransport,
 ) -> Result<bool, AppError> {
-    reconcile_with_progress(core, transport, |_| {}).map(|records| records.is_some())
+    reconcile_with_progress(core, transport, |_| {})
+        .map(|round| round.is_some_and(|round| round.partial.is_none()))
 }
 
 pub(super) fn reconcile_with_progress(
     core: &CoreService,
     transport: &mut impl ReplicaTransport,
     mut progress: impl FnMut(SyncRemoteProgress),
-) -> Result<Option<u32>, AppError> {
+) -> Result<Option<SyncRound>, AppError> {
+    let mut rejected = BTreeMap::new();
     let mut pending = false;
     let mut failed = None;
     progress(SyncRemoteProgress::Checking);
@@ -285,10 +298,19 @@ pub(super) fn reconcile_with_progress(
             processed += batch.len();
             let needed =
                 block(core.needed_replica_entries(batch.iter().copied().cloned().collect()))?;
-            if needed.is_empty() {
+            let batch: Vec<_> = needed
+                .iter()
+                .filter(|stamp| {
+                    if let Some(field) = transport.quarantined(stamp) {
+                        rejected.entry(stamp.id.clone()).or_insert(field);
+                        return false;
+                    }
+                    true
+                })
+                .collect();
+            if batch.is_empty() {
                 continue;
             }
-            let batch: Vec<_> = needed.iter().collect();
             let entries = transport.fetch_batch(&batch);
             if entries.len() != batch.len() {
                 return Err(invalid());
@@ -296,8 +318,14 @@ pub(super) fn reconcile_with_progress(
             for (&remote, entry) in batch.iter().zip(entries) {
                 let applied = match entry {
                     Ok(Some(entry)) if entry.stamp == *remote => {
-                        block(core.apply_replica_entry(entry)).map(|_| {
-                            known.insert(remote.id.clone(), remote.clone());
+                        block(core.receive_replica_entry(entry)).map(|outcome| match outcome {
+                            ReplicaApply::Rejected(field) => {
+                                transport.quarantine(remote, field);
+                                rejected.entry(remote.id.clone()).or_insert(field);
+                            }
+                            ReplicaApply::Applied | ReplicaApply::Unchanged => {
+                                known.insert(remote.id.clone(), remote.clone());
+                            }
                         })
                     }
                     Ok(Some(_)) => Err(invalid()),
@@ -385,7 +413,9 @@ pub(super) fn reconcile_with_progress(
             failed.get_or_insert(error);
         }
     }
-    let complete = !pending && failed.is_none();
+    // Partial rounds may publish healthy versions but must not drop older
+    // references, compact data or acknowledge a complete LAN exchange.
+    let complete = !pending && failed.is_none() && rejected.is_empty();
     if complete {
         let candidates = transport.compaction_candidates(&available);
         if !candidates.is_empty() {
@@ -407,10 +437,22 @@ pub(super) fn reconcile_with_progress(
         .count() as u32;
     progress(SyncRemoteProgress::Finalizing);
     let committed = transport.commit(available, complete);
-    match failed {
-        Some(error) => Err(error),
-        None => committed.map(|_| complete.then_some(records)),
+    if let Some(error) = failed {
+        return Err(error);
     }
+    committed?;
+    if pending {
+        return Ok(None);
+    }
+    let partial = (!rejected.is_empty()).then(|| SyncPartial {
+        skipped: rejected.len() as u32,
+        issues: rejected
+            .into_iter()
+            .take(8)
+            .map(|(id, field)| SyncRecordIssue { id: id.id, field })
+            .collect(),
+    });
+    Ok(Some(SyncRound { records, partial }))
 }
 
 #[cfg(test)]
@@ -620,7 +662,13 @@ mod tests {
             .unwrap();
         })
         .unwrap();
-        assert_eq!(records, Some(3));
+        assert_eq!(
+            records,
+            Some(SyncRound {
+                records: 3,
+                partial: None
+            })
+        );
         assert_eq!(transport.fetched, vec![vec![stamp.key()]]);
         assert!(block(local.read_clip(same)).is_ok());
         assert!(block(local.read_clip(missing)).is_ok());

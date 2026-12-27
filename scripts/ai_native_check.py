@@ -110,11 +110,12 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
         shown(selector)
 
     def tool(name, **filters):
-        arguments = filters if name == 'ask_user' else {'kind': 'text', **filters}
+        arguments = filters if name in ('ask_user', 'run_script') else {'kind': 'text', **filters}
         call = dict(name=name, arguments=json.dumps(arguments))
         return {'content': None, 'tool_calls': [{'type': 'function', 'function': call, 'id': 'call_1'}]}
 
     assert not action('ai_settings')['enabled']
+    assert not action('ai_settings')['allowScripts']
     assert not invoke('save_ai_settings', {})['ok']
     prefs = action('get_settings')
     action('update_settings', request=dict(theme='light', language='zh-CN', expectedRevision=prefs['revision']))
@@ -132,6 +133,7 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     wait(lambda: switch('settings'), 'AI settings')
     shown('[data-testid=ai-settings-page]')
     assert not invoke_current('confirm_ai_trash', {'token': 'test'})['ok']
+    assert not invoke_current('confirm_ai_script', {'requestId':'req', 'token':'test'})['ok']
     click('[data-settings-page=sync]')
     shown('#sync-heading')
     action('open_ai_settings')
@@ -516,7 +518,7 @@ print(json.dumps(dict(type='turn.completed')))
             path, auth, body = requests[-1]
             assert path == '/v1/chat/completions' and auth == 'Bearer fixture-token'
             schemas = {t['function']['name']: t['function']['parameters']['properties'] for t in body['tools']}
-            assert set(schemas) == {'search_history', 'trash_history', 'ask_user'}
+            assert set(schemas) == {'search_history', 'trash_history', 'ask_user', 'run_script'}
             assert 'questions' in schemas['ask_user']
             assert {'format', 'regex'} <= schemas['search_history'].keys()
             assert not {'format', 'regex'}.intersection(schemas['trash_history'])
@@ -909,5 +911,50 @@ print(json.dumps(dict(type='turn.completed')))
             assert json.loads(messages[-2]['content'])['remaining'] == 1
             assert execute('return document.querySelectorAll(arguments[0]).length', [row]) == 0
             print('PASS paused scan, fresh approval, retry of only unfinished items and follow-up on partial hits', flush=True)
+            # Only structured proposals can request authorization. The output is local.
+            dialog = '[data-testid=ai-script-dialog]'
+            run_script = '[data-testid=ai-script-run]'
+            js = tool('run_script', language='javascript', purpose='计算 1 到 10 的平方和',
+                      code='const values = Array.from({length: 10}, (_, i) => i + 1);\nreturn String(values.reduce((sum, n) => sum + n * n, 0));')
+            submit('帮我计算 1 到 10 的平方和', js, dialog)
+            assert execute('return document.activeElement.dataset.testid') == 'ai-script-cancel'
+            capture('ai-script-sandbox')
+            click('[data-testid=ai-script-cancel]')
+            wait(lambda: '已拒绝' in transcript(), 'script denied')
+            submit('计算平方和', js, dialog)
+            click(run_script)
+            wait(lambda: '385' in transcript(), 'sandbox result')
+            assert not action('ai_settings')['allowScripts']
+            submit('帮我按长度排列三个单词', tool('run_script', language='python',
+                   purpose='按字符数升序排列并输出单词', code='words = ["blue", "green", "red"]\nprint(", ".join(sorted(words, key=len)))'), dialog)
+            assert not any('385' in m['content'] for m in requests[-1][2]['messages'][1:])
+            capture('ai-script-native')
+            click(run_script)
+            wait(lambda: 'red, blue, green' in transcript(), 'native Python result')
+            submit('再算一次平方和', js, dialog)
+            assert not any('red, blue, green' in m['content'] for m in requests[-1][2]['messages'][1:])
+            click('[data-testid=ai-script-settings]')
+            wait(lambda: switch('settings'), 'script settings')
+            shown('[data-testid=ai-scripts-toggle]')
+            click('[data-testid=ai-scripts-toggle]')
+            click('[data-testid=ai-save-settings]')
+            wait(lambda: invoke_current('ai_settings')['value']['allowScripts'], 'automatic sandbox enabled')
+            execute('document.querySelector(".settings-content").scrollTop = 0')
+            capture('ai-script-settings')
+            close_settings()
+            shown('#ai-prompt-input')
+            submit('直接计算平方和', js, '[data-testid=ai-result]')
+            assert '385' in transcript()
+            assert not execute('return !!document.querySelector(arguments[0])', [dialog])
+            click('[data-testid=ai-copy-result]')
+            wait(lambda: subprocess.run(['xclip', '-selection', 'clipboard', '-o'],
+                                        capture_output=True, timeout=3).stdout == b'385', 'script result copied')
+            click('[data-testid=ai-save-result]')
+            wait(lambda: any(item['preview'] == '385' for item in history()), 'script result saved')
+            submit('用系统脚本显示示例文字', tool('run_script', language='shell',
+                   purpose='在终端输出示例文字', code='echo "sample text"'), dialog)
+            click(run_script)
+            wait(lambda: 'sample text' in transcript(), 'host confirmation still required')
+            print('PASS script denial, one-time approval, automatic sandbox, host confirmation and local-only results', flush=True)
         finally:
             server.shutdown()

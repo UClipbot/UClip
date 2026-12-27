@@ -1,7 +1,8 @@
 import { t, type Locale } from '../i18n';
-import { MAX_HOVER_PLUGINS, type useHistoryDisplay } from '../platform/historyDisplay';
+import { MAX_ROW_PLUGINS, type useHistoryDisplay } from '../platform/historyDisplay';
 import { localizedPluginLabel, type PluginInfo } from '../platform/plugins';
 import { Icon } from './Icon';
+import { PluginGlyph } from './PluginIcon';
 
 export function HistoryDisplaySettings({
   preferences,
@@ -49,13 +50,13 @@ export function HistoryDisplaySettings({
             ),
         )}
         {native && (
-          <div className="hover-plugin-settings">
+          <div className="row-plugin-settings">
             <div className="setting-row">
-              <label htmlFor="hover-plugin-select">{t('hover_plugin_buttons')}</label>
+              <label htmlFor="row-plugin-select">{t('row_plugin_buttons')}</label>
               <select
-                id="hover-plugin-select"
+                id="row-plugin-select"
                 value=""
-                disabled={!available.length || hoverPlugins.length >= MAX_HOVER_PLUGINS}
+                disabled={!available.length || hoverPlugins.length >= MAX_ROW_PLUGINS}
                 onChange={(event) => {
                   if (event.target.value)
                     change({ hoverPlugins: [...hoverPlugins, event.target.value] });
@@ -63,9 +64,7 @@ export function HistoryDisplaySettings({
               >
                 <option value="" disabled>
                   {t(
-                    hoverPlugins.length >= MAX_HOVER_PLUGINS
-                      ? 'hover_plugins_full'
-                      : 'add_hover_plugin',
+                    hoverPlugins.length >= MAX_ROW_PLUGINS ? 'row_plugins_full' : 'add_row_plugin',
                   )}
                 </option>
                 {available.map(({ manifest }) => (
@@ -76,29 +75,29 @@ export function HistoryDisplaySettings({
               </select>
             </div>
             <p className="settings-feedback">
-              {t(enabled.length ? 'hover_plugins_hint' : 'hover_plugins_empty')}
+              {t(enabled.length ? 'row_plugins_hint' : 'row_plugins_empty')}
             </p>
             {hoverPlugins.length > 0 && (
-              <div className="hover-plugin-chips">
+              <div className="row-plugin-chips">
                 {hoverPlugins.map((id) => {
                   const plugin = enabled.find((item) => item.manifest.id === id);
                   const name = plugin ? localizedPluginLabel(plugin.manifest.name, locale) : id;
-                  const label = t('remove_hover_plugin', { 0: name });
+                  const label = t('remove_row_plugin', { 0: name });
                   return (
                     <button
                       key={id}
                       type="button"
-                      className="hover-plugin-chip"
+                      className="row-plugin-chip"
                       onClick={() =>
                         change({ hoverPlugins: hoverPlugins.filter((item) => item !== id) })
                       }
                       aria-label={label}
                       title={label}
                     >
-                      <Icon name="puzzle" size={13} />
+                      <PluginGlyph pluginId={id} />
                       <span>
                         {name}
-                        {!plugin && ' · ' + t('hover_plugin_inactive')}
+                        {!plugin && ' · ' + t('row_plugin_inactive')}
                       </span>
                       <Icon name="close" size={12} />
                     </button>

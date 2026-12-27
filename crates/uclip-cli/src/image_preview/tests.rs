@@ -13,7 +13,7 @@ fn area(cols: u16, rows: u16) -> Viewport {
 
 fn preview(width: u32, height: u32, rgba: Vec<u8>, protocol: Protocol) -> ImagePreview {
     let mut image = ImagePreview::new(width, height, rgba).unwrap();
-    image.protocol = protocol;
+    image.graphics = Graphics::fixed(protocol);
     image
 }
 
@@ -25,14 +25,18 @@ fn graphics(frame: Frame) -> Vec<u8> {
 }
 
 #[test]
-fn auto_detection_and_explicit_overrides_do_not_probe_stdin() {
+fn environment_fallbacks_and_explicit_overrides() {
     let detect = |env: &[(&str, &str)]| {
-        Protocol::detect(|key| {
-            env.iter()
-                .find(|(k, _)| *k == key)
-                .map_or("", |(_, v)| v)
-                .into()
-        })
+        Graphics::detect(
+            |key| {
+                env.iter()
+                    .find(|(k, _)| *k == key)
+                    .map_or("", |(_, v)| v)
+                    .into()
+            },
+            |_| probe::Replies::default(),
+        )
+        .protocol
     };
     assert_eq!(detect(&[]), Protocol::Ansi);
     assert_eq!(detect(&[("TERM", "dumb")]), Protocol::Plain);
@@ -178,7 +182,7 @@ fn fitting_handles_nonstandard_cells_extreme_aspect_ratios_and_tiny_windows() {
         .unwrap();
     assert_eq!((frame.cols, frame.rows), (30, 10));
     let mut out = Vec::new();
-    image.draw(&mut out, 0, 10, 0).unwrap();
+    image.draw(&mut out, 0, 0, 10, 0).unwrap();
     assert!(out.is_empty());
     for (w, h, size) in [(1, 65536, (1, 24)), (65536, 1, (80, 1))] {
         let image = preview(w, h, vec![255; 65536 * 4], Protocol::Ansi);
@@ -188,4 +192,48 @@ fn fitting_handles_nonstandard_cells_extreme_aspect_ratios_and_tiny_windows() {
     assert!(ImagePreview::new(0, 1, Vec::new()).is_err());
     assert!(ImagePreview::new(1, 1, vec![0; 3]).is_err());
     assert!(ImagePreview::new(u32::MAX, u32::MAX, Vec::new()).is_err());
+}
+
+#[test]
+fn probes_win_over_environment_but_cannot_override_user_choices() {
+    for (name, value) in [
+        ("TERM", "dumb"),
+        ("UCLIP_IMAGE_PROTOCOL", "ANSI"),
+        ("UCLIP_IMAGE_PROTOCOL", "kitty"),
+        ("UCLIP_IMAGE_PROTOCOL", "iterm2"),
+        ("UCLIP_IMAGE_PROTOCOL", "sixel"),
+        ("UCLIP_IMAGE_PROTOCOL", "plain"),
+    ] {
+        Graphics::detect(
+            |k| {
+                if k == name {
+                    value.into()
+                } else {
+                    String::new()
+                }
+            },
+            |_| panic!("unexpected probe"),
+        );
+    }
+    let graphics = Graphics::detect(
+        |k| {
+            if k == "TERM_PROGRAM" {
+                "vscode".into()
+            } else {
+                String::new()
+            }
+        },
+        |mux| {
+            assert!(!mux);
+            probe::Replies {
+                protocol: Some(Protocol::Sixel),
+                cell: Some((10, 24)),
+                colors: Some(16),
+            }
+        },
+    );
+    assert_eq!(graphics.protocol, Protocol::Sixel);
+    assert_eq!(graphics.colors, 16);
+    let area = Viewport::new(100, 10, graphics.cell);
+    assert_eq!((area.cell_width, area.cell_height), (10, 24));
 }

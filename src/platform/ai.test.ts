@@ -63,6 +63,7 @@ const baseClip: Clip = {
 
 const savedOpenAi: AiSettingsSnapshot = {
   enabled: true,
+  allowScripts: false,
   provider: 'openai',
   baseUrl: 'https://api.openai.com/v1',
   cliPath: '',
@@ -74,6 +75,7 @@ const savedOpenAi: AiSettingsSnapshot = {
 
 const savedCodex: AiSettingsSnapshot = {
   enabled: true,
+  allowScripts: false,
   provider: 'codex',
   baseUrl: '',
   cliPath: '/Users/alice/private/bin/codex',
@@ -157,7 +159,7 @@ describe('provider modes, defaults, and snapshot compatibility', () => {
     expect(getDefaultBaseUrl('ollama')).toBe(AI_DEFAULT_BASE_URLS.ollama);
   });
 
-  test('normalizes legacy snapshots missing cliPath or testTimeoutSeconds to defaults', () => {
+  test('normalizes legacy snapshots with script automation off by default', () => {
     const legacy = normalizeAiSettingsSnapshot({
       enabled: true,
       provider: 'openai',
@@ -167,6 +169,7 @@ describe('provider modes, defaults, and snapshot compatibility', () => {
       revision: 'legacy-1',
     });
     expect(legacy.cliPath).toBe('');
+    expect(legacy.allowScripts).toBe(false);
     expect(legacy.testTimeoutSeconds).toBe(180);
 
     for (const invalidTimeout of [null, 0, -5, 301, 1.5, Number.NaN]) {
@@ -221,6 +224,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
         ok: true,
         request: {
           enabled: true,
+          allowScripts: false,
           provider,
           baseUrl: '',
           cliPath: '',
@@ -234,6 +238,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
     const draft = {
       ...stale,
       enabled: false,
+      allowScripts: false,
       provider: 'claude-code' as const,
       cliPath: '  ' + cliPath,
       testTimeoutSeconds: ' 45 ',
@@ -244,6 +249,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
         ok: true,
         request: {
           enabled: mode === 'test',
+          allowScripts: false,
           provider: draft.provider,
           baseUrl: '',
           cliPath,
@@ -303,12 +309,31 @@ describe('endpoint, CLI, and API key reuse rules', () => {
     expect(aiSettingsValidationMessageKey('key')).toBe('ai_error_key');
   });
 
+  test('only saving enabled AI settings opts into script automation for CLI and API', () => {
+    for (const saved of [savedOpenAi, savedCodex]) {
+      const draft = draftFromAiSettingsSnapshot({ ...saved, allowScripts: true });
+      expect(buildAiSettingsRequest(draft, saved, 'save')).toMatchObject({
+        ok: true,
+        request: { allowScripts: true },
+      });
+      expect(buildAiSettingsRequest(draft, saved, 'test')).toMatchObject({
+        ok: true,
+        request: { allowScripts: false },
+      });
+      expect(buildAiSettingsRequest({ ...draft, enabled: false }, saved, 'save')).toMatchObject({
+        ok: true,
+        request: { allowScripts: false },
+      });
+    }
+  });
+
   test('builds API save and test requests with strict key semantics and no cliPath leak', () => {
     // Disabling AI clears key by sending null even when provider is openai and model is blank.
     expect(
       buildAiSettingsRequest(
         {
           enabled: false,
+          allowScripts: false,
           provider: 'openai',
           baseUrl: AI_DEFAULT_BASE_URLS.openai,
           cliPath: '/usr/local/bin/codex',
@@ -323,6 +348,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
       ok: true,
       request: {
         enabled: false,
+        allowScripts: false,
         provider: 'openai',
         baseUrl: AI_DEFAULT_BASE_URLS.openai,
         testTimeoutSeconds: 60,
@@ -336,6 +362,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
       buildAiSettingsRequest(
         {
           enabled: true,
+          allowScripts: false,
           provider: 'openai',
           baseUrl: 'https://api.openai.com/v1/',
           cliPath: '/should/not/be/sent',
@@ -350,6 +377,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
       ok: true,
       request: {
         enabled: true,
+        allowScripts: false,
         provider: 'openai',
         baseUrl: 'https://api.openai.com/v1/',
         testTimeoutSeconds: 60,
@@ -364,6 +392,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
         {
           cliPath: '',
           enabled: true,
+          allowScripts: false,
           provider: 'openai',
           baseUrl: 'https://other.example.com/v1',
           testTimeoutSeconds: '60',
@@ -381,6 +410,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
         {
           cliPath: '',
           enabled: true,
+          allowScripts: false,
           provider: 'openai',
           baseUrl: AI_DEFAULT_BASE_URLS.openai,
           testTimeoutSeconds: '60',
@@ -398,6 +428,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
         {
           cliPath: '',
           enabled: true,
+          allowScripts: false,
           provider: 'openai',
           baseUrl: 'https://other.example.com/v1',
           testTimeoutSeconds: '90',
@@ -411,6 +442,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
       ok: true,
       request: {
         enabled: true,
+        allowScripts: false,
         provider: 'openai',
         baseUrl: 'https://other.example.com/v1',
         testTimeoutSeconds: 90,
@@ -424,6 +456,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
       buildAiSettingsRequest(
         {
           enabled: false,
+          allowScripts: false,
           provider: 'ollama',
           baseUrl: AI_DEFAULT_BASE_URLS.ollama,
           cliPath: '/opt/codex',
@@ -438,6 +471,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
       ok: true,
       request: {
         enabled: true,
+        allowScripts: false,
         provider: 'ollama',
         baseUrl: AI_DEFAULT_BASE_URLS.ollama,
         testTimeoutSeconds: 60,
@@ -452,6 +486,7 @@ describe('endpoint, CLI, and API key reuse rules', () => {
         {
           cliPath: '',
           enabled: true,
+          allowScripts: false,
           provider: 'ollama',
           baseUrl: AI_DEFAULT_BASE_URLS.ollama,
           testTimeoutSeconds: '60',
@@ -475,6 +510,7 @@ describe('connection switching', () => {
     );
     expect(cli).toEqual({
       enabled: true,
+      allowScripts: false,
       provider: 'codex',
       baseUrl: '',
       cliPath: '',
@@ -522,6 +558,7 @@ describe('readiness, target display, attachment rules, and request IDs', () => {
       getAiReadiness(
         {
           enabled: true,
+          allowScripts: false,
           provider: 'ollama',
           baseUrl: AI_DEFAULT_BASE_URLS.ollama,
           cliPath: '',
@@ -976,6 +1013,14 @@ describe('multi-turn conversation history extraction', () => {
       {
         prompt: 'Still running',
         reply: { kind: 'pending' },
+      },
+      {
+        prompt: 'Review a script',
+        reply: { kind: 'script', code: 'print(123)', token: 'private' },
+      },
+      {
+        prompt: 'Run a script',
+        reply: { kind: 'scriptResult', text: 'private local output' },
       },
       {
         prompt: 'Bad\0nul',

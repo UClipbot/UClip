@@ -1,6 +1,5 @@
 import type { Clip } from '../demo/clips';
 import { t, type Locale } from '../i18n';
-import { hoverActionsForClip } from '../platform/historyDisplay';
 import { hasTransformChoice } from '../platform/transforms';
 import {
   isDirectCopyPlugin,
@@ -9,22 +8,24 @@ import {
   type PluginAction,
   type PluginInfo,
 } from '../platform/plugins';
+import { PluginGlyph } from './PluginIcon';
 
-export function HoverPluginButtons({
+export function RowPluginButtons({
   clip,
-  plugins,
+  actions,
   locale,
   run,
+  disabled,
 }: {
   clip: Clip;
-  plugins: PluginInfo[];
+  actions: Array<{ plugin: PluginInfo; action: PluginAction }>;
   locale: Locale;
   run: (clip: Clip, plugin: PluginInfo, action: PluginAction) => void;
+  disabled?: boolean;
 }) {
-  const actions = hoverActionsForClip(plugins, clip);
   if (!actions.length) return null;
   return (
-    <div className="row-plugin-buttons" role="group" aria-label={t('hover_plugin_buttons')}>
+    <>
       {actions.map(({ plugin, action }) => {
         const name = localizedPluginLabel(plugin.manifest.name, locale);
         const choose = hasTransformChoice(plugin, clip.type);
@@ -35,15 +36,17 @@ export function HoverPluginButtons({
           <button
             type="button"
             key={plugin.manifest.id}
-            data-testid={`hover-plugin-${plugin.manifest.id}`}
+            className="icon-button row-plugin"
+            disabled={disabled}
+            data-testid={`row-plugin-${plugin.manifest.id}`}
             title={label === hint ? hint : `${label} · ${hint}`}
             aria-label={label}
             onClick={() => run(clip, plugin, action)}
           >
-            {label}
+            <PluginGlyph pluginId={plugin.manifest.id} />
           </button>
         );
       })}
-    </div>
+    </>
   );
 }

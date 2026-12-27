@@ -18,6 +18,7 @@ enum Request {
 #[derive(Clone)]
 pub struct CoreService {
     sender: mpsc::Sender<Request>,
+    replica_worker: Option<Arc<str>>,
     reader: Arc<Mutex<Option<rusqlite::Connection>>>,
     read_admission: Arc<Semaphore>,
     history_reader: Arc<Mutex<Option<rusqlite::Connection>>>,
@@ -125,6 +126,7 @@ impl CoreService {
             .map_err(|_| AppError::new(ErrorCode::Unavailable))??;
         Ok(Self {
             sender,
+            replica_worker: None,
             reader,
             read_admission: Arc::new(Semaphore::new(QUEUE_CAPACITY)),
             history_reader,
@@ -214,8 +216,22 @@ impl CoreService {
         operation: impl FnOnce(&mut Storage) -> Result<T, AppError> + Send + 'static,
     ) -> Result<oneshot::Receiver<Result<T, AppError>>, AppError> {
         let (reply, response) = oneshot::channel();
+        let worker = self.replica_worker.clone();
         self.submit(Request::Operation(Box::new(move |storage| {
-            let _ = reply.send(storage.and_then(operation));
+            let _ = reply.send(storage.and_then(|s| {
+                // Check on the SQLite writer, including jobs already queued when a
+                // switch committed. Detached LAN sessions can outlive their listener.
+                if let Some(device) = worker {
+                    let active: bool = s
+                        .connection
+                        .prepare_cached("SELECT device=?1 FROM replica_state WHERE singleton=1")?
+                        .query_row([&*device], |row| row.get(0))?;
+                    if !active {
+                        return Err(AppError::new(ErrorCode::Conflict));
+                    }
+                }
+                operation(s)
+            }));
         })))?;
         Ok(response)
     }
@@ -230,6 +246,12 @@ impl CoreService {
     }
     pub async fn replica_device(&self) -> Result<String, AppError> {
         self.operation(|s| s.replica_device()).await
+    }
+
+    pub fn for_replica_worker(&self, device: uuid::Uuid) -> Self {
+        let mut worker = self.clone();
+        worker.replica_worker = Some(device.to_string().into());
+        worker
     }
 
     pub async fn enroll_replica(&self) -> Result<(), AppError> {
@@ -258,11 +280,24 @@ impl CoreService {
             .await
     }
 
+    pub async fn switch_replica_profile(
+        &self,
+        profile: String,
+        mode: crate::SyncJoinMode,
+        device: uuid::Uuid,
+    ) -> Result<PathBuf, AppError> {
+        self.operation(move |s| s.switch_replica_profile(profile, mode, device))
+            .await
+    }
+
     pub async fn replica_inventory(&self) -> Result<Vec<crate::ReplicaStamp>, AppError> {
         self.operation(|s| s.replica_inventory()).await
     }
 
     pub async fn replica_paste_order(&self) -> Result<crate::ReplicaPasteOrder, AppError> {
+        if self.replica_worker.is_some() {
+            return self.operation(|s| s.replica_paste_order()).await;
+        }
         self.history_read_only(Storage::replica_paste_order_on)
             .await
     }
@@ -291,6 +326,15 @@ impl CoreService {
         stamps: Vec<crate::ReplicaStamp>,
     ) -> Result<Vec<crate::ReplicaStamp>, AppError> {
         self.operation(move |s| s.needed_replica_entries(stamps))
+            .await
+    }
+
+    /// Distinguish an invalid record body from a failed storage operation.
+    pub async fn receive_replica_entry(
+        &self,
+        entry: crate::ReplicaEntry,
+    ) -> Result<crate::ReplicaApply, AppError> {
+        self.operation(move |s| s.receive_replica_entry(entry))
             .await
     }
 
@@ -892,6 +936,7 @@ mod tests {
         let (sender, _receiver) = mpsc::channel(1);
         let (history_changes, _) = watch::channel(0);
         let service = CoreService {
+            replica_worker: None,
             sender,
             reader: Arc::new(Mutex::new(None)),
             read_admission: Arc::new(Semaphore::new(QUEUE_CAPACITY)),

@@ -99,6 +99,18 @@ function preparePackageCommit(version) {
     if (version.localeCompare(previous, 'en', { numeric: true }) <= 0) {
       throw new Error(`${version} must be newer than ${previous}.`);
     }
+    // The host/labels recovery is intentionally limited to one packaged version.
+    const repair = 'crates/uclip-core/src/replica/legacy_host.rs';
+    const lastPackage = git('log', '-1', '--first-parent', '--format=%H', '--grep=^Package UClip ');
+    if (
+      lastPackage &&
+      git('ls-tree', lastPackage, '--', repair) &&
+      git('ls-tree', 'HEAD', '--', repair)
+    ) {
+      throw new Error(
+        `Remove ${repair}, its temporary recovery calls and this check before packaging ${version}. Keep named record serialization and validation.`,
+      );
+    }
     bumpVersion(version, previous);
   } else if (git('log', '-1', '--format=%s') !== subject) {
     throw new Error(`No packaging commit for ${version}. Choose a newer version.`);

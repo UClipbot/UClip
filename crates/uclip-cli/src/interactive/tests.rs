@@ -262,9 +262,14 @@ async fn previews_keep_image_dimensions_file_names_and_scrollable_text() {
         state.toggle_detail(&core).await.unwrap();
         state.handle(&core, key(KeyCode::Down)).await.unwrap();
     }
-    let mut text_only = picker("doc.txt");
-    text_only.load(&core).await.unwrap();
-    assert!(text_only.selected_item().is_none());
+    let mut files = picker("doc.txt");
+    files.load(&core).await.unwrap();
+    assert_eq!(files.selected_item().unwrap().kind, ClipKind::Files);
+    let mut images = vi_picker(r"4\s*×\s*5");
+    images.regex = true;
+    images.action = SelectAction::Copy;
+    images.load(&core).await.unwrap();
+    assert_eq!(images.selected_item().unwrap().kind, ClipKind::Image);
     core.shutdown().await.unwrap();
 }
 
@@ -399,6 +404,7 @@ async fn stale_pages_preview_and_confirmation_restore_the_original_record() {
         (SelectAction::Copy, KeyCode::Enter),
         (SelectAction::PrintId, KeyCode::Enter),
         (SelectAction::PrintText, KeyCode::Enter),
+        (SelectAction::ShellPrompt, KeyCode::Enter),
     ]
     .into_iter()
     .enumerate()
@@ -711,6 +717,70 @@ fn vi_is_default_and_picker_flags_select_the_output() {
         args(&["--print-text"]).select_action(),
         SelectAction::PrintText
     );
+}
+
+#[tokio::test]
+async fn shell_prompt_selects_text_but_copies_images_and_files() {
+    let (dir, core) = open_temp_core().await;
+    let path = dir.path().join("report.txt");
+    std::fs::write(&path, b"content").unwrap();
+    let files = ClipPayload::Files(vec![path.to_str().unwrap().to_owned()]);
+    let image = ClipPayload::Image {
+        width: 1,
+        height: 1,
+        rgba: vec![255; 4],
+    };
+    core.create_text("echo hello\n".into()).await.unwrap();
+    let file = core.create_clip_version(files.clone(), None).await.unwrap();
+    let photo = core.create_clip_version(image.clone(), None).await.unwrap();
+    core.update_clip_note(uclip_core::UpdateClipNote {
+        id: photo.id.clone(),
+        expected_revision: photo.expected_revision,
+        note: Some("screenshot".into()),
+    })
+    .await
+    .unwrap();
+
+    let mut state = vi_picker("");
+    state.action = SelectAction::ShellPrompt;
+    state.load(&core).await.unwrap();
+    assert_eq!(state.page.as_ref().unwrap().total, 3);
+    assert!(state.hints().contains("Copy") || state.hints().contains("复制"));
+    assert_eq!(
+        select(
+            &core,
+            &mut state,
+            chars("/screenshot").chain([key(KeyCode::Enter)])
+        )
+        .await,
+        Outcome::Copy {
+            id: photo.id,
+            payload: image
+        }
+    );
+
+    let mut state = vi_picker("report.txt");
+    state.action = SelectAction::ShellPrompt;
+    assert_eq!(
+        select(&core, &mut state, chars("vyy")).await,
+        Outcome::Copy {
+            id: file.id,
+            payload: files
+        }
+    );
+
+    let mut state = picker("");
+    state.action = SelectAction::ShellPrompt;
+    assert_eq!(
+        select(
+            &core,
+            &mut state,
+            chars("echo").chain([key(KeyCode::Enter)])
+        )
+        .await,
+        Outcome::PrintText("echo hello\n".into())
+    );
+    core.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1221,5 +1291,143 @@ async fn help_overlay_triggers_scrolls_blocks_confirm_and_restores_previous_view
         select(&core, &mut vi_help, chars("?yy").chain([ctrl('c')])).await,
         Outcome::Cancel
     );
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn side_preview_tracks_the_selection_without_taking_keyboard_focus() {
+    use unicode_width::UnicodeWidthStr;
+    let (dir, core) = open_temp_core().await;
+    let path = dir.path().join("example.txt");
+    std::fs::write(&path, "").unwrap();
+    let file = core
+        .create_clip_version(
+            ClipPayload::Files(vec![path.to_str().unwrap().to_owned()]),
+            None,
+        )
+        .await
+        .unwrap();
+    let first = core
+        .create_text(format!("{}\nRight-only detail\x1b[31m", "你好".repeat(12)))
+        .await
+        .unwrap();
+    let mut state = picker("");
+    let mut frames = Vec::new();
+    let mut events = ScriptedEvents::new([
+        key(KeyCode::Down),
+        key(KeyCode::Up),
+        key(KeyCode::Tab),
+        key(KeyCode::Esc),
+        key(KeyCode::F(1)),
+        key(KeyCode::Esc),
+        Event::Resize(79, 8),
+        Event::Resize(81, 8),
+        Event::Paste("example".into()),
+        key(KeyCode::Enter),
+    ]);
+    let outcome = run_session(&core, &mut state, &mut events, |s| {
+        if s.side.is_some() && s.help.is_none() {
+            assert!(s.can_edit());
+            assert!(
+                s.selected_id.as_ref() == Some(&first) || s.selected_id.as_ref() == Some(&file.id)
+            );
+            assert!(s.rows().iter().all(|(row, _)| row.width() <= 39));
+            assert_eq!(s.page_size(), 5);
+            #[cfg(unix)]
+            {
+                let mut out = Vec::new();
+                s.render(&mut out)?;
+                let out = String::from_utf8(out).unwrap();
+                assert!(out.contains('│'));
+                if s.selected_id.as_ref() == Some(&first) {
+                    assert!(out.contains("Right-only detail\\u{1b}[31m"));
+                    assert!(!out.contains(&first));
+                } else {
+                    assert!(out.contains("example.txt"));
+                    assert!(!out.contains("Right-only"));
+                }
+            }
+        }
+        frames.push((
+            s.size.0,
+            s.side.is_some(),
+            s.detail.is_some(),
+            s.help.is_some(),
+        ));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome, Outcome::PrintId(file.id));
+    assert_eq!(
+        &frames[..9],
+        &[
+            (80, true, false, false),
+            (80, true, false, false),
+            (80, true, false, false),
+            (80, false, true, false),
+            (80, true, false, false),
+            (80, true, false, true),
+            (80, true, false, false),
+            (79, false, false, false),
+            (81, true, false, false)
+        ]
+    );
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn side_images_wait_for_idle_and_repaint_only_for_changes() {
+    let (_dir, core) = open_temp_core().await;
+    for i in 1..=3 {
+        core.create_clip_version(
+            ClipPayload::Image {
+                width: i,
+                height: 2,
+                rgba: vec![255; i as usize * 8],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    use TimedStep::{Event as Press, Timeout};
+    let mut events = TimedEvents::new([
+        Press(key(KeyCode::Down)),
+        Timeout,
+        Press(key(KeyCode::Down)),
+        Timeout,
+        Press(key(KeyCode::Down)),
+        Press(key(KeyCode::F(1))),
+        Press(key(KeyCode::Esc)),
+        Press(Event::Resize(78, 20)),
+        Press(Event::Resize(100, 20)),
+        Timeout,
+        Press(ctrl('c')),
+    ]);
+    let mut images = Vec::new();
+    let mut state = vi_picker("");
+    let outcome = run_session(&core, &mut state, &mut events, |s| {
+        if s.image_scroll().is_some() {
+            let item = s.selected_item().unwrap();
+            assert!(s.side.is_some() && s.split_layout().is_some());
+            #[cfg(unix)]
+            {
+                let mut out = Vec::new();
+                s.render(&mut out)?;
+                let frame = String::from_utf8(out).unwrap();
+                let (before, _) = frame.split_once("\x1b[38;2;").expect("side image");
+                let (_, position) = before.rsplit_once("\x1b[").unwrap();
+                let (_, x) = position.trim_end_matches('H').split_once(';').unwrap();
+                assert!(x.parse::<u16>().unwrap() > s.size.0 / 2);
+            }
+            images.push(item.width.unwrap());
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome, Outcome::Cancel);
+    assert_eq!(images, [2, 1, 1, 1]);
     core.shutdown().await.unwrap();
 }

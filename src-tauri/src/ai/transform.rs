@@ -580,6 +580,7 @@ mod tests {
         let ai = Assistant::open(dir);
         ai.service
             .save(AiConfig {
+                allow_scripts: false,
                 enabled: true,
                 provider: AiProvider::Ollama,
                 base_url: format!("http://{}", listener.local_addr().unwrap()),

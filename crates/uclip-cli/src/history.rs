@@ -225,7 +225,7 @@ pub async fn get(core: &CoreService, args: Get) -> Result<(), AppError> {
         } => {
             if !args.raw && io::stdout().is_terminal() {
                 crate::image_preview::ImagePreview::new(width, height, rgba)?
-                    .print(&mut io::stdout().lock())
+                    .print()
                     .map_err(|_| crate::unavailable())
             } else {
                 output(&png(width, height, rgba)?, false)

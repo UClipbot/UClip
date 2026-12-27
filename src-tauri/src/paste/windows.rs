@@ -85,6 +85,13 @@ pub(super) struct Prepared {
     original: Window,
 }
 
+impl Prepared {
+    pub(super) fn activate(&self) -> bool {
+        foreground() == Some(self.original)
+            && unsafe { SetForegroundWindow(self.target.focus.window.hwnd()).as_bool() }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Desktop {
     last_external: Option<Focus>,

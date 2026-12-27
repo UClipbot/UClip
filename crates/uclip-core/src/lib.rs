@@ -23,8 +23,8 @@ pub use image_insights::{ImageCriteria, ImageInsight};
 pub use keyboard::*;
 pub use replica::{
     replica_paste_time_ceiling, validate_replica_paste_order, FileReplacement, FileTicket,
-    RemoteFileRecord, ReplicaBody, ReplicaEntry, ReplicaId, ReplicaPasteOrder, ReplicaStamp,
-    ReplicaType,
+    RemoteFileRecord, ReplicaApply, ReplicaBody, ReplicaEntry, ReplicaId, ReplicaPasteOrder,
+    ReplicaStamp, ReplicaType,
 };
 pub use service::CoreService;
 pub use storage::{Storage, SCHEMA_VERSION};

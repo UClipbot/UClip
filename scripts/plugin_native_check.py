@@ -124,7 +124,7 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     assert not execute('return !!document.querySelector(".plugin-result")')
     switch('settings')
     click(ready('[data-settings-page=appearance]'))
-    wait(lambda: execute("""return !!document.querySelector('#hover-plugin-select option[value="app.uclip.qr-scanner"]')"""), 'plugins in display settings')
+    wait(lambda: execute("""return !!document.querySelector('#row-plugin-select option[value="app.uclip.qr-scanner"]')"""), 'plugins in display settings')
     execute('document.querySelector("#lineCounts").scrollIntoView({block:"center"})')
     click('#rowNumbers')
     assert execute('return document.querySelector("#lineCounts").checked')
@@ -132,10 +132,11 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     assert not execute('return document.querySelector("#lineCounts").checked')
     click('#lineCounts')
     for plugin in (encoder, scanner):
-        execute('''const select = document.querySelector('#hover-plugin-select');
+        execute('''const select = document.querySelector('#row-plugin-select');
             select.value = arguments[0];
             select.dispatchEvent(new Event('change', { bubbles: true }));''', [plugin])
-    wait(lambda: execute('return document.querySelectorAll(".hover-plugin-chip").length') == 2, 'hover preferences')
+    wait(lambda: execute('return document.querySelectorAll(".row-plugin-chip").length') == 2, 'row plugin preferences')
+    assert execute('return document.querySelectorAll(".row-plugin-chip > svg:first-child").length') == 2
     capture('history-display-settings')
     close_settings()
     main_id = subprocess.check_output(['xdotool', 'search', '--onlyvisible', '--name', '^UClip$'], text=True).splitlines()[-1]
@@ -146,11 +147,23 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     assert execute('return document.querySelectorAll(".row-line-count").length') == 1
     assert execute('return document.querySelector(".row-line-count").innerText') == '2 行'
     assert not execute('return !!document.querySelector(".row-leading")')
-    assert not execute("""return !!document.querySelector('[data-testid="hover-plugin-app.uclip.qr-scanner"]')""")
-    hover = button('hover-plugin-' + encoder)
-    wait(lambda: execute('return getComputedStyle(document.querySelector(".row-plugin-buttons")).opacity') == '1', 'hover buttons visible')
-    capture('history-hover-buttons')
-    click(hover)
+    assert not execute("""return !!document.querySelector('[data-testid="row-plugin-app.uclip.qr-scanner"]')""")
+    shortcut = button('row-plugin-' + encoder)
+    execute('document.activeElement.blur()')
+    subprocess.run(['xdotool', 'mousemove', '1', '1'], check=True)
+    assert execute('''
+        const plugin = document.querySelector(arguments[0]);
+        const row = plugin.closest('.clip-row');
+        const copy = row.querySelector('.row-copy');
+        const a = plugin.getBoundingClientRect(), b = copy.getBoundingClientRect();
+        return plugin.parentElement === copy.parentElement && plugin.querySelector('svg') &&
+            !plugin.textContent.trim() && plugin.title && plugin.getAttribute('aria-label') &&
+            a.top === b.top && a.height === b.height && a.right <= b.left &&
+            plugin.contains(document.elementFromPoint(a.x + a.width / 2, a.y + a.height / 2)) &&
+            !document.querySelector('.row-plugin-buttons');
+    ''', [shortcut]), 'plugin shortcut shares the action row without hover or focus'
+    capture('history-plugin-buttons')
+    click(shortcut)
     button('plugin-result-image')
     click(button('plugin-result-close'))
     click('[data-row-main]')
@@ -184,7 +197,7 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     assert not execute('return !!document.querySelector(arguments[0])',
                        [f'[data-testid="clip-plugin-action-{scanner}-scan"]'])
     key('Escape')
-    click(button(f'hover-plugin-{scanner}'))
+    click(button(f'row-plugin-{scanner}'))
     assert execute('return document.querySelector(arguments[0]).innerText', [button('plugin-result-text')]) == text
     capture('plugin-scan')
     click(button('plugin-result-copy'))
@@ -219,6 +232,10 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     click(button(f'plugin-toggle-{scanner}'))
     wait(lambda: not info(scanner)['enabled'], 'disable')
     assert not info(scanner)['screenAvailable']
+    switch('main')
+    wait(lambda: execute('return !document.querySelector(arguments[0])',
+                         [f'[data-testid="row-plugin-{scanner}"]']), 'disabled plugin leaves the action row')
+    switch('settings')
     key('ctrl+alt+u')
     time.sleep(.25)
     switch('main')
@@ -226,6 +243,9 @@ def run(invoke, invoke_current, execute, click, wait, switch, close_settings, ca
     switch('settings')
     click(button(f'plugin-toggle-{scanner}'))
     wait(lambda: info(scanner)['screenAvailable'], 'reactivate')
+    switch('main')
+    ready(f'[data-testid="row-plugin-{scanner}"]')
+    switch('settings')
     click(button(f'plugin-configure-{scanner}'))
     click(button(f'plugin-uninstall-{scanner}'))
     click(button(f'plugin-confirm-uninstall-{scanner}'))

@@ -26,6 +26,7 @@
     "allow-image-insight",
     "allow-clear-image-insight",
     "allow-cancel-ai",
+    "allow-confirm-ai-script",
     "allow-confirm-ai-trash",
     "allow-copy-ai-result",
     "allow-window-theme-ready",

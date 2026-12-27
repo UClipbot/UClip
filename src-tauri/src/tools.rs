@@ -1,6 +1,7 @@
 //! Trusted main-window history commands. Clip contents are resolved on the backend.
 mod archive;
 mod output;
+mod sequence;
 mod shortcuts;
 use crate::AppState;
 use serde::{Deserialize, Serialize};
@@ -116,6 +117,7 @@ pub(crate) struct Tools {
     bindings: shortcuts::Bindings,
     inspection: Mutex<Option<archive::Preview>>,
     mutation: tokio::sync::Mutex<()>,
+    sequence: tokio::sync::Mutex<Option<sequence::Session>>,
 }
 fn listed(list: &str, app: Option<&str>) -> bool {
     app.is_some_and(|name| {
@@ -162,6 +164,7 @@ impl Tools {
             bindings: Default::default(),
             inspection: Mutex::default(),
             mutation: Default::default(),
+            sequence: Default::default(),
         })
     }
     fn prefs(&self) -> Preferences {
@@ -445,7 +448,15 @@ pub(crate) async fn history_tools(
         )
     };
     let mut count = None;
+    if matches!(action, "add" | "up" | "down" | "remove" | "next" | "merge")
+        && t.sequence.lock().await.is_some()
+    {
+        return Err(conflict());
+    }
     match action {
+        "queueStart" | "queueUndo" | "queueStop" | "queueResume" | "queueAdvance" => {
+            sequence::change(&app, &t, core, clipboard()?, action).await?;
+        }
         "status" => {}
         "welcomed" => t.fresh.store(false, Ordering::Release),
         "discover" => {
@@ -632,7 +643,12 @@ pub(crate) async fn history_tools(
         let _ = app.emit_to("main", "history-changed", ());
     }
     t.expire();
-    let desk = core.desk().await?;
+    let (desk, sequence) = {
+        let session = t.sequence.lock().await;
+        let desk = core.desk().await?;
+        let progress = session.as_ref().map(|s| s.progress(&desk));
+        (desk, progress)
+    };
     let peers = t
         .live
         .lock()
@@ -644,7 +660,7 @@ pub(crate) async fn history_tools(
     let secret = t.secret.lock().map_err(|_| unavailable())?.is_some();
     let source = t.source.lock().map_err(|_| unavailable())?.clone();
     Ok(json!({
-        "desk":desk, "prefs":t.prefs(), "secret":secret, "source":source,
+        "desk":desk, "sequence":sequence, "prefs":t.prefs(), "secret":secret, "source":source,
         "peers":peers,"count":count, "fresh":t.fresh.load(Ordering::Acquire),
         "conflict":t.bindings.conflict.load(Ordering::Acquire)
     }))

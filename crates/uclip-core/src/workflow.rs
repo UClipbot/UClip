@@ -206,6 +206,41 @@ impl Storage {
         tx.commit()?;
         self.desk()
     }
+    // Only a confirmed step records usage. Preparing a clipboard or rewinding
+    // must never promote a clip, nor undo a paste in the receiving application.
+    fn step_queue(&mut self, mut clip: ClipVersion, undo: bool) -> Result<ClipVersion, AppError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let revision: i64 = clip.expected_revision.parse().map_err(|_| invalid())?;
+        if undo {
+            let restored = tx.execute(
+                "INSERT INTO paste_queue(id,position)
+                 SELECT id,coalesce((SELECT min(position)-1 FROM paste_queue),0) FROM clips
+                 WHERE id=?1 AND revision=?2 AND deleted=0
+                 AND NOT EXISTS(SELECT 1 FROM paste_queue WHERE id=?1)
+                 AND (SELECT count(*) FROM paste_queue)<500",
+                params![clip.id, revision],
+            )?;
+            if restored != 1 {
+                return Err(conflict());
+            }
+        } else {
+            let used = tx.execute(
+                "UPDATE clips SET last_used_at=?1,revision=revision+1 WHERE id=?2 AND revision=?3
+                 AND deleted=0 AND id=(SELECT id FROM paste_queue ORDER BY position,id LIMIT 1)",
+                params![history::now(), clip.id, revision],
+            )?;
+            if used != 1 {
+                return Err(conflict());
+            }
+            Self::promote_pasted_in(&tx, std::slice::from_ref(&clip.id))?;
+            tx.execute("DELETE FROM paste_queue WHERE id=?", [&clip.id])?;
+            clip.expected_revision = (revision + 1).to_string();
+        }
+        tx.commit()?;
+        Ok(clip)
+    }
     fn labels(&mut self, clip: ClipVersion, mut labels: Labels) -> Result<(), AppError> {
         labels.title = labels.title.trim().to_owned();
         let mut seen = std::collections::HashSet::new();
@@ -278,6 +313,9 @@ impl CoreService {
     }
     pub async fn queue(&self, action: String, ids: Vec<String>) -> Result<DeskState, AppError> {
         self.operation(move |s| s.queue(&action, &ids)).await
+    }
+    pub async fn step_queue(&self, clip: ClipVersion, undo: bool) -> Result<ClipVersion, AppError> {
+        self.operation(move |s| s.step_queue(clip, undo)).await
     }
     pub async fn cleanup(&self, days: u32, count: u32) -> Result<u32, AppError> {
         self.operation(move |s| s.cleanup(days, count)).await

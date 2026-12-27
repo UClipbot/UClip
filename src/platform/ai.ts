@@ -72,6 +72,7 @@ export function aiModelOptions({ model, reasoningEffort }: AiModelOptions): AiMo
 
 export interface AiSettingsSnapshot extends AiModelOptions {
   enabled: boolean;
+  allowScripts: boolean;
   provider: AiProvider;
   baseUrl: string;
   cliPath: string;
@@ -80,7 +81,11 @@ export interface AiSettingsSnapshot extends AiModelOptions {
   revision: string;
 }
 
-type RawAiSettingsSnapshot = Omit<AiSettingsSnapshot, 'cliPath' | 'testTimeoutSeconds'> & {
+type RawAiSettingsSnapshot = Omit<
+  AiSettingsSnapshot,
+  'cliPath' | 'testTimeoutSeconds' | 'allowScripts'
+> & {
+  allowScripts?: boolean;
   cliPath?: string | null;
   testTimeoutSeconds?: number | null;
 };
@@ -89,6 +94,7 @@ export function normalizeAiSettingsSnapshot(raw: RawAiSettingsSnapshot): AiSetti
   const { testTimeoutSeconds } = raw;
   return {
     ...raw,
+    allowScripts: raw.allowScripts === true,
     cliPath: typeof raw.cliPath === 'string' ? raw.cliPath : '',
     testTimeoutSeconds: isValidTestTimeout(testTimeoutSeconds)
       ? testTimeoutSeconds
@@ -98,6 +104,7 @@ export function normalizeAiSettingsSnapshot(raw: RawAiSettingsSnapshot): AiSetti
 
 export interface SaveAiSettingsRequest extends AiModelOptions {
   enabled: boolean;
+  allowScripts: boolean;
   provider: AiProvider;
   baseUrl: string;
   cliPath?: string;
@@ -107,6 +114,7 @@ export interface SaveAiSettingsRequest extends AiModelOptions {
 
 export interface AiSettingsDraft extends AiModelOptions {
   enabled: boolean;
+  allowScripts: boolean;
   provider: AiProvider;
   baseUrl: string;
   cliPath: string;
@@ -236,7 +244,21 @@ export interface AiHistoryCandidateTurn {
 
 type AiText = { kind: 'text'; text: string };
 export type AiPreview = AiText | (HistoryResult & { requestId: string; resultId?: string });
-export type AiOutput = AiText | HistoryResult | { kind: 'questions'; questions: AiQuestion[] };
+export type AiScriptOffer = {
+  kind: 'script';
+  language: 'javascript' | 'python' | 'shell';
+  interpreter: string;
+  code: string;
+  purpose: string;
+  token: string;
+};
+export type AiScriptResult = { kind: 'scriptResult'; interpreter: string; text: string };
+export type AiOutput =
+  | AiText
+  | HistoryResult
+  | AiScriptOffer
+  | AiScriptResult
+  | { kind: 'questions'; questions: AiQuestion[] };
 
 export const AI_MAX_ATTACHED_CLIPS = 12;
 export const AI_MAX_HISTORY_TURNS = 12;
@@ -381,6 +403,10 @@ export const AI_ERROR_CODES = [
   'clipboard',
   'cliNotFound',
   'cliFailed',
+  'scriptFailed',
+  'scriptUnavailable',
+  'scriptExpired',
+  'scriptTimeout',
 ] as const;
 
 export type AiErrorCode = (typeof AI_ERROR_CODES)[number];
@@ -429,6 +455,7 @@ export function draftFromAiSettingsSnapshot(snapshot: AiSettingsSnapshot): AiSet
   const cli = isCliProvider(snapshot.provider);
   return {
     enabled: snapshot.enabled,
+    allowScripts: snapshot.allowScripts,
     provider: snapshot.provider,
     baseUrl: cli ? '' : snapshot.baseUrl || getDefaultBaseUrl(snapshot.provider),
     cliPath: cli ? snapshot.cliPath : '',
@@ -448,11 +475,13 @@ export function switchAiProviderDraft(
     return {
       ...draftFromAiSettingsSnapshot(snapshot),
       enabled: current.enabled,
+      allowScripts: current.allowScripts,
       testTimeoutSeconds: current.testTimeoutSeconds,
     };
   }
   return {
     enabled: current.enabled,
+    allowScripts: current.allowScripts,
     provider: next,
     baseUrl: getDefaultBaseUrl(next),
     cliPath: '',
@@ -498,6 +527,7 @@ export function buildAiSettingsRequest(
 
   const model = input.model.trim();
   const effectiveEnabled = mode === 'test' ? true : input.enabled;
+  const allowScripts = mode === 'save' && input.enabled && input.allowScripts;
 
   if (isCliProvider(input.provider)) {
     const cliPath = input.cliPath.trim();
@@ -512,6 +542,7 @@ export function buildAiSettingsRequest(
       ok: true,
       request: {
         enabled: effectiveEnabled,
+        allowScripts,
         provider: input.provider,
         baseUrl: '',
         cliPath,
@@ -544,6 +575,7 @@ export function buildAiSettingsRequest(
     ok: true,
     request: {
       enabled: effectiveEnabled,
+      allowScripts,
       provider: input.provider,
       baseUrl,
       testTimeoutSeconds,
@@ -828,6 +860,8 @@ export const aiClient = {
   },
   imageInsight: (id: string) => invokeAi<ImageInsight | null>('image_insight', { id }),
   clearImageInsight: (id: string) => invokeAi<void>('clear_image_insight', { id }),
+  confirmScript: (requestId: string, token: string) =>
+    invokeAi<AiScriptResult>('confirm_ai_script', { requestId, token }),
   confirmTrash: (token: string) => invokeAi<number>('confirm_ai_trash', { token }),
   cancel: (requestId: string) => invokeAi<void>('cancel_ai', { requestId }),
   pauseScan: (requestId: string) => invokeAi<void>('cancel_ai', { requestId, pauseScan: true }),

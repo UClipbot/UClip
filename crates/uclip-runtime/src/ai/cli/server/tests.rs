@@ -74,6 +74,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line=
 });
 "#).unwrap();
     AiConfig {
+        allow_scripts: false,
         enabled: true,
         provider: AiProvider::Codex,
         cli_path: path.to_string_lossy().into_owned(),

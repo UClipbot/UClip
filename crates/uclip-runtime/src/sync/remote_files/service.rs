@@ -47,7 +47,14 @@ impl RemoteFileTarget<'_> {
                 url,
                 username,
                 password,
-            } => self.active_store(dav::Dav::connect(url, username, password, namespace)?),
+                trusted_certificate_pem,
+            } => self.active_store(dav::Dav::connect(
+                url,
+                username,
+                password,
+                namespace,
+                trusted_certificate_pem.as_deref(),
+            )?),
             StoredRemote::Sftp {
                 host,
                 port,

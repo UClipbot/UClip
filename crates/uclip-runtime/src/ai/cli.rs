@@ -1,6 +1,6 @@
 //! Only the CLI handles its local credentials. Codex can reuse a private stdio server.
 mod acp;
-mod process;
+pub(super) mod process;
 mod server;
 pub(super) use server::ServerPool;
 

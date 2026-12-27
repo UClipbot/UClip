@@ -251,6 +251,16 @@ const OFFICIAL_ICONS: Readonly<Record<string, PluginIconSpec>> = {
   },
 };
 
+function iconSpec(pluginId: string) {
+  return Object.prototype.hasOwnProperty.call(OFFICIAL_ICONS, pluginId)
+    ? OFFICIAL_ICONS[pluginId]
+    : undefined;
+}
+
+export function PluginGlyph({ pluginId }: { pluginId: string }) {
+  return iconSpec(pluginId)?.render() ?? <Icon name="puzzle" size={18} />;
+}
+
 export function PluginIcon({
   pluginId,
   badge = null,
@@ -258,8 +268,7 @@ export function PluginIcon({
   pluginId: string;
   badge?: 'update' | 'local' | 'online' | null;
 }) {
-  const spec = OFFICIAL_ICONS[pluginId];
-  const tone: PluginIconTone = spec ? spec.tone : 'neutral';
+  const tone = iconSpec(pluginId)?.tone ?? 'neutral';
 
   return (
     <span
@@ -267,7 +276,7 @@ export function PluginIcon({
       data-testid={`plugin-icon-${pluginId}`}
       aria-hidden="true"
     >
-      {spec ? spec.render() : <Icon name="puzzle" size={18} />}
+      <PluginGlyph pluginId={pluginId} />
       {badge ? <span className={`pm-icon-dot pm-icon-dot-${badge}`} /> : null}
     </span>
   );

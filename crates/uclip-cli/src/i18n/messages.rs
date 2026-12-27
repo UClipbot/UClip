@@ -14,7 +14,7 @@ pub const REGEX: Message = (
 pub const SYNC_REMOTE_LONG: Message = (
     concat!(
         "Read a synchronization configuration in JSON from stdin.\n\n",
-        "WebDAV fields: kind (webdav), url (HTTPS), username, password.\n",
+        "WebDAV fields: kind (webdav), url (HTTPS), username, password, trustedCertificatePem (optional, one PEM certificate up to 8 KiB).\n",
         "SFTP fields: kind (sftp), host, port, directory (absolute), username, password, hostKey (SHA256 fingerprint).\n",
         "Google Drive fields: kind (google_drive), accessToken (optional if injected), proxyUrl (optional http://host:port; omit for direct).\n",
         "Google Drive (gwscli) fields: kind (google_drive_gwscli), folderPath (relative path in My Drive, e.g. UClip/Sync), proxyUrl (optional http://host:port; omit for direct).\n",
@@ -27,7 +27,7 @@ pub const SYNC_REMOTE_LONG: Message = (
     ),
     concat!(
         "从标准输入读取 JSON 格式的同步配置。\n\n",
-        "WebDAV 字段：kind（webdav）、url（HTTPS）、username、password。\n",
+        "WebDAV 字段：kind（webdav）、url（HTTPS）、username、password、trustedCertificatePem（可选，单张 PEM 证书，最大 8 KiB）。\n",
         "SFTP 字段：kind（sftp）、host、port、directory（绝对路径）、username、password、hostKey（SHA256 指纹）。\n",
         "Google Drive 字段：kind（google_drive）、accessToken（已通过环境变量/文件注入时可省略）、proxyUrl（可选 http://host:port，省略为直连）。\n",
         "Google Drive (gwscli) 字段：kind（google_drive_gwscli）、folderPath（My Drive 相对路径，如 UClip/Sync）、proxyUrl（可选 http://host:port，省略为直连）。\n",
@@ -86,6 +86,7 @@ pub const INTERACTIVE: Message = (
 );
 pub const INTERACTIVE_KEYS: Message = (
     concat!(
+        "uclip i browses and searches text, images, and files by default (--print-text lists text only).\n",
         "Start in Vi normal mode by default. Use --no-vi to type a search directly.\n",
         "j/k or ↑/↓ move/scroll, h/l, ←/→, or Ctrl+B/F page, Ctrl+U/D move half a page, gg/G or Home/End jump to ends.\n",
         "/ starts a new search. i edits the query. Esc returns to the list and keeps the query.\n",
@@ -94,9 +95,10 @@ pub const INTERACTIVE_KEYS: Message = (
         "Esc cancels a pending g/y prefix, closes preview, clears the search, or quits when empty. q closes preview or quits.\n",
         "With --no-vi, type or paste directly in the list (←/→ move cursor, Ctrl+U clears, PgUp/PgDn page).\n",
         "Ctrl+R refreshes. Ctrl+C quits anytime. F1 opens scrollable key help (? also works in preview or Vi normal mode).\n",
-        "Run source <(command uclip shell zsh) to insert the selection into the Zsh prompt."
+        "Run source <(command uclip shell zsh) for Tab completion and editable text in the Zsh prompt. Images and files go to the clipboard. Use 'command uclip i' to copy text too."
     ),
     concat!(
+        "uclip i 默认浏览和搜索文本、图片和文件（--print-text 仅限文本）。\n",
         "默认进入 Vi 普通模式。使用 --no-vi 可以直接输入搜索词。\n",
         "j/k 或 ↑/↓ 移动或滚动，h/l、←/→ 或 Ctrl+B/F 翻页，Ctrl+U/D 翻半页，gg/G 或 Home/End 跳到首尾。\n",
         "/ 开始新搜索，i 编辑当前搜索词。按 Esc 保留搜索词并返回列表。\n",
@@ -105,7 +107,7 @@ pub const INTERACTIVE_KEYS: Message = (
         "Esc 依次取消等待中的 g/y、关闭预览、清空搜索词，搜索为空时退出。q 关闭预览或在列表中退出。\n",
         "使用 --no-vi 时在列表中直接输入或粘贴搜索词（←/→ 移动光标，Ctrl+U 清空，PgUp/PgDn 翻页）。\n",
         "Ctrl+R 刷新，Ctrl+C 随时退出，F1 在所有模式打开可滚动快捷键帮助（预览与 Vi 普通模式也支持 ?）。\n",
-        "在 Zsh 中运行 source <(command uclip shell zsh) 即可启用命令行回填。"
+        "在 Zsh 中运行 source <(command uclip shell zsh) 启用 Tab 补全和文本回填。图片和文件复制到系统剪贴板。要复制文本，请运行 command uclip i。"
     ),
 );
 pub const INTERACTIVE_VI: Message = (
@@ -263,6 +265,10 @@ pub const INTERACTIVE_HELP_HINT: Message = (
 pub const HELP_COPY: Message = ("Copy and exit", "复制并退出");
 pub const HELP_PRINT: Message = ("Print UUID and exit", "输出 UUID 并退出");
 pub const HELP_PRINT_TEXT: Message = ("Select text and exit", "选择文本并退出");
+pub const HELP_SHELL_PROMPT: Message = (
+    "Insert text into prompt, or copy image/files",
+    "回填文本到提示符，复制图片和文件",
+);
 pub const HELP_KEEP_QUERY: Message = ("Keep query and return", "保留搜索词并返回列表");
 pub const HELP_DIRECT: &[(&str, Message)] = &[
     ("Tab", ("Toggle preview", "切换预览")),
@@ -333,8 +339,8 @@ pub const IMPORT_SKIP_INVALID: Message = (
 pub const ARCHIVE_SKIPPED: Message = ("skipped", "已跳过");
 pub const COMPLETION: Message = ("Generate shell completions.", "生成 Shell 补全脚本。");
 pub const SHELL_INTEGRATION: Message = (
-    "Print shell integration that loads a selected item into the prompt.",
-    "输出 Shell 集成脚本，将所选文本填入下一个命令提示符。",
+    "Generate shell integration for Tab completion and prompt insertion.",
+    "输出 Shell 集成脚本，启用 Tab 补全和文本回填。",
 );
 pub const SHELL_INTEGRATION_TARGET: Message = (
     "Shell to generate integration for.",
@@ -343,13 +349,15 @@ pub const SHELL_INTEGRATION_TARGET: Message = (
 pub const SHELL_INTEGRATION_HELP: Message = (
     concat!(
         "Run source <(command uclip shell zsh) in Zsh or add it to ~/.zshrc.\n",
-        "Afterward, run 'uclip i' and press Enter to exit the picker with the selected text left in your prompt for editing (press Enter again to run).\n",
-        "Run 'command uclip i' to copy to the system clipboard."
+        "Press Tab to complete subcommands and options, for example 'uclip i --no-v'.\n",
+        "In 'uclip i', select text to edit it at the prompt. Press Enter again to run it. Images and files are copied to the system clipboard.\n",
+        "Run 'command uclip i' to copy text to the system clipboard as well."
     ),
     concat!(
         "在 Zsh 中运行 source <(command uclip shell zsh) 即可启用。写入 ~/.zshrc 可让新终端自动启用。\n",
-        "启用后直接运行 uclip i，按回车退出选择器并将所选文本留在提示符中供编辑，需再次回车才会执行。\n",
-        "需要写入系统剪贴板时，运行 command uclip i。"
+        "在命令行按 Tab 补全子命令和参数，例如输入 uclip i --no-v 后按 Tab。\n",
+        "在 uclip i 中选中文本会回填到命令行供编辑，再次按回车才会执行。选中图片或文件会复制到系统剪贴板。\n",
+        "运行 command uclip i 可让文本也复制到系统剪贴板。"
     ),
 );
 pub const SYNC: Message = ("Configure a synchronization group.", "配置同步组。");

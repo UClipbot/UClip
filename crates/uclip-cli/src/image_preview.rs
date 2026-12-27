@@ -1,12 +1,15 @@
-//! Render a validated history image without probing stdin or writing temporary files.
+//! Render a validated history image using the active terminal's capabilities.
+mod probe;
+
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     env,
     io::{self, Write},
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use crossterm::{cursor, queue, terminal};
+use crossterm::{cursor, event::Event, queue, terminal};
 use fast_image_resize::{images::Image, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use uclip_core::AppError;
 use uclip_runtime::clipboard_native::png;
@@ -20,49 +23,80 @@ enum Protocol {
     Plain,
 }
 
-impl Protocol {
-    fn detect(var: impl Fn(&str) -> String) -> Self {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Graphics {
+    protocol: Protocol,
+    cell: Option<(u16, u16)>,
+    colors: u16,
+}
+
+impl Graphics {
+    fn fixed(protocol: Protocol) -> Self {
+        Self {
+            protocol,
+            cell: None,
+            colors: 256,
+        }
+    }
+
+    pub(crate) fn picker(input: &mut VecDeque<Event>) -> Self {
+        Self::current(|mux| probe::query(&mut io::stderr(), mux, input))
+    }
+
+    fn current(query: impl FnOnce(bool) -> probe::Replies) -> Self {
+        // A standalone get may be the first command to enable VT processing.
+        #[cfg(windows)]
+        if !crossterm::ansi_support::supports_ansi() {
+            return Self::fixed(Protocol::Plain);
+        }
+        Self::detect(|key| env::var(key).unwrap_or_default(), query)
+    }
+
+    fn detect(var: impl Fn(&str) -> String, query: impl FnOnce(bool) -> probe::Replies) -> Self {
         match var("UCLIP_IMAGE_PROTOCOL").to_ascii_lowercase().as_str() {
-            "kitty" => return Self::Kitty,
-            "iterm2" => return Self::Iterm2,
-            "sixel" => return Self::Sixel,
-            "ansi" => return Self::Ansi,
-            "plain" => return Self::Plain,
+            "kitty" => return Self::fixed(Protocol::Kitty),
+            "iterm2" => return Self::fixed(Protocol::Iterm2),
+            "sixel" => return Self::fixed(Protocol::Sixel),
+            "ansi" => return Self::fixed(Protocol::Ansi),
+            "plain" => return Self::fixed(Protocol::Plain),
             _ => {}
         }
 
         let term = var("TERM");
         if term == "dumb" {
-            return Self::Plain;
+            return Self::fixed(Protocol::Plain);
         }
-        // A multiplexer can inherit the outer terminal's variables but swallow
-        // graphics commands. Never assume passthrough or query the user's input.
-        if term.starts_with("screen")
+        // Never infer passthrough from an outer terminal's environment.
+        let mux = term.starts_with("screen")
             || term.starts_with("tmux")
             || ["TMUX", "STY", "ZELLIJ"]
                 .iter()
-                .any(|key| !var(key).is_empty())
-        {
-            return Self::Ansi;
-        }
-        match var("TERM_PROGRAM").to_ascii_lowercase().as_str() {
-            "kitty" | "ghostty" => Self::Kitty,
-            "iterm.app" | "wezterm" => Self::Iterm2,
-            "vscode" => Self::Ansi, // Inline images are opt-in.
+                .any(|key| !var(key).is_empty());
+        let replies = query(mux);
+        let fallback = match var("TERM_PROGRAM").to_ascii_lowercase().as_str() {
+            _ if mux => Protocol::Ansi,
+            "kitty" | "ghostty" => Protocol::Kitty,
+            "iterm.app" | "wezterm" => Protocol::Iterm2,
+            "vscode" => Protocol::Ansi, // Inline images are opt-in.
             _ if matches!(term.as_str(), "xterm-kitty" | "xterm-ghostty")
                 || !var("KITTY_WINDOW_ID").is_empty() =>
             {
-                Self::Kitty
+                Protocol::Kitty
             }
             _ if !var("ITERM_SESSION_ID").is_empty() || !var("WEZTERM_PANE").is_empty() => {
-                Self::Iterm2
+                Protocol::Iterm2
             }
             _ if matches!(term.as_str(), "foot" | "foot-extra" | "xterm-sixel")
                 || !var("WT_SESSION").is_empty() =>
             {
-                Self::Sixel
+                Protocol::Sixel
             }
-            _ => Self::Ansi,
+            _ => Protocol::Ansi,
+        };
+        Self {
+            protocol: replies.protocol.unwrap_or(fallback),
+            cell: replies.cell,
+            colors: replies.colors.unwrap_or(256).min(256),
         }
     }
 }
@@ -76,16 +110,19 @@ struct Viewport {
 }
 
 impl Viewport {
-    fn new(cols: u16, rows: u16) -> Self {
-        let (cell_width, cell_height) = terminal::window_size()
-            .ok()
-            .and_then(|s| {
-                Some((
-                    s.width.checked_div(s.columns)?,
-                    s.height.checked_div(s.rows)?,
-                ))
+    fn new(cols: u16, rows: u16, cell: Option<(u16, u16)>) -> Self {
+        let (cell_width, cell_height) = cell
+            .or_else(|| {
+                terminal::window_size()
+                    .ok()
+                    .and_then(|s| {
+                        Some((
+                            s.width.checked_div(s.columns)?,
+                            s.height.checked_div(s.rows)?,
+                        ))
+                    })
+                    .filter(|&(w, h)| (1..=256).contains(&w) && (1..=512).contains(&h))
             })
-            .filter(|&(w, h)| (1..=256).contains(&w) && (1..=512).contains(&h))
             .unwrap_or((8, 16));
         Self {
             cols,
@@ -98,7 +135,7 @@ impl Viewport {
 
 pub(crate) struct ImagePreview {
     source: Image<'static>,
-    protocol: Protocol,
+    pub(crate) graphics: Graphics,
     // Key repeats, help and pending Vi commands redraw the same preview.
     cache: RefCell<Option<(Viewport, Frame)>>,
 }
@@ -122,26 +159,18 @@ impl ImagePreview {
         }
         let source = Image::from_vec_u8(width, height, rgba, PixelType::U8x4)
             .map_err(|_| crate::invalid())?;
-        let protocol = Protocol::detect(|key| env::var(key).unwrap_or_default());
-        // A standalone get may emit colors before any crossterm command
-        // has enabled virtual terminal processing on the Windows console.
-        #[cfg(windows)]
-        let protocol = if crossterm::ansi_support::supports_ansi() {
-            protocol
-        } else {
-            Protocol::Plain
-        };
         Ok(Self {
             source,
-            protocol,
+            graphics: Graphics::fixed(Protocol::Ansi),
             cache: RefCell::new(None),
         })
     }
 
-    /// Draw in the picker's alternate screen. Only the detail view owns a cache.
+    /// Draw inside a rectangle of the picker's alternate screen.
     pub(crate) fn draw(
         &self,
         out: &mut impl Write,
+        left: u16,
         top: u16,
         cols: u16,
         rows: u16,
@@ -149,13 +178,13 @@ impl ImagePreview {
         if cols == 0 || rows == 0 {
             return Ok(());
         }
-        let area = Viewport::new(cols, rows);
+        let area = Viewport::new(cols, rows, self.graphics.cell);
         let mut cache = self.cache.borrow_mut();
         let (_, frame) = match cache.as_ref() {
             Some(cached) if cached.0 == area => cached,
             _ => cache.insert((area, self.frame(area)?)),
         };
-        let x = (cols - frame.cols) / 2;
+        let x = left + (cols - frame.cols) / 2;
         let y = top + (rows - frame.rows) / 2;
         match &frame.body {
             Body::Graphics(bytes) => {
@@ -174,12 +203,19 @@ impl ImagePreview {
 
     /// Leave the shell prompt on a fresh line, even when starting at the
     /// bottom of the screen and the terminal does not advance past images.
-    pub(crate) fn print(&self, out: &mut impl Write) -> io::Result<()> {
+    pub(crate) fn print(mut self) -> io::Result<()> {
+        self.graphics =
+            Graphics::current(|mux| probe::query(&mut io::stdout(), mux, &mut VecDeque::new()));
+        let mut out = io::stdout().lock();
         let (cols, rows) = terminal::size()
             .ok()
             .filter(|&(w, h)| w > 0 && h > 0)
             .unwrap_or((80, 24));
-        let frame = self.frame(Viewport::new(cols, rows.saturating_sub(1).max(1)))?;
+        let frame = self.frame(Viewport::new(
+            cols,
+            rows.saturating_sub(1).max(1),
+            self.graphics.cell,
+        ))?;
         match frame.body {
             Body::Graphics(bytes) => {
                 for _ in 0..frame.rows {
@@ -213,7 +249,7 @@ impl ImagePreview {
         let max_cols = f64::from(area.cols.min(1024));
         let max_rows = f64::from(area.rows.min(512));
         let scale = (max_cols * cw / w).min(max_rows * ch / h);
-        if self.protocol == Protocol::Sixel {
+        if self.graphics.protocol == Protocol::Sixel {
             // Sixel positions physical pixels. Bound the cost of palette
             // quantization and reserve whole cells for the raster.
             let mut image = self.scaled(scale.min(1920.0 / w).min(1200.0 / h))?;
@@ -224,7 +260,12 @@ impl ImagePreview {
                 width as usize,
                 height as usize,
             )
-            .and_then(|image| image.encode())
+            .and_then(|image| {
+                image.encode_with(&icy_sixel::EncodeOptions {
+                    max_colors: self.graphics.colors,
+                    ..Default::default()
+                })
+            })
             .map_err(io::Error::other)?;
             return Ok(Frame {
                 cols: width.div_ceil(u32::from(area.cell_width)) as u16,
@@ -234,9 +275,9 @@ impl ImagePreview {
         }
         let cols = ((w * scale / cw).round() as u16).clamp(1, area.cols);
         let rows = ((h * scale / ch).round() as u16).clamp(1, area.rows);
-        let body = match self.protocol {
+        let body = match self.graphics.protocol {
             Protocol::Ansi | Protocol::Plain => {
-                let color = self.protocol == Protocol::Ansi;
+                let color = self.graphics.protocol == Protocol::Ansi;
                 let width = u32::from(cols);
                 let height = u32::from(rows) * if color { 2 } else { 1 };
                 let image = self.resize(width, height)?;

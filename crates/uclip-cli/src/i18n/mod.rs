@@ -3,7 +3,7 @@ pub mod messages;
 use std::{env, io, sync::OnceLock};
 
 use clap::error::{ContextKind, ErrorKind};
-use uclip_core::{AppError, ErrorCode, SyncRemoteProgress, SyncRole};
+use uclip_core::{AppError, ErrorCode, SyncRecordField, SyncRemoteProgress, SyncRole};
 
 use messages::Message;
 
@@ -150,6 +150,100 @@ pub fn sync_remote_complete(records: u32) {
     match current() {
         Locale::English => eprintln!("uclip: remote sync complete ({records} records in sync)"),
         Locale::SimplifiedChinese => eprintln!("uclip: 远端同步完成（已同步记录共 {records} 条）"),
+    }
+}
+
+fn sync_record_field_name(field: SyncRecordField) -> &'static str {
+    match field {
+        SyncRecordField::Labels => "labels",
+        SyncRecordField::SourceHost => "source_host",
+        SyncRecordField::SourceApp => "source_app",
+        SyncRecordField::Note => "note",
+        SyncRecordField::Collection => "collection",
+        SyncRecordField::CapturedAt => "captured_at",
+        SyncRecordField::Sequence => "sequence",
+        SyncRecordField::Name => "name",
+        SyncRecordField::Text => "text",
+        SyncRecordField::Image => "image",
+        SyncRecordField::Files => "files",
+        SyncRecordField::Body => "body",
+    }
+}
+
+fn sync_record_field_reason(field: SyncRecordField) -> Message {
+    match field {
+        SyncRecordField::Labels => (
+            "must be valid label JSON with a title string and tags string array",
+            "必须是包含 title 字符串与 tags 字符串数组的有效标签 JSON",
+        ),
+        SyncRecordField::SourceHost => ("invalid host name", "主机名不合法"),
+        SyncRecordField::SourceApp => (
+            "source app name is empty, too long, or contains control characters",
+            "来源应用名称为空、超长或包含控制字符",
+        ),
+        SyncRecordField::Note => (
+            "note is too long, unnormalized, or contains invalid characters",
+            "备注超长、未规范化或包含无效字符",
+        ),
+        SyncRecordField::Collection => (
+            "collection ID is not a canonical UUID",
+            "所属分类标识不是规范的 UUID",
+        ),
+        SyncRecordField::CapturedAt => ("invalid capture timestamp", "采集时间无效"),
+        SyncRecordField::Sequence => ("sequence number is out of range", "顺序号超出有效范围"),
+        SyncRecordField::Name => (
+            "collection name is empty, too long, untrimmed, or contains control characters",
+            "分类名称为空、超长、含首尾空白或控制字符",
+        ),
+        SyncRecordField::Text => (
+            "text is empty, exceeds the size limit, or has unexpected binary data",
+            "文本为空、超出大小限制或包含意外二进制数据",
+        ),
+        SyncRecordField::Image => (
+            "image dimensions, pixel limit, or data length is invalid",
+            "图片尺寸、像素上限或图像数据长度不匹配",
+        ),
+        SyncRecordField::Files => (
+            "file reference paths, limits, or transfer ticket are invalid",
+            "文件引用路径列表、大小或传输凭据无效",
+        ),
+        SyncRecordField::Body => (
+            "record type, deletion state, and body structure do not match",
+            "记录类型、删除标记与正文结构不匹配",
+        ),
+    }
+}
+
+pub fn sync_remote_partial(records: u32, partial: &uclip_core::SyncPartial) {
+    let locale = current();
+    match locale {
+        Locale::English => eprintln!(
+            "uclip: remote sync partially complete ({records} confirmed, {} skipped)",
+            partial.skipped
+        ),
+        Locale::SimplifiedChinese => eprintln!(
+            "uclip: 远端同步部分成功（已确认 {records} 条记录，跳过 {} 条）",
+            partial.skipped
+        ),
+    }
+    for issue in &partial.issues {
+        let field = sync_record_field_name(issue.field);
+        let reason = text(sync_record_field_reason(issue.field));
+        eprintln!("  {} · {field} · {reason}", issue.id);
+    }
+    if !partial.issues.is_empty() && u64::from(partial.skipped) > partial.issues.len() as u64 {
+        match locale {
+            Locale::English => eprintln!(
+                "  showing {} sample issues out of {} skipped",
+                partial.issues.len(),
+                partial.skipped
+            ),
+            Locale::SimplifiedChinese => eprintln!(
+                "  仅展示 {} 条示例，共跳过 {} 条记录",
+                partial.issues.len(),
+                partial.skipped
+            ),
+        }
     }
 }
 

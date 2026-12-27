@@ -2097,3 +2097,233 @@ fn onedrive_remove_remote_file_evicts_cache_and_rejects_folders_or_other_objects
     assert!(store.remove_remote_file(name).is_err());
     assert!(state.lock().unwrap().nodes.contains_key(&id));
 }
+
+#[test]
+fn webdav_private_ca_is_scoped_to_this_connection() {
+    use super::dav::Dav;
+    let requests = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&requests);
+    let server = TlsTestServer::start(move |req| {
+        hits.fetch_add(1, Ordering::Relaxed);
+        if !req.headers.contains_key("authorization") {
+            return HttpResp::empty(401);
+        }
+        match req.method.as_str() {
+            "MKCOL" => HttpResp::empty(201),
+            "GET" => HttpResp::bytes(200, b"archive".to_vec()),
+            "PUT" if req.body == b"snapshot" => HttpResp::empty(201),
+            "MOVE" => HttpResp::empty(201),
+            _ => HttpResp::empty(404),
+        }
+    });
+    let url = server.base_url("/dav/");
+    let connect = |pem| Dav::connect(url.as_str(), "test", "local", "fixture", pem);
+    let reject = || {
+        let error = connect(None)
+            .err()
+            .expect("system trust must reject the test server");
+        assert_eq!(error.code, ErrorCode::SyncCertificate);
+    };
+    reject();
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    let mut dav = connect(Some(std::str::from_utf8(TEST_CA_PEM).unwrap())).unwrap();
+    assert_eq!(
+        dav.read(Area::Objects, "a", 128).unwrap(),
+        Some(b"archive".to_vec())
+    );
+    assert!(dav
+        .create(Area::Objects, "b", b"snapshot".to_vec())
+        .unwrap());
+    reject();
+    assert_eq!(requests.load(Ordering::Relaxed), 6);
+}
+
+#[test]
+fn webdav_local_trust_survives_restart_but_not_pairing_and_rejects_invalid_pem() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = block(CoreService::open(dir.path().join("db.sqlite3"))).unwrap();
+    let service = SyncService::configure(core.clone(), dir.path()).unwrap();
+    service.update(UpdateSync::Create).unwrap();
+    let remote = |pem| UpdateSync::Remote {
+        remote: Some(SyncRemoteInput::Webdav {
+            url: "https://example.test/dav".to_owned(),
+            username: "test".to_owned(),
+            password: "test-only-secret".to_owned(),
+            trusted_certificate_pem: pem,
+        }),
+    };
+    let cert = std::str::from_utf8(TEST_CA_PEM).unwrap();
+    service.update(remote(Some(cert.to_owned()))).unwrap();
+    for bad in [
+        String::new(),
+        "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----".to_owned(),
+        format!("{cert}\n{cert}"),
+        format!("{cert}\n-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"),
+        format!("{}{cert}", " ".repeat(8192)),
+    ] {
+        assert_eq!(
+            service.update(remote(Some(bad))).err().unwrap().code,
+            ErrorCode::SyncCertificate
+        );
+    }
+    drop(service);
+    let reopened = SyncService::configure(core.clone(), dir.path()).unwrap();
+    let status = reopened.status().unwrap();
+    assert!(matches!(&status.remote, Some(SyncRemoteSettings::Webdav {
+        trusted_certificate_pem: Some(pem), ..
+    }) if pem == cert));
+    assert!(!serde_json::to_string(&status)
+        .unwrap()
+        .contains("test-only-secret"));
+    assert!(Profile::load(&core).unwrap().to_pairing().remote.is_none());
+    reopened.update(remote(None)).unwrap();
+    let profile = Profile::load(&core).unwrap();
+    assert!(profile.to_pairing().remote.is_some());
+    assert!(!serde_json::to_string(&profile)
+        .unwrap()
+        .contains("trustedCertificatePem"));
+}
+
+#[test]
+fn switching_groups_reuses_local_webdav_and_downloads_the_original_history() {
+    use uclip_core::SyncJoinMode;
+
+    let files = Mutex::new(HashMap::<String, Vec<u8>>::new());
+    let server = TlsTestServer::start(move |req| {
+        if req.headers.get("authorization").map(String::as_str) != Some("Basic dGVzdDpsb2NhbA==") {
+            return HttpResp::empty(401);
+        }
+        let mut files = files.lock().unwrap();
+        match req.method.as_str() {
+            "MKCOL" => HttpResp::empty(201),
+            "PROPFIND" => {
+                let mut body = String::from("<multistatus>");
+                for (path, data) in files
+                    .iter()
+                    .filter(|(path, _)| path.starts_with(&req.target))
+                {
+                    body.push_str(&format!(
+                        "<response><href>{path}</href><getcontentlength>{}</getcontentlength></response>",
+                        data.len()
+                    ));
+                }
+                body.push_str("</multistatus>");
+                HttpResp::bytes(207, body.into_bytes())
+            }
+            "GET" | "HEAD" => files.get(&req.target).map_or_else(
+                || HttpResp::empty(404),
+                |bytes| HttpResp::bytes(200, bytes.clone()),
+            ),
+            "PUT" => {
+                files.insert(req.target, req.body);
+                HttpResp::empty(201)
+            }
+            "MOVE" => {
+                let destination = Url::parse(&req.headers["destination"]).unwrap();
+                let Some(data) = files.remove(&req.target) else {
+                    return HttpResp::empty(404);
+                };
+                if files.contains_key(destination.path()) {
+                    return HttpResp::empty(412);
+                }
+                files.insert(destination.path().into(), data);
+                HttpResp::empty(201)
+            }
+            "DELETE" => {
+                files.remove(&req.target);
+                HttpResp::empty(204)
+            }
+            _ => HttpResp::empty(404),
+        }
+    });
+    let root = tempfile::tempdir().unwrap();
+    let setup = |label: &str| {
+        let dir = root.path().join(label);
+        std::fs::create_dir(&dir).unwrap();
+        let core = block(CoreService::open(dir.join("db.sqlite3"))).unwrap();
+        let local = block(core.create_text(label.into())).unwrap();
+        let service = SyncService::configure(core.clone(), &dir).unwrap();
+        service.update(UpdateSync::Create).unwrap();
+        service.update(UpdateSync::Lan { enabled: false }).unwrap();
+        service
+            .update(UpdateSync::Remote {
+                remote: Some(SyncRemoteInput::Webdav {
+                    url: server.base_url("/dav/").to_string(),
+                    username: "test".into(),
+                    password: "local".into(),
+                    trusted_certificate_pem: Some(std::str::from_utf8(TEST_CA_PEM).unwrap().into()),
+                }),
+            })
+            .unwrap();
+        drop(service);
+        let live = SyncService::start(core.clone(), &dir).unwrap();
+        (live, core, local)
+    };
+    let wait_for = |s: &SyncService, count| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let status = s.live_status().unwrap();
+            if !status.remote_syncing && status.remote_synced_records == Some(count) {
+                return;
+            }
+            assert!(
+                status.remote_error.is_none() && Instant::now() < deadline,
+                "expected {count}, got {:?}, error {:?}",
+                status.remote_synced_records,
+                status.remote_error.map(|e| e.code)
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+    };
+    let (original, _, shared) = setup("original");
+    wait_for(&original, 1);
+    let key = original.pairing_code().unwrap();
+    let target = original.status().unwrap().group_id.unwrap();
+    original.stop();
+    let (client, core, private) = setup("private");
+    wait_for(&client, 1);
+    let old = client.pairing_code().unwrap();
+    assert_ne!(
+        client.status().unwrap().group_id.as_deref(),
+        Some(target.as_str())
+    );
+    assert!(block(core.read_clip(shared.clone())).is_err());
+    let preview = client.prepare_join(&key).unwrap();
+    assert_eq!(preview.group_id, target);
+    assert!(matches!(
+        preview.remote,
+        Some(SyncRemoteSettings::Webdav {
+            trusted_certificate_pem: Some(_),
+            ..
+        })
+    ));
+    assert_eq!(client.pairing_code().unwrap(), old);
+    let status = client
+        .update(UpdateSync::SwitchGroup {
+            id: preview.id,
+            mode: SyncJoinMode::NewRecords,
+        })
+        .unwrap();
+    assert!(!status.lan_enabled);
+    assert_eq!(status.group_id, Some(target));
+    assert_eq!(status.local_only_records, Some(1));
+    wait_for(&client, 1);
+    assert_eq!(
+        block(core.read_clip(shared)).unwrap(),
+        ClipPayload::Text("original".into())
+    );
+    assert_eq!(
+        block(core.read_clip(private)).unwrap(),
+        ClipPayload::Text("private".into())
+    );
+    assert_eq!(block(core.replica_inventory()).unwrap().len(), 1);
+    let backup = root
+        .path()
+        .join("private")
+        .join(status.history_backup_folder.unwrap())
+        .join("foundation.sqlite3");
+    let before = block(CoreService::open(backup)).unwrap();
+    assert_eq!(SyncService::configured_code(&before).unwrap(), old);
+    assert_eq!(SyncService::configured_code(&core).unwrap(), key);
+    client.stop();
+}

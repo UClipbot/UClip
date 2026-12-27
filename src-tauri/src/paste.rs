@@ -198,6 +198,21 @@ impl PasteService {
             false
         }
     }
+    // A queue runs in the background. Only give focus back on an explicit
+    // Start/Undo, never on automatic advancement, and never hide the main window.
+    pub(crate) fn return_to_receiver(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(inner) = &self.inner {
+            if let Ok(desktop) = inner.lock() {
+                let _ = desktop.return_to_receiver();
+            }
+        }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Ok(prepared) = self.prepare() {
+            let _ = prepared.target.activate();
+        }
+    }
+
     pub fn capture_target(&self) {
         #[cfg(target_os = "linux")]
         if let Some(desktop) = &self.wayland {
@@ -737,21 +752,12 @@ mod x11 {
                 == 0)
         }
 
-        pub fn paste(
-            &mut self,
-            expected: (Window, u32, Instant),
-            selection_owner: Option<Window>,
-            is_text: bool,
-        ) -> Result<(), AppError> {
+        pub fn return_to_receiver(&self) -> Result<(), AppError> {
             self.validate()?;
-            if self.target != Some(expected) || !self.modifiers_released()? {
-                return Err(fail());
-            }
-            let (target, _, _) = expected;
-            let shortcut = self.shortcut_for(target, is_text)?;
-            if shortcut == PasteShortcut::CopyOnly {
-                return Err(AppError::new(ErrorCode::Restricted));
-            }
+            let (target, _, _) = self.target.ok_or_else(fail)?;
+            self.activate(target).map(|_| ())
+        }
+        fn activate(&self, target: Window) -> Result<Window, AppError> {
             let original = self.active()?;
             let event = ClientMessageEvent::new(
                 32,
@@ -768,6 +774,25 @@ mod x11 {
                 )
                 .map_err(|_| fail())?;
             self.conn.flush().map_err(|_| fail())?;
+            Ok(original)
+        }
+
+        pub fn paste(
+            &mut self,
+            expected: (Window, u32, Instant),
+            selection_owner: Option<Window>,
+            is_text: bool,
+        ) -> Result<(), AppError> {
+            self.validate()?;
+            if self.target != Some(expected) || !self.modifiers_released()? {
+                return Err(fail());
+            }
+            let (target, _, _) = expected;
+            let shortcut = self.shortcut_for(target, is_text)?;
+            if shortcut == PasteShortcut::CopyOnly {
+                return Err(AppError::new(ErrorCode::Restricted));
+            }
+            let original = self.activate(target)?;
             let deadline = Instant::now() + Duration::from_millis(400);
             loop {
                 let current = self.active()?;

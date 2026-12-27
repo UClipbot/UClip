@@ -154,18 +154,19 @@ impl super::super::SyncService {
         receiving: bool,
         deliver: impl Fn(ClipPayload) -> Result<(), AppError> + Send + Sync + 'static,
     ) -> Result<Direct, AppError> {
-        let key = {
+        let (key, device) = {
             let state = self.runtime.lock().map_err(|_| unavailable())?;
             if !state.running {
                 return Err(unavailable());
             }
-            state.profile.key()?.ok_or_else(invalid)?
+            (state.profile.key()?.ok_or_else(invalid)?, state.device)
         };
         let runtime = Arc::downgrade(&self.runtime);
         let current = move || {
             runtime.upgrade().is_some_and(|r| {
-                r.lock()
-                    .is_ok_and(|s| s.running && s.profile.key().ok().flatten() == Some(key))
+                r.lock().is_ok_and(|s| {
+                    s.running && s.device == device && s.profile.key().ok().flatten() == Some(key)
+                })
             })
         };
         let directory = self.data_dir.join("clipboard-inbox");
@@ -177,8 +178,8 @@ impl super::super::SyncService {
             current: Box::new(current),
         });
         let lan = Lan::listen(
-            self.core.clone(),
-            self.device,
+            self.core.for_replica_worker(device),
+            device,
             derive(&key, b"uclip/direct/v1")?,
             DISCOVERY_PORTS,
             Some(inbox.clone()),
