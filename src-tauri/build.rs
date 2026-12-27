@@ -85,6 +85,7 @@ fn main() {
             "update_quick_paste_settings",
             "quick_paste_snapshot",
             "search_quick_paste",
+            "set_quick_paste_continuous",
             "select_quick_paste",
             "pin_quick_paste_image",
             "change_quick_paste_pin",

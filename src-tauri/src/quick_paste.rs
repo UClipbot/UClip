@@ -43,6 +43,7 @@ struct Session {
     focused: bool,
     executing: bool,
     returning: bool,
+    continuous: bool,
     published: bool,
 }
 
@@ -55,6 +56,61 @@ struct SlotMutationTarget {
 }
 
 impl Session {
+    fn advance_slot(&mut self, slot: usize) -> Result<(), AppError> {
+        // mark_used increments exactly once. Never silently adopt an edit.
+        let row = self.slots.get_mut(slot).ok_or_else(target_lost)?;
+        row.revision = row
+            .revision
+            .parse::<i64>()
+            .ok()
+            .and_then(|r| r.checked_add(1))
+            .ok_or_else(target_lost)?
+            .to_string();
+        Ok(())
+    }
+
+    fn detach_target(&mut self) {
+        self.target = None;
+        self.view.copy_only = true;
+    }
+
+    fn pause_continuous(&mut self) {
+        // Outstanding requests retain the old guard. Only a new shortcut
+        // invocation can attach an editor to the next one.
+        self.active.store(false, Ordering::Release);
+        self.active = Arc::new(AtomicBool::new(true));
+        self.detach_target();
+    }
+
+    fn finish_continuous(
+        &mut self,
+        slot: usize,
+        result: &Result<CopyResult, AppError>,
+    ) -> Result<(), AppError> {
+        self.executing = false;
+        self.returning = false;
+        self.view.error = match result {
+            Ok(outcome) => {
+                if outcome.usage_saved {
+                    self.advance_slot(slot)?;
+                }
+                // Errors after publication arrive as warnings. The Wayland
+                // target may already have been consumed, even on I/O errors.
+                if !outcome.paste_requested && outcome.warning.is_some() {
+                    self.detach_target();
+                }
+                outcome.warning.clone()
+            }
+            Err(error) => {
+                if error.code == ErrorCode::TargetLost {
+                    self.detach_target();
+                }
+                Some(error.clone())
+            }
+        };
+        Ok(())
+    }
+
     fn slot(&self, index: usize, search: Option<u32>) -> Result<&QuickPasteSlot, AppError> {
         if self.executing || self.published || (search.is_none() && self.view.loading) {
             return Err(AppError::new(ErrorCode::Busy));
@@ -129,6 +185,19 @@ fn target_lost() -> AppError {
 }
 
 impl QuickPasteState {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn panel_guard(
+        &self,
+        target: InvocationTarget,
+    ) -> Result<Option<Arc<AtomicBool>>, AppError> {
+        let sessions = self.session.lock().map_err(|_| unavailable())?;
+        let session = sessions
+            .as_ref()
+            .filter(|s| s.target == Some(target) && s.active.load(Ordering::Acquire))
+            .ok_or_else(target_lost)?;
+        Ok(session.continuous.then(|| session.active.clone()))
+    }
+
     pub(crate) fn has_session(&self) -> Result<bool, AppError> {
         Ok(self.session.lock().map_err(|_| unavailable())?.is_some())
     }
@@ -610,6 +679,49 @@ pub(crate) async fn activate(
     if let Some(current) = current {
         if current.feedback_only {
             close_locked(app, &current.token)?;
+        } else if desktop::wayland()
+            && state
+                .session
+                .lock()
+                .map_err(|_| unavailable())?
+                .as_ref()
+                .is_some_and(|s| s.continuous && !s.executing)
+        {
+            // Only an explicit shortcut in an editor may attach a new target
+            // after focus left the panel. The numbered rows stay unchanged.
+            let panel = app.get_webview_window(LABEL).ok_or_else(unavailable)?;
+            // A compositor shortcut can overtake the native blur event.
+            // A repeated chord inside the panel must not change its target.
+            for _ in 0..4 {
+                if !panel.is_focused().map_err(|_| unavailable())? {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
+            if panel.is_focused().map_err(|_| unavailable())? {
+                return Ok(());
+            }
+            let receiver = app
+                .state::<AppState>()
+                .clipboard
+                .as_ref()
+                .map_err(Clone::clone)?
+                .clone();
+            let target = tauri::async_runtime::spawn_blocking(move || receiver.invocation_target())
+                .await
+                .map_err(|_| unavailable())?;
+            {
+                let mut guard = state.session.lock().map_err(|_| unavailable())?;
+                let session = guard
+                    .as_mut()
+                    .filter(|s| s.view.token == current.token && s.continuous)
+                    .ok_or_else(target_lost)?;
+                session.target = target;
+                session.view.copy_only = target.is_none();
+                session.view.error = None;
+            }
+            notify(app);
+            return panel.set_focus().map_err(|_| unavailable());
         } else {
             // The complete chord never expands an open panel. Only the bare final key
             // (handled by the WebView) or the main-window shortcut does.
@@ -730,6 +842,7 @@ pub(crate) async fn activate(
         focused: false,
         executing: false,
         returning: false,
+        continuous: false,
         published: false,
     });
     // Notify the pre-warmed WebView before showing so ready items can paint on first frame.
@@ -927,6 +1040,12 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
                 return;
             }
             WindowEvent::CloseRequested { api, .. } => api.prevent_close(),
+            WindowEvent::Focused(false) if session.continuous => {
+                session.pause_continuous();
+                drop(sessions);
+                notify(app);
+                return;
+            }
             WindowEvent::Focused(false) if session.returning => return,
             WindowEvent::Focused(false) if session.focused && !session.view.feedback_only => {}
             WindowEvent::Destroyed => {}
@@ -1060,6 +1179,32 @@ async fn show_feedback(window: &WebviewWindow, token: &str) -> Result<(), AppErr
 }
 
 #[tauri::command]
+pub async fn set_quick_paste_continuous(
+    window: WebviewWindow,
+    token: String,
+    enabled: bool,
+) -> Result<(), AppError> {
+    let _transition = TRANSITION.lock().await;
+    if !desktop::wayland() || window.label() != LABEL || !window.is_focused().unwrap_or(false) {
+        return Err(target_lost());
+    }
+    let state = window.state::<QuickPasteState>();
+    let mut sessions = state.session.lock().map_err(|_| unavailable())?;
+    let session = sessions
+        .as_mut()
+        .filter(|s| {
+            s.view.token == token
+                && s.active.load(Ordering::Acquire)
+                && !s.executing
+                && !s.published
+                && !s.view.feedback_only
+        })
+        .ok_or_else(target_lost)?;
+    session.continuous = enabled;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn select_quick_paste(
     window: WebviewWindow,
     token: String,
@@ -1076,7 +1221,7 @@ pub async fn select_quick_paste(
         .as_ref()
         .map_err(Clone::clone)?
         .clone();
-    let (id, revision, target, active) = {
+    let (id, revision, target, active, persistent) = {
         let _transition = TRANSITION.lock().await;
         if !window.is_focused().unwrap_or(false) {
             return Err(target_lost());
@@ -1094,17 +1239,33 @@ pub async fn select_quick_paste(
         } else {
             None
         };
-        if continuous && (search.is_some() || target.is_none()) {
+        let persistent =
+            desktop::wayland() && search.is_none() && (continuous || session.continuous);
+        if continuous && (search.is_some() || (target.is_none() && !persistent)) {
             return Err(target_lost());
         }
         session.executing = true;
-        session.returning = continuous;
-        (id, revision, target, session.active.clone())
+        session.continuous = persistent;
+        session.returning = continuous && !persistent;
+        (id, revision, target, session.active.clone(), persistent)
     };
     let result = clipboard
         .quick_paste(id, revision, target, active.clone())
         .await;
     let _transition = TRANSITION.lock().await;
+    if persistent {
+        let state = app.state::<QuickPasteState>();
+        {
+            let mut guard = state.session.lock().map_err(|_| unavailable())?;
+            let session = guard
+                .as_mut()
+                .filter(|s| s.view.token == token)
+                .ok_or_else(target_lost)?;
+            session.finish_continuous(slot, &result)?;
+        }
+        notify(app);
+        return result;
+    }
     if continuous
         && active.load(Ordering::Acquire)
         && result
@@ -1123,8 +1284,8 @@ pub async fn select_quick_paste(
             if !active.load(Ordering::Acquire) {
                 return Err(target_lost());
             }
-            // Wayland and the Windows foreground fallback hide the panel to
-            // release focus. Map it again only after confirming the receiver.
+            // The Windows foreground fallback can hide the panel. Map it
+            // again only after confirming the receiver.
             if !window.is_visible().map_err(|_| target_lost())? {
                 window.show().map_err(|_| target_lost())?;
             }
@@ -1132,11 +1293,7 @@ pub async fn select_quick_paste(
             // GTK present() can otherwise race the foreground check during the
             // brief interval in which the WM clears _NET_ACTIVE_WINDOW.
             #[cfg(target_os = "linux")]
-            if desktop::wayland() {
-                window.set_focus().map_err(|_| target_lost())?;
-            } else {
-                crate::window_activation::Activation::prepare()?.request(&window)?;
-            }
+            crate::window_activation::Activation::prepare()?.request(&window)?;
             #[cfg(not(target_os = "linux"))]
             window.set_focus().map_err(|_| target_lost())?;
             // A WebView focus event can arrive before the window manager
@@ -1149,15 +1306,7 @@ pub async fn select_quick_paste(
                         .as_mut()
                         .filter(|s| s.view.token == token && s.active.load(Ordering::Acquire))
                         .ok_or_else(target_lost)?;
-                    // mark_used increments exactly once. Never silently adopt an edit.
-                    let row = session.slots.get_mut(slot).ok_or_else(target_lost)?;
-                    row.revision = row
-                        .revision
-                        .parse::<i64>()
-                        .ok()
-                        .and_then(|r| r.checked_add(1))
-                        .ok_or_else(target_lost)?
-                        .to_string();
+                    session.advance_slot(slot)?;
                     session.target = Some(next);
                     session.executing = false;
                     session.returning = false;
@@ -1182,7 +1331,7 @@ pub async fn select_quick_paste(
         .filter(|result| result.copied)
         .and_then(|result| result.warning.as_ref());
     let feedback_only = unfocused && copied_with_warning.is_some();
-    if continuous && unfocused && active.load(Ordering::Acquire) {
+    if continuous && unfocused && !feedback_only && active.load(Ordering::Acquire) {
         report(app, &target_lost());
     }
     if !feedback_only
@@ -1665,8 +1814,71 @@ mod tests {
             focused: true,
             executing: false,
             returning: false,
+            continuous: false,
             published: false,
         }
+    }
+
+    #[test]
+    fn continuous_blur_revokes_in_flight_work_but_preserves_the_panel() {
+        let mut session = make_session(vec![make_slot(
+            "a",
+            "1",
+            ClipKind::Text,
+            "first",
+            false,
+            None,
+        )]);
+        session.continuous = true;
+        session.executing = true;
+        let pending = session.active.clone();
+        session.pause_continuous();
+        assert!(!pending.load(Ordering::Acquire));
+        assert!(session.active.load(Ordering::Acquire));
+        assert!(session.continuous && session.view.copy_only && session.executing);
+        session.finish_continuous(0, &Err(target_lost())).unwrap();
+        assert!(session.slot(0, None).is_ok());
+        assert_eq!(session.view.token, "tok-1");
+    }
+
+    #[test]
+    fn continuous_selection_reuses_slots_until_cancelled_even_after_a_warning() {
+        let mut session = make_session(vec![make_slot(
+            "a",
+            "1",
+            ClipKind::Text,
+            "first",
+            false,
+            None,
+        )]);
+        session.continuous = true;
+        for (expected, warning) in [
+            ("2", None),
+            ("3", Some(AppError::new(ErrorCode::PasteUnconfirmed))),
+            ("4", None),
+        ] {
+            session.executing = true;
+            session
+                .finish_continuous(
+                    0,
+                    &Ok(CopyResult {
+                        copied: true,
+                        usage_saved: true,
+                        paste_requested: expected == "2",
+                        warning: warning.clone(),
+                    }),
+                )
+                .unwrap();
+            assert_eq!(session.view.error, warning);
+            assert_eq!(session.slot(0, None).unwrap().revision, expected);
+            assert_eq!(session.view.copy_only, expected != "2");
+            assert!(
+                session.continuous && !session.view.feedback_only && session.view.result.is_none()
+            );
+        }
+        session.finish_continuous(0, &Err(target_lost())).unwrap();
+        assert_eq!(session.slot(0, None).unwrap().revision, "4");
+        assert!(session.continuous && session.view.copy_only);
     }
 
     #[test]

@@ -239,6 +239,7 @@ pub fn run() {
             commands::update_quick_paste_settings,
             quick_paste::quick_paste_snapshot,
             quick_paste::search_quick_paste,
+            quick_paste::set_quick_paste_continuous,
             quick_paste::select_quick_paste,
             quick_paste::pin_quick_paste_image,
             quick_paste::change_quick_paste_pin,

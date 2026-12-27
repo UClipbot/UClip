@@ -100,19 +100,26 @@ def run(invoke, wait_for, env, directory, fixture, cli):
             source.wait(timeout=3)
 
 
-def paste(invoke, current, switch, wait_for, env, fixture, binary):
+def paste(invoke, current, switch, wait_for, env, fixture, binary, execute):
     assert env.get('UCLIP_PRIVATE_WAYLAND') == '1' and not env.get('DISPLAY')
-    text = 'UClip-Wayland-6793'
+    for mode in ('text', 'multiline'):
+        paste_series(invoke, current, switch, wait_for, env, fixture, binary, mode, execute)
+
+
+def paste_series(invoke, current, switch, wait_for, env, fixture, binary, mode, execute):
+    text = f'UClip-{mode}-甲🙂A'
+    second = f'UClip-{mode}-乙🍋B'
+    assert invoke('create_text', {'text': second})['ok']
     created = invoke('create_text', {'text': text})
     assert created['ok'], created
-    editor = subprocess.Popen([fixture, 'editor', 'text'], env=env, stdout=subprocess.PIPE)
+    editor = subprocess.Popen([fixture, 'editor', mode], env=env, stdout=subprocess.PIPE)
     try:
         time.sleep(.65)
         subprocess.run([binary, '--quick-paste'], env=env, timeout=8, check=True)
         wait_for(lambda: switch('quick-paste'), 'shortcut panel')
         view = wait_for(lambda: (v := current('quick_paste_snapshot')['value'])
                         and not v['loading'] and v, 'panel slots')
-        assert not view['copyOnly'] and view['items'][0]['text'] == text, view
+        assert not view['copyOnly'] and [item['text'] for item in view['items'][:2]] == [text, second], view
         # A pending main-window hover must not take focus from Quick Paste.
         late = invoke('show_hover_preview', {'request': {
             'id': created['value'], 'token': str(uuid.uuid4()), 'kind': 'text', 'source': 'UClip',
@@ -120,11 +127,24 @@ def paste(invoke, current, switch, wait_for, env, fixture, binary):
             'anchor': {'x': 30, 'y': 88, 'width': 180, 'height': 24},
         }})
         assert late == {'ok': True, 'value': False}, late
-        result = current('select_quick_paste', {'token': view['token'], 'slot': 0})
-        assert result['ok'] and result['value']['pasteRequested'], result
-        assert select.select([editor.stdout], [], [], 4)[0], 'no text in external editor'
-        assert editor.stdout.readline() == text.encode() + b'\n'
-        print('PASS compositor command, Quick Paste and exact external GTK receipt', flush=True)
+        execute("""window.quickLostFocus = false;
+            window.addEventListener('blur', () => window.quickLostFocus = true, {once: true});
+            document.querySelector('[data-testid="quick-continuous"]').click();""")
+        wait_for(lambda: execute("""return document.querySelector('[data-testid="quick-continuous"]')
+                                  .getAttribute('aria-pressed') === 'true'"""), 'continuous mode')
+        for slot, expected in ((0, text), (1, text + second), (0, text + second + text)):
+            result = current('select_quick_paste', {
+                'token': view['token'], 'slot': slot, 'continuous': True,
+            })
+            assert result['ok'] and result['value']['pasteRequested'] and not result['value']['warning'], result
+            assert select.select([editor.stdout], [], [], 4)[0], 'no text in external editor'
+            assert editor.stdout.readline() == expected.encode() + b'\n'
+            assert editor.poll() is None, editor.returncode
+            assert execute('return !window.quickLostFocus && document.hasFocus() && !document.hidden')
+            assert current('quick_paste_snapshot')['value']['token'] == view['token']
+        execute("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', code:'Escape', bubbles:true}))")
+        wait_for(lambda: current('quick_paste_snapshot')['value'] is None, 'Esc closes the panel')
+        print('PASS visible continuous panel, ordered Unicode paste and Esc in GTK', mode, flush=True)
     finally:
         editor.terminate()
         editor.wait(timeout=3)

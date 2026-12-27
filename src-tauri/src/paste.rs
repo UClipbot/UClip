@@ -259,9 +259,9 @@ impl PasteService {
     /// Reacquire only the original receiver after a Quick Paste dispatch.
     pub fn rearm(&self, original: InvocationTarget) -> Option<InvocationTarget> {
         #[cfg(target_os = "linux")]
-        if let LinuxTarget::Wayland(id) = original.window {
-            self.wayland.as_ref()?.rearm(id)?;
-            return Some(original);
+        if let LinuxTarget::Wayland(_) = original.window {
+            // Continuous Wayland dispatch keeps the original panel focused.
+            return None;
         }
         let now = self.invocation_target()?;
         #[cfg(target_os = "linux")]
@@ -323,7 +323,7 @@ impl PasteService {
         #[cfg(target_os = "linux")]
         {
             if self.wayland.is_some() {
-                return Ok(true); // PasteText does not send keys.
+                return Ok(true); // AT-SPI text insertion does not send keys.
             }
             self.inner
                 .as_ref()

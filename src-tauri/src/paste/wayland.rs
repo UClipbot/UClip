@@ -1,24 +1,77 @@
 //! A Wayland client cannot identify a global window or safely send a blind
 //! Ctrl+V. Remember just the focused accessible object at shortcut invocation.
-//! Only ask that same editor to paste after the compositor returns focus to it.
+//! Single paste waits for the editor to regain focus. For a continuous
+//! session the panel keeps focus and holds a revocable binding to the editor.
 use super::*;
 use gtk::{gio, glib, prelude::*};
 use std::time::{Duration, Instant};
 use tauri::Manager;
-use uclip_runtime::clipboard::Context;
+use uclip_runtime::{clipboard::Context, clipboard_wayland::Wayland};
 
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const TEXT: &str = "org.a11y.atspi.Text";
 const EDITABLE: &str = "org.a11y.atspi.EditableText";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const FOCUS: &str = "Object:StateChanged:focused";
 // AtspiStateType and AtspiRole from atspi-constants.h.
+const ACTIVE: u32 = 1 << 1;
 const FOCUSED: u32 = 1 << 12;
+const MULTI_LINE: u32 = 1 << 17;
 const EDITOR: u32 = (1 << 7) | (1 << 8) | (1 << 24) | (1 << 25) | (1 << 30);
 const PASSWORD_TEXT: u32 = 40;
 
 fn lost() -> AppError {
     AppError::new(ErrorCode::TargetLost)
+}
+
+fn unconfirmed() -> AppError {
+    AppError::new(ErrorCode::PasteUnconfirmed)
+}
+
+// The GTK bridge passes the length to a UTF-8 insert operation, whereas
+// Qt slices a QString. A byte count for Qt can read beyond the string.
+#[derive(Debug, PartialEq, Eq)]
+struct Insertion {
+    length: i32,
+    advance: i32,
+}
+
+impl Insertion {
+    fn new(toolkit: &str, text: &str, multiline: bool) -> Option<Self> {
+        if text.is_empty() || text.contains('\0') {
+            return None;
+        }
+        let (length, advance) = if toolkit.eq_ignore_ascii_case("qt") {
+            let units = text.encode_utf16().count();
+            // QTextEdit converts each CRLF pair into one paragraph break.
+            // QLineEdit preserves both units. Pass the full input to both.
+            let normalized = if multiline {
+                text.matches("\r\n").count()
+            } else {
+                0
+            };
+            (units, units - normalized)
+        } else if toolkit.eq_ignore_ascii_case("gtk") {
+            (text.len(), text.chars().count())
+        } else if text.is_ascii() {
+            (text.len(), text.len())
+        } else {
+            // No portable length for an unknown bridge. Keep the clipboard intact.
+            return None;
+        };
+        Some(Self {
+            length: length.try_into().ok()?,
+            advance: advance.try_into().ok()?,
+        })
+    }
+
+    fn next_caret(&self, caret: i32, expected: Option<i32>) -> Result<i32, AppError> {
+        if caret < 0 || expected.is_some_and(|offset| offset != caret) {
+            return Err(lost());
+        }
+        caret.checked_add(self.advance).ok_or_else(lost)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -49,14 +102,146 @@ impl Node {
         .map_err(|_| lost())
     }
 
-    fn focused_editor(&self, conn: &gio::DBusConnection) -> Result<bool, AppError> {
+    fn supports_insertion(&self, conn: &gio::DBusConnection) -> bool {
+        self.call(conn, ACCESSIBLE, "GetInterfaces", None)
+            .ok()
+            .and_then(|reply| reply.get::<(Vec<String>,)>())
+            .is_some_and(|(names,)| {
+                [TEXT, EDITABLE]
+                    .iter()
+                    .all(|name| names.iter().any(|s| s == name))
+            })
+    }
+
+    fn property(
+        &self,
+        conn: &gio::DBusConnection,
+        interface: &str,
+        name: &str,
+    ) -> Result<glib::Variant, AppError> {
+        self.call(
+            conn,
+            PROPERTIES,
+            "Get",
+            Some(&(interface, name).to_variant()),
+        )?
+        .get::<(glib::Variant,)>()
+        .map(|v| v.0)
+        .ok_or_else(lost)
+    }
+
+    fn insertion(&self, conn: &gio::DBusConnection, text: &str) -> Result<Insertion, AppError> {
+        let multiline = text.contains("\r\n") && self.states(conn)? & MULTI_LINE != 0;
+        let toolkit = if text.is_ascii() && !multiline {
+            String::new()
+        } else {
+            let root = Node {
+                bus: self.bus.clone(),
+                path: "/org/a11y/atspi/accessible/root".into(),
+            };
+            root.property(conn, "org.a11y.atspi.Application", "ToolkitName")?
+                .get::<String>()
+                .ok_or_else(lost)?
+        };
+        Insertion::new(&toolkit, text, multiline)
+            .ok_or_else(|| AppError::new(ErrorCode::Restricted))
+    }
+
+    fn caret(&self, conn: &gio::DBusConnection) -> Result<i32, AppError> {
+        // Never delete a selection to emulate replacement or read the editor's text.
+        if self
+            .call(conn, TEXT, "GetNSelections", None)?
+            .get::<(i32,)>()
+            != Some((0,))
+        {
+            return Err(lost());
+        }
+        self.property(conn, TEXT, "CaretOffset")?
+            .get::<i32>()
+            .filter(|offset| *offset >= 0)
+            .ok_or_else(lost)
+    }
+
+    fn insert(
+        &self,
+        conn: &gio::DBusConnection,
+        clipboard: &Wayland,
+        args: glib::Variant,
+    ) -> Result<(), AppError> {
+        // PasteText crashes GTK3 TextView and can deadlock on the clipboard
+        // actor. Send our own bytes once and serve Wayland requests meanwhile.
+        let reply = std::thread::scope(|scope| {
+            let call = scope.spawn(|| {
+                conn.call_sync(
+                    Some(&self.bus),
+                    &self.path,
+                    EDITABLE,
+                    "InsertText",
+                    Some(&args),
+                    None,
+                    gio::DBusCallFlags::NO_AUTO_START,
+                    2000,
+                    gio::Cancellable::NONE,
+                )
+            });
+            while !call.is_finished() {
+                std::thread::sleep(Duration::from_millis(4));
+                let _ = clipboard.owns_selection();
+            }
+            call.join().map_err(|_| unconfirmed())
+        })?;
+        // A missing reply cannot prove that nothing was inserted. Never
+        // retry or rearm a continuous session on an ambiguous delivery.
+        match reply.ok().and_then(|v| v.get::<(bool,)>()) {
+            Some((true,)) => Ok(()),
+            Some((false,)) => Err(lost()),
+            None => Err(unconfirmed()),
+        }
+    }
+
+    fn states(&self, conn: &gio::DBusConnection) -> Result<u32, AppError> {
         let states = self
             .call(conn, ACCESSIBLE, "GetState", None)?
             .get::<(Vec<u32>,)>()
             .ok_or_else(lost)?
             .0;
-        let flags = *states.first().ok_or_else(lost)?;
-        if flags & FOCUSED == 0 {
+        states.first().copied().ok_or_else(lost)
+    }
+
+    fn focused_child(&self, conn: &gio::DBusConnection) -> Option<Node> {
+        // GTK can activate a document window before the focused event arrives.
+        // Ask only that active window for a unique focused object, never its text.
+        if self.states(conn).ok()? & ACTIVE == 0 {
+            return None;
+        }
+        let rule = (
+            vec![FOCUSED as i32, 0],
+            1i32,
+            std::collections::HashMap::<String, String>::new(),
+            1i32,
+            vec![0i32; 4],
+            1i32,
+            Vec::<String>::new(),
+            1i32,
+            false,
+        );
+        let args = (rule, 1u32, 2i32, true).to_variant();
+        let (matches,) = self
+            .call(conn, "org.a11y.atspi.Collection", "GetMatches", Some(&args))
+            .ok()?
+            .get::<(Vec<(String, glib::variant::ObjectPath)>,)>()?;
+        let [(bus, path)] = matches.as_slice() else {
+            return None;
+        };
+        (bus == &self.bus).then(|| Node {
+            bus: bus.clone(),
+            path: path.as_str().into(),
+        })
+    }
+
+    fn editor(&self, conn: &gio::DBusConnection, require_focus: bool) -> Result<bool, AppError> {
+        let flags = self.states(conn)?;
+        if require_focus && flags & FOCUSED == 0 {
             return Ok(false);
         }
         let role = self
@@ -75,15 +260,16 @@ struct Target {
     id: u64,
     node: Node,
     at: Instant,
+    caret: i32,
 }
 
 pub struct Desktop {
     app: tauri::AppHandle,
     bus: gio::DBusConnection,
-    events: Option<gio::SignalSubscriptionId>,
+    events: Vec<gio::SignalSubscriptionId>,
+    active_window: Arc<Mutex<Option<Node>>>,
     focus: Arc<Mutex<Option<Node>>>,
     target: Mutex<Option<Target>>,
-    delivered: Mutex<Option<Target>>,
 }
 
 impl Desktop {
@@ -137,26 +323,55 @@ impl Desktop {
                 }
             },
         );
-        let params = (FOCUS, Vec::<String>::new(), "").to_variant();
-        bus.call_sync(
-            Some(REGISTRY),
-            "/org/a11y/atspi/registry",
-            REGISTRY,
-            "RegisterEvent",
-            Some(&params),
+        let active_window = Arc::new(Mutex::new(None));
+        let window = active_window.clone();
+        let activated = bus.signal_subscribe(
             None,
-            gio::DBusCallFlags::NONE,
-            750,
-            gio::Cancellable::NONE,
-        )
-        .ok()?;
+            Some("org.a11y.atspi.Event.Window"),
+            None,
+            None,
+            None,
+            gio::DBusSignalFlags::NONE,
+            move |_, sender, path, _, signal, _| {
+                let Ok(mut current) = window.lock() else {
+                    return;
+                };
+                let node = Node {
+                    bus: sender.into(),
+                    path: path.into(),
+                };
+                match signal {
+                    "Activate" => *current = Some(node),
+                    "Deactivate" if current.as_ref() == Some(&node) => *current = None,
+                    _ => {}
+                }
+            },
+        );
+        for event in [FOCUS, "Window:Activate", "Window:Deactivate"] {
+            let params = (event, Vec::<String>::new(), "").to_variant();
+            let registered = bus.call_sync(
+                Some(REGISTRY),
+                "/org/a11y/atspi/registry",
+                REGISTRY,
+                "RegisterEvent",
+                Some(&params),
+                None,
+                gio::DBusCallFlags::NONE,
+                750,
+                gio::Cancellable::NONE,
+            );
+            // The window query is a fallback for missed focus events.
+            if event == FOCUS {
+                registered.ok()?;
+            }
+        }
         Some(Self {
             app,
             bus,
-            events: Some(events),
+            active_window,
+            events: vec![events, activated],
             focus,
             target: Mutex::default(),
-            delivered: Mutex::default(),
         })
     }
 
@@ -171,121 +386,131 @@ impl Desktop {
         {
             return None;
         }
-        let node = self.focus.lock().ok()?.clone()?;
-        if !node.focused_editor(&self.bus).ok()? {
+        let last = self.focus.lock().ok()?.clone();
+        let node = match last {
+            Some(node) if node.editor(&self.bus, true).ok()? => node,
+            _ => {
+                let frame = self.active_window.lock().ok()?.clone()?;
+                let node = frame.focused_child(&self.bus)?;
+                if !node.editor(&self.bus, true).ok()? {
+                    return None;
+                }
+                node
+            }
+        };
+        if !node.supports_insertion(&self.bus) {
             return None;
         }
+        let caret = node.caret(&self.bus).ok()?;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         *self.target.lock().ok()? = Some(Target {
             id,
             node,
             at: Instant::now(),
+            caret,
         });
         Some(id)
     }
 
-    pub fn rearm(&self, id: u64) -> Option<()> {
-        let prior = self.delivered.lock().ok()?.take()?;
-        if id != prior.id
-            || !prior.node.focused_editor(&self.bus).ok()?
-            || self.focus.lock().ok()?.as_ref() != Some(&prior.node)
-        {
-            return None;
-        }
-        let mut next = self.target.lock().ok()?;
-        if next.is_some() {
-            return None;
-        }
-        *next = Some(prior);
-        Some(())
+    fn panel_guard(&self, id: u64) -> Result<Option<Arc<AtomicBool>>, AppError> {
+        self.app
+            .try_state::<crate::quick_paste::QuickPasteState>()
+            .ok_or_else(lost)?
+            .panel_guard(InvocationTarget {
+                window: LinuxTarget::Wayland(id),
+            })
     }
+
     pub fn current(&self) -> Option<u64> {
-        self.target
+        let (id, age) = self
+            .target
             .lock()
             .ok()?
             .as_ref()
-            .filter(|t| t.at.elapsed() < Duration::from_secs(60))
-            .map(|t| t.id)
+            .map(|t| (t.id, t.at.elapsed()))?;
+        (age < Duration::from_secs(60) || self.panel_guard(id).ok().flatten().is_some())
+            .then_some(id)
     }
 
     pub fn paste(&self, id: u64, context: &Context) -> Result<(), AppError> {
         let Context::Wayland(clipboard) = context else {
             return Err(AppError::new(ErrorCode::Restricted));
         };
-        let target = self
-            .target
-            .lock()
-            .map_err(|_| lost())?
-            .take()
-            .filter(|t| t.id == id && t.at.elapsed() < Duration::from_secs(60))
-            .ok_or_else(lost)?;
         let window = ["quick-paste", "main"]
             .iter()
             .filter_map(|label| self.app.get_webview_window(label))
             .find(|w| w.is_focused().unwrap_or(false))
             .ok_or_else(lost)?;
-        if !clipboard.owns_selection()? {
+        let guard = if window.label() == "quick-paste" {
+            self.panel_guard(id)?
+        } else {
+            None
+        };
+        let mut target = self
+            .target
+            .lock()
+            .map_err(|_| lost())?
+            .take_if(|t| {
+                t.id == id && (guard.is_some() || t.at.elapsed() < Duration::from_secs(60))
+            })
+            .ok_or_else(lost)?;
+        let bytes = clipboard.owned_text()?.ok_or_else(lost)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| lost())?;
+        let insertion = target.node.insertion(&self.bus, text)?;
+        let node = &target.node;
+        if guard.is_none() {
+            let can_hide = window.label() == "quick-paste"
+                || self
+                    .app
+                    .state::<crate::desktop::DesktopState>()
+                    .recoverable();
+            if can_hide {
+                window.hide()
+            } else {
+                window.minimize()
+            }
+            .map_err(|_| lost())?;
+
+            let deadline = Instant::now() + Duration::from_millis(750);
+
+            loop {
+                if Instant::now() >= deadline || !clipboard.owns_selection()? {
+                    return Err(lost());
+                }
+                if self.focus.lock().map_err(|_| lost())?.as_ref() == Some(node)
+                    && node.editor(&self.bus, true)?
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let caret = node.caret(&self.bus)?;
+        let next = insertion.next_caret(caret, guard.as_ref().map(|_| target.caret))?;
+        let args = (caret, text, insertion.length).to_variant();
+        if !node.editor(&self.bus, guard.is_none())? || !clipboard.owns_selection()? {
             return Err(lost());
         }
-        let can_hide = window.label() == "quick-paste"
-            || self
-                .app
-                .state::<crate::desktop::DesktopState>()
-                .recoverable();
-        if can_hide {
-            window.hide()
-        } else {
-            window.minimize()
-        }
-        .map_err(|_| lost())?;
-
-        let deadline = Instant::now() + Duration::from_millis(750);
-        let node = &target.node;
-        loop {
-            if Instant::now() >= deadline || !clipboard.owns_selection()? {
+        if let Some(active) = &guard {
+            // During a continuous series, only this panel may cover the
+            // captured editor. A native blur or Esc revokes the guard.
+            if !window.is_focused().unwrap_or(false) || !active.load(Ordering::Acquire) {
                 return Err(lost());
             }
-            if self.focus.lock().map_err(|_| lost())?.as_ref() == Some(node)
-                && node.focused_editor(&self.bus)?
-            {
-                break;
+        } else if self.focus.lock().map_err(|_| lost())?.as_ref() != Some(node) {
+            return Err(lost());
+        }
+        node.insert(&self.bus, clipboard, args)?;
+        if node.caret(&self.bus).ok() != Some(next) {
+            return Err(unconfirmed());
+        }
+        if let Some(active) = guard {
+            let mut pending = self.target.lock().map_err(|_| unconfirmed())?;
+            if active.load(Ordering::Acquire) && pending.is_none() {
+                target.caret = next;
+                target.at = Instant::now();
+                *pending = Some(target);
             }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // PasteText inserts at an offset. Never delete a selection to emulate
-        // replacement, or request any text from the destination.
-        if node
-            .call(&self.bus, TEXT, "GetNSelections", None)?
-            .get::<(i32,)>()
-            != Some((0,))
-        {
-            return Err(lost());
-        }
-        let caret = node
-            .call(
-                &self.bus,
-                "org.freedesktop.DBus.Properties",
-                "Get",
-                Some(&(TEXT, "CaretOffset").to_variant()),
-            )?
-            .get::<(glib::Variant,)>()
-            .and_then(|v| v.0.get::<i32>())
-            .filter(|offset| *offset >= 0)
-            .ok_or_else(lost)?;
-        if !node.focused_editor(&self.bus)? || !clipboard.owns_selection()? {
-            return Err(lost());
-        }
-        let result = node.call(
-            &self.bus,
-            EDITABLE,
-            "PasteText",
-            Some(&(caret,).to_variant()),
-        )?;
-        if result.get::<(bool,)>() != Some((true,)) {
-            return Err(lost());
-        }
-        if window.label() == "quick-paste" {
-            *self.delivered.lock().map_err(|_| lost())? = Some(target);
         }
         Ok(())
     }
@@ -293,9 +518,54 @@ impl Desktop {
 
 impl Drop for Desktop {
     fn drop(&mut self) {
-        if let Some(events) = self.events.take() {
+        for events in self.events.drain(..) {
             self.bus.signal_unsubscribe(events);
         }
         let _ = self.bus.close_sync(gio::Cancellable::NONE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gtk_length_is_in_bytes_and_caret_is_in_characters() {
+        let insertion = Insertion::new("gtk", "甲🙂A", false).unwrap();
+        assert_eq!(insertion.length, 8);
+        assert_eq!(insertion.next_caret(2, None), Ok(5));
+    }
+
+    #[test]
+    fn qt_length_and_caret_are_utf16_units() {
+        let insertion = Insertion::new("Qt", "甲🙂A", false).unwrap();
+        assert_eq!(insertion.length, 4);
+        assert_eq!(insertion.next_caret(2, Some(2)), Ok(6));
+    }
+
+    #[test]
+    fn reject_ambiguous_lengths_and_unrepresentable_dbus_strings() {
+        assert_eq!(Insertion::new("unknown", "abc", false).unwrap().length, 3);
+        assert!(Insertion::new("unknown", "中文", false).is_none());
+        assert!(Insertion::new("gtk", "a\0b", false).is_none());
+        assert!(Insertion::new("Qt", "", false).is_none());
+    }
+
+    #[test]
+    fn qt_normalizes_crlf_only_in_multiline_controls() {
+        let text = "甲\r\nA\n🙂";
+        let single = Insertion::new("Qt", text, false).unwrap();
+        let multi = Insertion::new("Qt", text, true).unwrap();
+        assert_eq!((single.length, single.advance), (7, 7));
+        assert_eq!((multi.length, multi.advance), (7, 6));
+        assert_eq!(Insertion::new("GTK", text, true).unwrap().advance, 6);
+    }
+
+    #[test]
+    fn continuous_paste_stops_on_caret_drift() {
+        let insertion = Insertion::new("gtk", "A", false).unwrap();
+        for (caret, expected) in [(0, Some(1)), (-1, None), (i32::MAX, None)] {
+            assert_eq!(insertion.next_caret(caret, expected), Err(lost()));
+        }
     }
 }

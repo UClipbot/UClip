@@ -299,6 +299,11 @@ export const english = {
   quick_paste_unavailable:
     'Quick Paste could not open. Finish the current dialog or try the main window shortcut.',
   quick_paste_copy_only: 'Copy only',
+  quick_paste_wayland_series:
+    'Continuous copy · Use the shortcut in a text field to resume pasting · Esc to close',
+  paste_unconfirmed: 'Paste could not be confirmed. Check the target field before pasting again.',
+  quick_paste_wayland_target:
+    'No accessible input found. Focus a text field and reopen, or paste with Ctrl+V.',
   quick_paste_open_main_0: '{0} to open main window',
   quick_paste_ctrl_paste: 'Ctrl+1–9 to paste',
   quick_paste_shift_pin: 'Focus image, Shift+Enter to pin',
@@ -1702,6 +1707,10 @@ export const chinese: Record<keyof typeof english, string> = {
   quick_paste_shortcut_disabled: '快捷粘贴快捷键已关闭。',
   quick_paste_unavailable: '无法打开快捷粘贴。请先关闭当前对话框，或使用主窗口快捷键。',
   quick_paste_copy_only: '仅复制',
+  quick_paste_wayland_series: '连续复制中 · 在输入框内再按快捷键恢复粘贴 · Esc 关闭',
+  paste_unconfirmed: '无法确认粘贴结果，请先检查目标输入框，避免重复粘贴。',
+  quick_paste_wayland_target:
+    '未识别到可编辑的输入框。请先点入输入框再打开面板，或用 Ctrl+V 粘贴。',
   quick_paste_open_main_0: '{0} 打开主窗口',
   quick_paste_ctrl_paste: 'Ctrl+1–9 粘贴',
   quick_paste_shift_pin: '聚焦图片后 Shift+Enter 贴图',

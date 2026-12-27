@@ -209,7 +209,7 @@ export type RemoteFileUploadResult = { state: RemoteFileUploadState, fileCount: 
 
 export type RemoteFileDownloadResult = { cancelled: boolean, fileCount: number, totalBytes: number, };
 
-export type ErrorCode = "storage" | "unsupported_schema" | "foreign_database" | "conflict" | "invalid_input" | "busy" | "unavailable" | "limit_exceeded" | "invalid_pattern" | "not_found" | "clipboard" | "missing_file" | "restricted" | "target_lost" | "shortcut_conflict" | "query_timeout" | "excluded" | "duplicate_name" | "sync_connection" | "sync_certificate" | "sync_authentication" | "sync_data" | "sync_proxy" | "sync_rate_limited" | "sync_quota_exceeded" | "sync_archive_missing" | "sync_conflict" | "sync_credential_store" | "sync_cli_unavailable" | "sync_cli_profile_required" | "sync_remote_target_changed" | "sync_manifest_cleanup" | "file_peer_offline";
+export type ErrorCode = "storage" | "unsupported_schema" | "foreign_database" | "conflict" | "invalid_input" | "busy" | "unavailable" | "limit_exceeded" | "invalid_pattern" | "not_found" | "clipboard" | "missing_file" | "restricted" | "target_lost" | "paste_unconfirmed" | "shortcut_conflict" | "query_timeout" | "excluded" | "duplicate_name" | "sync_connection" | "sync_certificate" | "sync_authentication" | "sync_data" | "sync_proxy" | "sync_rate_limited" | "sync_quota_exceeded" | "sync_archive_missing" | "sync_conflict" | "sync_credential_store" | "sync_cli_unavailable" | "sync_cli_profile_required" | "sync_remote_target_changed" | "sync_manifest_cleanup" | "file_peer_offline";
 
 export type AppError = { code: ErrorCode, message: string, };
 

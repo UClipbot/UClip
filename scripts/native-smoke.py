@@ -269,7 +269,7 @@ def main():
                     from wayland_native_check import run
                     run(invoke, wait_for, env, directory, args.wayland_clipboard, args.wayland_cli)
                     from wayland_native_check import paste
-                    paste(invoke, invoke_current, switch_window, wait_for, env, args.wayland_clipboard, binary)
+                    paste(invoke, invoke_current, switch_window, wait_for, env, args.wayland_clipboard, binary, execute)
                     return
                 if args.workflow_only:
                     from workflow_native_check import run

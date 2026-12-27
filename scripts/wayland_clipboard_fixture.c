@@ -38,15 +38,30 @@ static void changed(GtkEditable *editor, gpointer user) {
     fflush(stdout);
 }
 
+static void buffer_changed(GtkTextBuffer *buffer, gpointer user) {
+    GtkTextIter start, end;
+    gtk_text_buffer_get_bounds(buffer, &start, &end);
+    gchar *text = gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
+    puts(text);
+    fflush(stdout);
+    g_free(text);
+}
+
 int main(int argc, char **argv) {
     gtk_init(&argc, &argv);
     if (argc < 3) return 1;
     GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(window), "UClip test client");
     if (!strcmp(argv[1], "editor")) {
-        GtkWidget *entry = gtk_entry_new();
+        gboolean multiline = !strcmp(argv[2], "multiline");
+        GtkWidget *entry = multiline ? gtk_text_view_new() : gtk_entry_new();
         gtk_container_add(GTK_CONTAINER(window), entry);
-        g_signal_connect(entry, "changed", G_CALLBACK(changed), NULL);
+        if (multiline) {
+            GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(entry));
+            g_signal_connect(buffer, "changed", G_CALLBACK(buffer_changed), NULL);
+        } else {
+            g_signal_connect(entry, "changed", G_CALLBACK(changed), NULL);
+        }
         gtk_widget_show_all(window);
         gtk_widget_grab_focus(entry);
         gtk_main();

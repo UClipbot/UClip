@@ -8,6 +8,7 @@ import {
   SHIFT_MODIFIER_MASK,
   canStartQuickPanelDrag,
   cancelQuickPaste,
+  setQuickPasteContinuous,
   changeQuickPastePin,
   editQuickPaste,
   expandQuickPaste,
@@ -107,6 +108,8 @@ export function QuickPasteWindow() {
   const acting = useRef(false);
   const current = useRef(view);
   const os = appearance.snapshot?.platform.os;
+  const wayland = appearance.snapshot?.platform.sessionHint === 'wayland';
+  const waylandCopyOnly = view?.copyOnly && wayland;
   const viMode = !!view?.viMode;
   const pinByNumber = viMode || os === 'macos';
   const activeSearch = search && view?.token === search.token && !view.feedbackOnly ? search : null;
@@ -295,6 +298,10 @@ export function QuickPasteWindow() {
 
   useEffect(() => {
     const clearKeys = () => {
+      if (wayland) {
+        series.current = null;
+        setQueuedCount(0);
+      }
       pressedKeysRef.current.clear();
       focusGeneration.current++;
     };
@@ -307,7 +314,7 @@ export function QuickPasteWindow() {
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', clearKeys);
     };
-  }, []);
+  }, [wayland]);
 
   useEffect(() => {
     if (!viMode) {
@@ -357,7 +364,23 @@ export function QuickPasteWindow() {
     else searchToggle.current?.focus();
   }
 
+  function toggleContinuous(session: QuickPasteSnapshot, enabled: boolean) {
+    if (!wayland) {
+      setContinuous(enabled);
+      return;
+    }
+    void act(session, async () => {
+      await setQuickPasteContinuous(session.token, enabled);
+      if (current.current?.token === session.token) setContinuous(enabled);
+    });
+  }
+
   function openSearch(token: string) {
+    if (wayland && continuous) {
+      void setQuickPasteContinuous(token, false).catch((failure) =>
+        setError(safeError(failure).message),
+      );
+    }
     setContinuous(false);
     clearViPrefix();
     composingRef.current = false;
@@ -385,15 +408,15 @@ export function QuickPasteWindow() {
     void act(session, async () => {
       try {
         // Keep quick key bursts in the panel while the receiver takes focus.
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        if (!wayland) await new Promise((resolve) => setTimeout(resolve, 100));
         while (series.current === queue && queue.slots.length) {
           const slot = queue.slots.shift()!;
           setQueuedCount(queue.slots.length);
           const delivered = await selectQuickPaste(queue.token, slot, undefined, true, true);
-          if (!delivered.pasteRequested || delivered.warning) break;
+          if (delivered.warning || (!delivered.pasteRequested && !session.copyOnly)) break;
         }
       } catch (e) {
-        setContinuous(false);
+        if (!wayland) setContinuous(false);
         throw e;
       } finally {
         if (series.current === queue) {
@@ -667,7 +690,9 @@ export function QuickPasteWindow() {
         clearViPrefix();
         event.preventDefault();
         const focusedSlot = Math.max(0, focusedRowIndex());
-        if (!isRepeat && canActivateSlot(session, focusedSlot)) {
+        if (continuous && !searchOpen && !isRepeat && items[focusedSlot]) {
+          enqueueSlot(session, focusedSlot);
+        } else if (!isRepeat && canActivateSlot(session, focusedSlot)) {
           void act(session, () => selectQuickPaste(session.token, focusedSlot, found?.request));
         }
         return;
@@ -722,7 +747,9 @@ export function QuickPasteWindow() {
             ) {
               const targetSlot = Math.max(0, focusedRowIndex());
               if (canActivateSlot(session, targetSlot)) {
-                if (decoded.action === 'paste') {
+                if (decoded.action === 'paste' && continuous && !searchOpen) {
+                  enqueueSlot(session, targetSlot);
+                } else if (decoded.action === 'paste') {
                   void act(session, () =>
                     selectQuickPaste(session.token, targetSlot, found?.request, true),
                   );
@@ -758,6 +785,7 @@ export function QuickPasteWindow() {
     os,
     view?.token,
     continuous,
+    wayland,
     items,
     found?.request,
     found?.error,
@@ -842,14 +870,16 @@ export function QuickPasteWindow() {
         </div>
         {view && !feedbackOnly && (
           <div className="quick-panel-header-actions">
-            {!view.copyOnly && !searchOpen && (
+            {(!view.copyOnly || waylandCopyOnly) && !searchOpen && (
               <button
                 className="quick-panel-tool"
                 type="button"
                 data-testid="quick-continuous"
                 aria-pressed={continuous}
-                title={t('quick_paste_continuous_hint')}
-                disabled={busy || !!loading || !!result}
+                title={t(
+                  waylandCopyOnly ? 'quick_paste_wayland_target' : 'quick_paste_continuous_hint',
+                )}
+                disabled={busy || (!wayland && !!loading) || !!result}
                 style={
                   continuous
                     ? {
@@ -859,7 +889,7 @@ export function QuickPasteWindow() {
                       }
                     : undefined
                 }
-                onClick={() => setContinuous(!continuous)}
+                onClick={() => toggleContinuous(view, !continuous)}
               >
                 <Icon name="list" size={14} />
                 <span>{t('quick_paste_continuous')}</span>
@@ -1253,9 +1283,11 @@ export function QuickPasteWindow() {
       >
         {result &&
           t(
-            result.pasteRequested
-              ? 'copied_and_requested_paste_to_original_app'
-              : 'quick_paste_copied_manually',
+            warning?.code === 'paste_unconfirmed'
+              ? 'copied'
+              : result.pasteRequested
+                ? 'copied_and_requested_paste_to_original_app'
+                : 'quick_paste_copied_manually',
           )}
         {warning && (
           <div>
@@ -1289,7 +1321,11 @@ export function QuickPasteWindow() {
       )}
       {view && !feedbackOnly && (
         <footer className="quick-panel-footer">
-          {continuous && !view.copyOnly ? (
+          {waylandCopyOnly && !searchOpen ? (
+            <span>
+              {t(continuous ? 'quick_paste_wayland_series' : 'quick_paste_wayland_target')}
+            </span>
+          ) : continuous && !view.copyOnly ? (
             <span>{t('quick_paste_continuous_footer')}</span>
           ) : (
             <>

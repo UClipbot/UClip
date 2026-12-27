@@ -15,6 +15,8 @@ import type {
 export const readQuickPaste = () => invoke<QuickPasteSnapshot | null>('quick_paste_snapshot');
 export const searchQuickPaste = (token: string, request: number, query: string) =>
   invoke<QuickPasteItem[]>('search_quick_paste', { token, request, query });
+export const setQuickPasteContinuous = (token: string, enabled: boolean) =>
+  invoke<void>('set_quick_paste_continuous', { token, enabled });
 export const selectQuickPaste = (
   token: string,
   slot: number,

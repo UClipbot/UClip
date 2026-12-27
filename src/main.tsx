@@ -4,7 +4,7 @@ import { listen } from '@tauri-apps/api/event';
 import { createRoot } from 'react-dom/client';
 import { t, setLocale } from './i18n';
 import { transformClient } from './platform/transforms';
-import { App } from './App';
+import { App, type ShortcutFeedback } from './App';
 import { HoverPreviewWindow } from './components/HoverPreviewWindow';
 import { QuickPasteWindow } from './components/QuickPasteWindow';
 import { TrayMenuWindow } from './components/TrayMenuWindow';
@@ -39,16 +39,16 @@ if (route === 'tray-menu') document.body.classList.add('tray-menu-window');
 // only after native visibility has settled. Preserve open forms and conversations.
 function MainSession() {
   const [sleeping, sleep] = useState(false);
-  const [feedback, setFeedback] = useState<{ copied: boolean }>();
+  const [feedback, setFeedback] = useState<ShortcutFeedback>();
   useEffect(() => {
     if (route || !isTauri()) return;
     let active = true;
     const wake = () => sleep(false);
     // This listener stays mounted while the history tree is asleep.
-    const messages = listen<string>('workflow-feedback', ({ payload }) => {
+    const messages = listen<ShortcutFeedback['status']>('workflow-feedback', ({ payload }) => {
       if (!active) return;
       wake();
-      setFeedback({ copied: payload === 'copied' });
+      setFeedback({ status: payload });
     });
     const off = listen<boolean>('workflow-sleep', ({ payload }) => {
       if (!active) return;

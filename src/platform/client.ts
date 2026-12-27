@@ -23,6 +23,7 @@ const codes: ReadonlySet<ErrorCode> = new Set([
   'missing_file',
   'restricted',
   'target_lost',
+  'paste_unconfirmed',
   'shortcut_conflict',
   'query_timeout',
   'excluded',
@@ -66,6 +67,7 @@ export function safeError(error: unknown): AppError {
       missing_file: 'some_files_or_folders_no_longer_exist_the_clipboard_was_not_changed',
       restricted: 'this_platform_or_its_permissions_do_not_support_this_action',
       target_lost: 'the_original_app_target_changed_automatic_paste_was_not_performed',
+      paste_unconfirmed: 'paste_unconfirmed',
       shortcut_conflict:
         'the_shortcut_is_duplicated_occupied_or_reserved_by_the_system_previous_settings_were_kept',
       excluded: 'content_matched_an_exclusion_rule_and_was_not_saved',

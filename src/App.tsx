@@ -207,13 +207,15 @@ const viewTitles: Record<View, string> = {
   trash: 'trash',
   ...collectionNames,
 };
+export type ShortcutFeedback = { status: 'copied' | 'failed' | 'paste_unconfirmed' };
+
 export function App({
   historyKeymap,
   shortcutFeedback,
   initialSettingsPage,
 }: {
   historyKeymap?: HistoryKeymap;
-  shortcutFeedback?: { copied: boolean };
+  shortcutFeedback?: ShortcutFeedback;
   initialSettingsPage?: 'capture' | 'ai';
 }) {
   const appearance = useAppearance();
@@ -300,9 +302,12 @@ export function App({
   useEffect(() => {
     if (shortcutFeedback) {
       setToast({
-        message: shortcutFeedback.copied
-          ? t('ht_copied')
-          : safeError({ code: 'target_lost' }).message,
+        message:
+          shortcutFeedback.status === 'copied'
+            ? t('ht_copied')
+            : shortcutFeedback.status === 'paste_unconfirmed'
+              ? t('paste_unconfirmed')
+              : safeError({ code: 'target_lost' }).message,
       });
     }
   }, [shortcutFeedback]);

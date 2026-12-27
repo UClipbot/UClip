@@ -518,6 +518,18 @@ impl Wayland {
         inner.pump()?;
         Ok(inner.state.active.is_some())
     }
+
+    /// The exact bytes published by this actor. Never fetch another owner's offer.
+    pub fn owned_text(&self) -> Result<Option<Arc<Vec<u8>>>, AppError> {
+        let mut inner = self.inner.borrow_mut();
+        inner.pump()?;
+        Ok(inner
+            .state
+            .active
+            .as_ref()
+            .and_then(|active| active.data.get("text/plain;charset=utf-8"))
+            .cloned())
+    }
 }
 
 pub fn add_formats(data: &mut HashMap<String, Arc<Vec<u8>>>, rich: uclip_core::workflow::Formats) {

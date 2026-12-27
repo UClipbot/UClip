@@ -205,10 +205,16 @@ fn pressed(app: &AppHandle, key: &Shortcut, event: ShortcutState) {
             let _ = app.emit_to(
                 "main",
                 "workflow-feedback",
-                if outcome.is_ok_and(|r| r.copied) {
-                    "copied"
-                } else {
-                    "failed"
+                match outcome {
+                    Ok(r)
+                        if r.warning
+                            .as_ref()
+                            .is_some_and(|e| e.code == ErrorCode::PasteUnconfirmed) =>
+                    {
+                        "paste_unconfirmed"
+                    }
+                    Ok(r) if r.copied => "copied",
+                    _ => "failed",
                 },
             );
         }
