@@ -101,6 +101,7 @@ export function QuickPasteWindow() {
   const refreshGeneration = useRef(0);
   const loadingPage = useRef<{ request: number; offset: number } | null>(null);
   const [firstVisible, setFirstVisible] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(() => window.innerHeight);
   const pendingFocus = useRef<number | null>(null);
   const composingRef = useRef(false);
   const viPrefixRef = useRef<ViPrefixState>(null);
@@ -124,7 +125,7 @@ export function QuickPasteWindow() {
   const items = searchOpen ? (found?.items ?? noItems) : (view?.items ?? noItems);
   const loading = searchOpen ? !found : view?.loading;
   const { start, end, before, after } = searchOpen
-    ? quickPasteSearchRange(items.length, firstVisible)
+    ? quickPasteSearchRange(items.length, firstVisible, viewportHeight)
     : { start: 0, end: items.length, before: 0, after: 0 };
   const renderedItems = items.slice(start, end);
   const menu =
@@ -276,7 +277,8 @@ export function QuickPasteWindow() {
           },
         );
       },
-      query && !activeSearch.immediate ? 100 : 0,
+      // Give the first keystroke a chance to cancel a full browse render after Ctrl+F.
+      activeSearch.immediate ? 0 : query ? 100 : 40,
     );
     return () => {
       disposed = true;
@@ -374,6 +376,7 @@ export function QuickPasteWindow() {
     };
     // A scale change can leave the panel's CSS dimensions unchanged.
     const onResize = () => {
+      setViewportHeight(window.innerHeight);
       if (lastFit.current?.devicePixelRatio !== window.devicePixelRatio) fitWindow(false);
     };
     window.addEventListener('focus', onFocus);

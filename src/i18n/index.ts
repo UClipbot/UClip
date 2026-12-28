@@ -41,13 +41,24 @@ export function translate(language: Locale, key: string, values: Values = {}): s
 }
 export const t = (key: string, values?: Values) => translate(locale, key, values);
 
-const historyFormats = new Map<Locale, { date: Intl.DateTimeFormat; time: Intl.DateTimeFormat }>();
+const historyFormats = new Map<
+  Locale,
+  { date: Intl.DateTimeFormat; time: Intl.DateTimeFormat; timestamp: Intl.DateTimeFormat }
+>();
 function historyFormatters() {
   let formats = historyFormats.get(locale);
   if (!formats) {
     formats = {
       date: new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'short', day: 'numeric' }),
       time: new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit' }),
+      timestamp: new Intl.DateTimeFormat(locale, {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      }),
     };
     historyFormats.set(locale, formats);
   }
@@ -67,12 +78,5 @@ export function formatHistoryTime(timestamp: number): string {
 }
 
 export function formatTimestamp(timestamp: number): string {
-  return new Intl.DateTimeFormat(locale, {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  }).format(timestamp);
+  return historyFormatters().timestamp.format(timestamp);
 }

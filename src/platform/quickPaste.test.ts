@@ -123,7 +123,11 @@ test('flags bare vi-colliding final keys only when vi mode is enabled', () => {
 test('search virtualization preserves the scroll extent at both ends and across page boundaries', () => {
   for (const count of [0, 1, 5, 50, 51, 10000]) {
     for (const first of [0, 15, 16, 17, 49, 50, 100, 9991, 9999]) {
-      const { start, end, before, after } = quickPasteSearchRange(count, first);
+      const { start, end, before, after } = quickPasteSearchRange(
+        count,
+        first,
+        QUICK_PASTE_MAX_ITEMS * searchRowStride,
+      );
       const rows = end - start;
       const gaps = Math.max(0, rows - 1) + Number(before > 0) + Number(after > 0);
       expect(before + after + rows * searchRowHeight + gaps * searchRowGap).toBe(
@@ -136,6 +140,17 @@ test('search virtualization preserves the scroll extent at both ends and across 
       }
     }
   }
+});
+
+test('search mounts only the viewport and nearby keyboard targets after a resize', () => {
+  for (const height of [0, 250, 405, 720, 1100]) {
+    const visible = Math.ceil(height / searchRowStride);
+    const { start, end } = quickPasteSearchRange(10000, 49, height);
+    expect(start).toBeLessThan(49);
+    expect(end).toBeGreaterThan(49 + visible + 1);
+    expect(end - start).toBeLessThanOrEqual(visible + 5);
+  }
+  expect(quickPasteSearchRange(50, 0, 405).end).toBeLessThanOrEqual(9);
 });
 
 test('sums visible blocks and gaps when fitting the recent list', () => {

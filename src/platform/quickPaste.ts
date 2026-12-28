@@ -1,7 +1,6 @@
 import type { MenuPlugin } from './plugins';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
-import { QUICK_PASTE_MAX_ITEMS } from '../generated/contracts';
 import { formatHistoryDate, formatHistoryTime, formatTimestamp, type Values } from '../i18n';
 import type {
   QuickPasteIntent,
@@ -263,12 +262,14 @@ export const searchRowHeight = 66;
 export const searchRowGap = 6;
 export const searchRowStride = searchRowHeight + searchRowGap;
 
-/** Leave room for keyboard focus on both sides of the visible rows. */
-export function quickPasteSearchRange(count: number, firstVisible: number) {
+/** The full window bounds the list even while loading hides its DOM node. */
+export function quickPasteSearchRange(count: number, firstVisible: number, viewportHeight: number) {
   const first = Math.min(Math.max(0, firstVisible), Math.max(0, count - 1));
-  const overscan = 16;
+  // Keep the partially visible last row and adjacent keyboard targets mounted.
+  const visible = Math.ceil(viewportHeight / searchRowStride) + 1;
+  const overscan = 2;
   const start = Math.max(0, first - overscan);
-  const end = Math.min(count, first + QUICK_PASTE_MAX_ITEMS + 1 + overscan);
+  const end = Math.min(count, first + visible + overscan);
   // The list supplies a gap between each spacer and its adjacent row.
   const spacer = (n: number) => Math.max(0, n * searchRowStride - searchRowGap);
   return { start, end, before: spacer(start), after: spacer(count - end) };
