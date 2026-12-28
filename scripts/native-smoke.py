@@ -133,9 +133,12 @@ def main():
             Path(env['XDG_CONFIG_HOME']).mkdir()
             Path(env['XDG_CONFIG_HOME'], 'autostart').write_text('blocked fixture')
         with open(Path(directory, 'driver.log'), 'w+') as log:
-            # Only the isolated Wayland fixture needs to share a private AT-SPI
-            # bus with the separate GTK receiver and second-instance launcher.
-            prefix = [] if args.wayland_clipboard and env.get('UCLIP_PRIVATE_WAYLAND') == '1' else ['dbus-run-session', '--']
+            # Continuous paste binds an accessible GTK editor on the same private bus.
+            quick_fixture = args.quick_paste_only and env.get('UCLIP_FIXTURE_DISPLAY') == '1'
+            if quick_fixture:
+                env.pop('NO_AT_BRIDGE', None)
+            shared_bus = quick_fixture or (args.wayland_clipboard and env.get('UCLIP_PRIVATE_WAYLAND') == '1')
+            prefix = [] if shared_bus else ['dbus-run-session', '--']
             driver = subprocess.Popen([*prefix, 'tauri-driver', '--port', str(port), '--native-port', str(native_port)], env=env, stdout=log, stderr=log, start_new_session=True)
             session = None
             clipboard_checks = None

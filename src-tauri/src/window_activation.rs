@@ -83,7 +83,7 @@ impl Activation {
             .and_then(|mut p| p.next())
             .unwrap_or(NONE))
     }
-    pub fn request(self, window: &tauri::WebviewWindow) -> Result<(), AppError> {
+    pub fn request(&self, window: &tauri::WebviewWindow) -> Result<(), AppError> {
         let main = window_id(window)?;
         if property(&self.connection, main, self.pid_atom)? != std::process::id() {
             return Err(failure());

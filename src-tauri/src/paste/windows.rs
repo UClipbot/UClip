@@ -2,16 +2,19 @@ use ::windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     System::SystemInformation::GetTickCount,
     UI::{
+        Controls::{EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL},
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-            KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL,
-            VK_INSERT, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
+            GetAsyncKeyState, IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD,
+            KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+            VK_CONTROL, VK_INSERT, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
         },
         WindowsAndMessaging::{
-            GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
-            GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow,
-            ShowWindow, GA_ROOT, GUITHREADINFO, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE,
-            GUI_SYSTEMMENUMODE, SW_HIDE, WM_PASTE,
+            GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW,
+            GetWindowThreadProcessId, IsIconic, IsWindowUnicode, IsWindowVisible, PostMessageW,
+            SendMessageTimeoutW, SetForegroundWindow, ShowWindow, ES_MULTILINE, ES_PASSWORD,
+            ES_READONLY, GA_ROOT, GUITHREADINFO, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE,
+            GUI_SYSTEMMENUMODE, GWL_STYLE, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, SW_HIDE,
+            WM_PASTE,
         },
     },
 };
@@ -224,6 +227,127 @@ fn window_class(window: Window) -> String {
     String::from_utf16_lossy(&class[..length as usize]).to_ascii_lowercase()
 }
 
+fn edit_class(class: &str) -> bool {
+    class == "edit" || class.starts_with("richedit") || class.starts_with("windowsforms10.edit.")
+}
+
+// Unlike a normal paste, a series must not activate the target or post an
+// asynchronous WM_PASTE. Address a native Unicode edit control directly.
+pub(super) struct Editor {
+    focus: Focus,
+    class: String,
+    caret: u32,
+}
+
+impl Editor {
+    pub(super) fn capture(focus: Focus) -> Option<Self> {
+        let class = window_class(focus.control);
+        if !edit_class(&class) {
+            return None;
+        }
+        let mut editor = Self {
+            focus,
+            class,
+            caret: 0,
+        };
+        editor.caret = editor.position()?;
+        (foreground() == Some(focus.window) && Focus::read(focus.window) == Some(focus))
+            .then_some(editor)
+    }
+
+    // These system messages are marshalled by User32. Bound each call so a
+    // hung recipient cannot block the clipboard worker indefinitely.
+    fn send(&self, msg: u32, w: WPARAM, l: LPARAM) -> Option<usize> {
+        let mut result = 0;
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                self.focus.control.hwnd(),
+                msg,
+                w,
+                l,
+                SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                300,
+                Some(&mut result),
+            )
+        };
+        (ok.0 != 0).then_some(result)
+    }
+
+    fn position(&self) -> Option<u32> {
+        let Focus { window, control } = self.focus;
+        let hwnd = control.hwnd();
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetGUIThreadInfo(window.thread, &mut info) }.ok()?;
+        if Window::from_handle(window.hwnd())? != window
+            || Window::from_handle(hwnd)? != control
+            || window_class(control) != self.class
+            || (!info.hwndFocus.is_invalid() && info.hwndFocus != hwnd)
+            || unsafe { GetAncestor(hwnd, GA_ROOT) } != window.hwnd()
+            || !unsafe {
+                IsWindowEnabled(hwnd).as_bool()
+                    && IsWindowVisible(hwnd).as_bool()
+                    && IsWindowUnicode(hwnd).as_bool()
+            }
+            || unsafe { IsIconic(window.hwnd()).as_bool() }
+            || unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & (ES_PASSWORD | ES_READONLY) != 0
+            || self.send(EM_GETPASSWORDCHAR, WPARAM(0), LPARAM(0))? != 0
+        {
+            return None;
+        }
+        // The packed LRESULT truncates offsets above 65535. Use the two
+        // output parameters instead and reject nonempty selections.
+        let (mut start, mut end) = (u32::MAX, u32::MAX);
+        self.send(
+            EM_GETSEL,
+            WPARAM((&mut start as *mut u32) as usize),
+            LPARAM((&mut end as *mut u32) as isize),
+        )?;
+        (start == end && start != u32::MAX).then_some(start)
+    }
+
+    pub(super) fn insert(&mut self, text: &str, valid: impl Fn() -> bool) -> Result<(), AppError> {
+        let style = unsafe { GetWindowLongW(self.focus.control.hwnd(), GWL_STYLE) };
+        let normalized;
+        let text = if text.contains(['\r', '\n']) {
+            if style & ES_MULTILINE == 0 {
+                return Err(AppError::new(ErrorCode::Restricted));
+            }
+            let separator = if self.class.starts_with("richedit") {
+                "\r"
+            } else {
+                "\r\n"
+            };
+            normalized = text.replace("\r\n", "\n").replace(['\r', '\n'], separator);
+            &normalized
+        } else {
+            text
+        };
+        let mut units: Vec<_> = text.encode_utf16().collect();
+        let next = u32::try_from(units.len())
+            .ok()
+            .and_then(|len| self.caret.checked_add(len))
+            .ok_or_else(target_lost)?;
+        units.push(0);
+        if self.position() != Some(self.caret) || !valid() {
+            return Err(target_lost());
+        }
+        // EM_REPLACESEL has no success result. After a timeout or unexpected
+        // selection, the edit may already have happened. Never retry it.
+        if self
+            .send(EM_REPLACESEL, WPARAM(1), LPARAM(units.as_ptr() as isize))
+            .is_none()
+            || self.position() != Some(next)
+        {
+            return Err(AppError::new(ErrorCode::PasteUnconfirmed));
+        }
+        self.caret = next;
+        Ok(())
+    }
+}
+
 fn terminal_shortcut(
     class: &str,
     is_text: bool,
@@ -247,8 +371,7 @@ fn dispatch(focus: Focus, publication: ClipboardWrite, is_text: bool) -> Result<
     let control = focus.control;
     let class = window_class(control);
     // Standard Edit and RichEdit controls accept a paste message addressed to the exact control.
-    if class == "edit" || class.starts_with("richedit") || class.starts_with("windowsforms10.edit.")
-    {
+    if edit_class(&class) {
         if !publication.is_current()
             || foreground() != Some(focus.window)
             || Focus::read(focus.window) != Some(focus)

@@ -1,4 +1,5 @@
 //! All clipboard reads/writes live on a bounded actor, independently of the WebView.
+use crate::paste::{Editor, InvocationTarget, PreparedPaste, QuickTarget};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clipboard_rs::{common::RustImage, RustImageData};
 use std::{
@@ -58,9 +59,16 @@ enum CopyRequest {
     Quick {
         id: String,
         revision: String,
-        target: Option<crate::paste::InvocationTarget>,
+        target: Option<QuickTarget>,
         active: Arc<AtomicBool>,
     },
+}
+
+// Single paste can transfer focus. Continuous paste never dispatches keys,
+// even when the selected format cannot be inserted into an editor.
+enum Delivery {
+    Once(PreparedPaste),
+    Continuous(Editor, Option<String>),
 }
 
 // Run before publishing anything. A failed file paste must not replace the
@@ -469,13 +477,13 @@ impl ClipboardService {
                                 .unwrap_or_default();
                             let response = (|| {
                                 let mut plugin_file = None;
-                                let (ids, payload, prepared, active) = match request {
+                                let (ids, payload, delivery, active) = match request {
                                     CopyRequest::PasteOutput(payload) => {
                                         check_paste_support(&context, &payload)?;
                                         (
                                             Vec::new(),
                                             payload,
-                                            Some(paste.prepare_history_shortcut()?),
+                                            Some(Delivery::Once(paste.prepare_history_shortcut()?)),
                                             None,
                                         )
                                     }
@@ -521,7 +529,7 @@ impl ClipboardService {
                                             }
                                             result => result?,
                                         };
-                                        (ids, payload, prepared, None)
+                                        (ids, payload, prepared.map(Delivery::Once), None)
                                     }
                                     CopyRequest::Quick {
                                         id,
@@ -535,9 +543,23 @@ impl ClipboardService {
                                             Some(revision),
                                             replacements,
                                         ))?;
-                                        let prepared = target
-                                            .map(|target| paste.prepare_invocation(target, &active))
-                                            .transpose()?;
+                                        let prepared = match target {
+                                            Some(QuickTarget::Once(target)) => {
+                                                Some(Delivery::Once(
+                                                    paste.prepare_invocation(target, &active)?,
+                                                ))
+                                            }
+                                            Some(QuickTarget::Continuous(editor)) => {
+                                                // Keep the original bytes. A slow editor must never
+                                                // read a later item from the system clipboard.
+                                                let text = match &payload {
+                                                    ClipPayload::Text(text) => Some(text.clone()),
+                                                    _ => None,
+                                                };
+                                                Some(Delivery::Continuous(editor, text))
+                                            }
+                                            None => None,
+                                        };
                                         (vec![id], payload, prepared, Some(active))
                                     }
                                 };
@@ -569,7 +591,7 @@ impl ClipboardService {
                                 }
                                 #[cfg(target_os = "linux")]
                                 let selection_owner = if active.is_some()
-                                    && prepared.is_some()
+                                    && matches!(delivery, Some(Delivery::Once(_)))
                                     && matches!(context, ClipboardContext::X11 { .. })
                                 {
                                     quick_selection_owner(&marker).map(Some)
@@ -585,11 +607,57 @@ impl ClipboardService {
                                     paste_requested: false,
                                     warning: usage.err(),
                                 };
-                                if let Some(prepared) = prepared {
+                                if let Some(delivery) = delivery {
                                     let dispatched = (|| {
                                         if !valid() {
                                             return Err(AppError::new(ErrorCode::TargetLost));
                                         }
+                                        let prepared = match delivery {
+                                            Delivery::Once(prepared) => prepared,
+                                            Delivery::Continuous(editor, text) => {
+                                                use tauri::Manager;
+                                                let text = text.ok_or_else(|| {
+                                                    AppError::new(ErrorCode::Restricted)
+                                                })?;
+                                                let window = app
+                                                    .as_ref()
+                                                    .and_then(|a| {
+                                                        a.get_webview_window("quick-paste")
+                                                    })
+                                                    .ok_or_else(|| {
+                                                        AppError::new(ErrorCode::TargetLost)
+                                                    })?;
+                                                return paste.insert(
+                                                    editor,
+                                                    &text,
+                                                    #[cfg(target_os = "linux")]
+                                                    &context,
+                                                    || {
+                                                        #[cfg(target_os = "linux")]
+                                                        let current = match &context {
+                                                            ClipboardContext::Wayland(w) => {
+                                                                w.owns_selection().unwrap_or(false)
+                                                            }
+                                                            ClipboardContext::X11 { .. } => {
+                                                                quick_selection_owner(&marker)
+                                                                    .is_ok()
+                                                            }
+                                                            ClipboardContext::Foreground(_) => {
+                                                                false
+                                                            }
+                                                        };
+                                                        #[cfg(target_os = "windows")]
+                                                        let current = publication.is_current();
+                                                        #[cfg(target_os = "macos")]
+                                                        let current =
+                                                            crate::paste::marker_current(&marker);
+                                                        current
+                                                            && window.is_focused().unwrap_or(false)
+                                                            && valid()
+                                                    },
+                                                );
+                                            }
+                                        };
                                         paste.paste(
                                             prepared,
                                             #[cfg(target_os = "macos")]
@@ -930,18 +998,17 @@ impl ClipboardService {
             .is_ok_and(|prepared| prepared.restore_focus(target))
     }
 
-    pub fn rearm(
-        &self,
-        target: crate::paste::InvocationTarget,
-    ) -> Option<crate::paste::InvocationTarget> {
-        self.paste.rearm(target)
+    pub(crate) fn panel_target(&self) -> (Option<InvocationTarget>, Option<Editor>) {
+        let target = self.invocation_target();
+        let editor = target.and_then(|t| self.paste.capture_editor(t));
+        (target, editor)
     }
 
-    pub async fn quick_paste(
+    pub(crate) async fn quick_paste(
         &self,
         id: String,
         revision: String,
-        target: Option<crate::paste::InvocationTarget>,
+        target: Option<QuickTarget>,
         active: Arc<AtomicBool>,
     ) -> Result<CopyResult, AppError> {
         let staged = self.stage_files(vec![id.clone()]).await?;

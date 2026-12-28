@@ -1,6 +1,8 @@
 mod ai;
 mod autostart;
 mod auxiliary_window;
+#[cfg(target_os = "macos")]
+mod ax;
 pub mod clipboard;
 #[cfg(target_os = "linux")]
 mod clipboard_foreground;

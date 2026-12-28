@@ -1,7 +1,5 @@
-//! A Wayland client cannot identify a global window or safely send a blind
-//! Ctrl+V. Remember just the focused accessible object at shortcut invocation.
-//! Single paste waits for the editor to regain focus. For a continuous
-//! session the panel keeps focus and holds a revocable binding to the editor.
+//! AT-SPI editor binding for continuous text paste on X11 and Wayland.
+//! Only a single Wayland paste returns focus before inserting.
 use super::*;
 use gtk::{gio, glib, prelude::*};
 use std::time::{Duration, Instant};
@@ -165,7 +163,7 @@ impl Node {
     fn insert(
         &self,
         conn: &gio::DBusConnection,
-        clipboard: &Wayland,
+        clipboard: Option<&Wayland>,
         args: glib::Variant,
     ) -> Result<(), AppError> {
         // PasteText crashes GTK3 TextView and can deadlock on the clipboard
@@ -184,9 +182,11 @@ impl Node {
                     gio::Cancellable::NONE,
                 )
             });
-            while !call.is_finished() {
-                std::thread::sleep(Duration::from_millis(4));
-                let _ = clipboard.owns_selection();
+            if let Some(clipboard) = clipboard {
+                while !call.is_finished() {
+                    std::thread::sleep(Duration::from_millis(4));
+                    let _ = clipboard.owns_selection();
+                }
             }
             call.join().map_err(|_| unconfirmed())
         })?;
@@ -375,7 +375,7 @@ impl Desktop {
         })
     }
 
-    pub fn capture(&self) -> Option<u64> {
+    pub fn capture(&self, x11_pid: Option<u32>) -> Option<u64> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.target.lock().ok()?.take();
         if self
@@ -398,6 +398,28 @@ impl Desktop {
                 node
             }
         };
+        // The accessibility bus and X11 focus events travel independently.
+        // Never bind a stale editor belonging to another process.
+        if let Some(pid) = x11_pid {
+            let (owner,) = self
+                .bus
+                .call_sync(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "GetConnectionUnixProcessID",
+                    Some(&(node.bus.as_str(),).to_variant()),
+                    None,
+                    gio::DBusCallFlags::NO_AUTO_START,
+                    250,
+                    gio::Cancellable::NONE,
+                )
+                .ok()?
+                .get::<(u32,)>()?;
+            if owner != pid {
+                return None;
+            }
+        }
         if !node.supports_insertion(&self.bus) {
             return None;
         }
@@ -412,24 +434,53 @@ impl Desktop {
         Some(id)
     }
 
-    fn panel_guard(&self, id: u64) -> Result<Option<Arc<AtomicBool>>, AppError> {
-        self.app
-            .try_state::<crate::quick_paste::QuickPasteState>()
-            .ok_or_else(lost)?
-            .panel_guard(InvocationTarget {
-                window: LinuxTarget::Wayland(id),
-            })
+    pub fn current(&self) -> Option<u64> {
+        let guard = self.target.lock().ok()?;
+        let target = guard.as_ref()?;
+        (target.at.elapsed() < Duration::from_secs(60)).then_some(target.id)
     }
 
-    pub fn current(&self) -> Option<u64> {
-        let (id, age) = self
+    pub fn insert_continuous(
+        &self,
+        id: u64,
+        text: &str,
+        context: &Context,
+        valid: impl Fn() -> bool,
+    ) -> Result<(), AppError> {
+        let clipboard = match context {
+            Context::Wayland(clipboard) => Some(clipboard.as_ref()),
+            Context::X11 { .. } => None,
+            Context::Foreground(_) => return Err(AppError::new(ErrorCode::Restricted)),
+        };
+        let mut target = self
             .target
             .lock()
-            .ok()?
-            .as_ref()
-            .map(|t| (t.id, t.at.elapsed()))?;
-        (age < Duration::from_secs(60) || self.panel_guard(id).ok().flatten().is_some())
-            .then_some(id)
+            .map_err(|_| lost())?
+            .take_if(|t| t.id == id)
+            .ok_or_else(lost)?;
+        let insertion = target.node.insertion(&self.bus, text)?;
+        let caret = target.node.caret(&self.bus)?;
+        let next = insertion.next_caret(caret, Some(target.caret))?;
+        let args = (caret, text, insertion.length).to_variant();
+        if !target.node.editor(&self.bus, false)? || !valid() {
+            return Err(lost());
+        }
+        target.node.insert(&self.bus, clipboard, args)?;
+        if target.node.caret(&self.bus).ok() != Some(next) {
+            return Err(unconfirmed());
+        }
+        // Esc or a blur can revoke the binding while the editor is busy.
+        // Do not expose a revoked editor to a later single-paste request.
+        if !valid() {
+            return Ok(());
+        }
+        let mut pending = self.target.lock().map_err(|_| unconfirmed())?;
+        if pending.is_none() {
+            target.caret = next;
+            target.at = Instant::now();
+            *pending = Some(target);
+        }
+        Ok(())
     }
 
     pub fn paste(&self, id: u64, context: &Context) -> Result<(), AppError> {
@@ -441,24 +492,17 @@ impl Desktop {
             .filter_map(|label| self.app.get_webview_window(label))
             .find(|w| w.is_focused().unwrap_or(false))
             .ok_or_else(lost)?;
-        let guard = if window.label() == "quick-paste" {
-            self.panel_guard(id)?
-        } else {
-            None
-        };
-        let mut target = self
+        let target = self
             .target
             .lock()
             .map_err(|_| lost())?
-            .take_if(|t| {
-                t.id == id && (guard.is_some() || t.at.elapsed() < Duration::from_secs(60))
-            })
+            .take_if(|t| t.id == id && t.at.elapsed() < Duration::from_secs(60))
             .ok_or_else(lost)?;
         let bytes = clipboard.owned_text()?.ok_or_else(lost)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| lost())?;
         let insertion = target.node.insertion(&self.bus, text)?;
         let node = &target.node;
-        if guard.is_none() {
+        {
             let can_hide = window.label() == "quick-paste"
                 || self
                     .app
@@ -486,31 +530,17 @@ impl Desktop {
             }
         }
         let caret = node.caret(&self.bus)?;
-        let next = insertion.next_caret(caret, guard.as_ref().map(|_| target.caret))?;
+        let next = insertion.next_caret(caret, None)?;
         let args = (caret, text, insertion.length).to_variant();
-        if !node.editor(&self.bus, guard.is_none())? || !clipboard.owns_selection()? {
+        if !node.editor(&self.bus, true)?
+            || !clipboard.owns_selection()?
+            || self.focus.lock().map_err(|_| lost())?.as_ref() != Some(node)
+        {
             return Err(lost());
         }
-        if let Some(active) = &guard {
-            // During a continuous series, only this panel may cover the
-            // captured editor. A native blur or Esc revokes the guard.
-            if !window.is_focused().unwrap_or(false) || !active.load(Ordering::Acquire) {
-                return Err(lost());
-            }
-        } else if self.focus.lock().map_err(|_| lost())?.as_ref() != Some(node) {
-            return Err(lost());
-        }
-        node.insert(&self.bus, clipboard, args)?;
+        node.insert(&self.bus, Some(clipboard), args)?;
         if node.caret(&self.bus).ok() != Some(next) {
             return Err(unconfirmed());
-        }
-        if let Some(active) = guard {
-            let mut pending = self.target.lock().map_err(|_| unconfirmed())?;
-            if active.load(Ordering::Acquire) && pending.is_none() {
-                target.caret = next;
-                target.at = Instant::now();
-                *pending = Some(target);
-            }
         }
         Ok(())
     }

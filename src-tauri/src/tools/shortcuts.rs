@@ -194,7 +194,12 @@ fn pressed(app: &AppHandle, key: &Shortcut, event: ShortcutState) {
             }
         }
         let outcome = clipboard
-            .quick_paste(id, rev, target, Arc::new(AtomicBool::new(true)))
+            .quick_paste(
+                id,
+                rev,
+                target.map(crate::paste::QuickTarget::Once),
+                Arc::new(AtomicBool::new(true)),
+            )
             .await;
         if outcome.as_ref().is_ok_and(|r| r.paste_requested) {
             if let Some(window) = hidden {

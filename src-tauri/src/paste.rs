@@ -1,12 +1,14 @@
 //! Automatic paste is deliberately independent from clipboard write success.
+#[cfg(target_os = "linux")]
+mod atspi;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(target_os = "linux")]
-mod wayland;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "macos")]
 use macos as native;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::marker_current;
 #[cfg(target_os = "windows")]
 use windows as native;
 
@@ -31,6 +33,21 @@ pub struct InvocationTarget {
     focus: native::Focus,
 }
 
+// A continuous request can only address the editor captured before the
+// panel took focus. It must never fall through to the shortcut dispatcher.
+#[derive(Clone)]
+pub(crate) struct Editor {
+    #[cfg(target_os = "linux")]
+    id: u64,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    binding: Arc<Mutex<native::Editor>>,
+}
+
+pub(crate) enum QuickTarget {
+    Once(InvocationTarget),
+    Continuous(Editor),
+}
+
 #[derive(PartialEq, Eq)]
 pub struct PreparedPaste {
     #[cfg(target_os = "linux")]
@@ -43,7 +60,7 @@ pub struct PasteService {
     #[cfg(target_os = "linux")]
     inner: Option<Arc<Mutex<x11::Desktop>>>,
     #[cfg(target_os = "linux")]
-    wayland: Option<wayland::Desktop>,
+    atspi: Option<atspi::Desktop>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     inner: Option<Arc<Mutex<native::Desktop>>>,
     #[cfg(target_os = "windows")]
@@ -61,12 +78,13 @@ impl PasteService {
             if crate::desktop::wayland() {
                 return Self {
                     inner: None,
-                    wayland: app.and_then(wayland::Desktop::start),
+                    atspi: app.and_then(atspi::Desktop::start),
                     stop,
                     thread: Mutex::new(None),
                 };
             }
             if let Ok(desktop) = x11::Desktop::new() {
+                let atspi = app.clone().and_then(atspi::Desktop::start);
                 let inner = Arc::new(Mutex::new(desktop));
                 let worker = inner.clone();
                 let stopped = stop.clone();
@@ -104,14 +122,14 @@ impl PasteService {
                 if thread.is_none() {
                     return Self {
                         inner: None,
-                        wayland: None,
+                        atspi: None,
                         stop,
                         thread: Mutex::new(None),
                     };
                 }
                 return Self {
                     inner: Some(inner),
-                    wayland: None,
+                    atspi,
                     stop,
                     thread: Mutex::new(thread),
                 };
@@ -150,11 +168,16 @@ impl PasteService {
             #[cfg(target_os = "linux")]
             inner: None,
             #[cfg(target_os = "linux")]
-            wayland: None,
+            atspi: None,
             stop,
             thread: Mutex::new(None),
         }
     }
+    #[cfg(target_os = "linux")]
+    fn wayland(&self) -> Option<&atspi::Desktop> {
+        self.atspi.as_ref().filter(|_| self.inner.is_none())
+    }
+
     pub fn available(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
@@ -162,7 +185,7 @@ impl PasteService {
         }
         #[cfg(target_os = "linux")]
         {
-            self.wayland.is_some()
+            self.wayland().is_some()
                 || self
                     .inner
                     .as_ref()
@@ -185,7 +208,7 @@ impl PasteService {
         }
         #[cfg(target_os = "linux")]
         {
-            if let Some(desktop) = &self.wayland {
+            if let Some(desktop) = self.wayland() {
                 return desktop.current().is_some();
             }
             self.inner
@@ -215,8 +238,8 @@ impl PasteService {
 
     pub fn capture_target(&self) {
         #[cfg(target_os = "linux")]
-        if let Some(desktop) = &self.wayland {
-            desktop.capture();
+        if let Some(desktop) = self.wayland() {
+            desktop.capture(None);
         }
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         if let Some(inner) = &self.inner {
@@ -230,9 +253,9 @@ impl PasteService {
     }
     pub fn invocation_target(&self) -> Option<InvocationTarget> {
         #[cfg(target_os = "linux")]
-        if let Some(desktop) = &self.wayland {
+        if let Some(desktop) = self.wayland() {
             return Some(InvocationTarget {
-                window: LinuxTarget::Wayland(desktop.capture()?),
+                window: LinuxTarget::Wayland(desktop.capture(None)?),
             });
         }
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -256,21 +279,75 @@ impl PasteService {
         None
     }
 
-    /// Reacquire only the original receiver after a Quick Paste dispatch.
-    pub fn rearm(&self, original: InvocationTarget) -> Option<InvocationTarget> {
+    pub(crate) fn capture_editor(&self, target: InvocationTarget) -> Option<Editor> {
         #[cfg(target_os = "linux")]
-        if let LinuxTarget::Wayland(_) = original.window {
-            // Continuous Wayland dispatch keeps the original panel focused.
-            return None;
-        }
-        let now = self.invocation_target()?;
-        #[cfg(target_os = "linux")]
-        if let (LinuxTarget::X11((a, p, _)), LinuxTarget::X11((b, q, _))) =
-            (original.window, now.window)
         {
-            return (a == b && p == q).then_some(now);
+            let id = match target.window {
+                LinuxTarget::Wayland(id) => id,
+                LinuxTarget::X11((window, pid, _)) => {
+                    let bus = self.atspi.as_ref()?;
+                    let same_window = || {
+                        self.inner
+                            .as_ref()
+                            .and_then(|inner| inner.lock().ok())
+                            .is_some_and(|desktop| desktop.is_receiver(window, pid))
+                    };
+                    // Passive shortcut grabs can temporarily remove the GTK focus
+                    // state. Allow the matching focus event to catch up before show.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(65);
+                    loop {
+                        if !same_window() {
+                            return None;
+                        }
+                        if let Some(id) = bus.capture(Some(pid)) {
+                            return same_window().then_some(Editor { id });
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            return None;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            };
+            Some(Editor { id })
         }
-        (original == now).then_some(now)
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            Some(Editor {
+                binding: Arc::new(Mutex::new(native::Editor::capture(target.focus)?)),
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        None
+    }
+
+    pub(crate) fn insert(
+        &self,
+        editor: Editor,
+        text: &str,
+        #[cfg(target_os = "linux")] context: &uclip_runtime::clipboard::Context,
+        valid: impl Fn() -> bool,
+    ) -> Result<(), AppError> {
+        if text.is_empty() || text.contains('\0') {
+            return Err(AppError::new(ErrorCode::TargetLost));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.atspi
+                .as_ref()
+                .ok_or_else(|| AppError::new(ErrorCode::Restricted))?
+                .insert_continuous(editor.id, text, context, valid)
+        }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            editor
+                .binding
+                .lock()
+                .map_err(|_| AppError::new(ErrorCode::TargetLost))?
+                .insert(text, valid)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        Err(AppError::new(ErrorCode::Restricted))
     }
 
     pub fn prepare_invocation(
@@ -322,7 +399,7 @@ impl PasteService {
     fn modifiers_released(&self) -> Result<bool, AppError> {
         #[cfg(target_os = "linux")]
         {
-            if self.wayland.is_some() {
+            if self.wayland().is_some() {
                 return Ok(true); // AT-SPI text insertion does not send keys.
             }
             self.inner
@@ -367,7 +444,7 @@ impl PasteService {
         }
         #[cfg(target_os = "linux")]
         {
-            if let Some(desktop) = &self.wayland {
+            if let Some(desktop) = self.wayland() {
                 return Ok(PreparedPaste {
                     target: LinuxTarget::Wayland(
                         desktop
@@ -425,8 +502,7 @@ impl PasteService {
             let target = match prepared.target {
                 LinuxTarget::Wayland(id) if is_text => {
                     return self
-                        .wayland
-                        .as_ref()
+                        .wayland()
                         .ok_or_else(|| AppError::new(ErrorCode::Restricted))?
                         .paste(id, context)
                 }
@@ -657,6 +733,11 @@ mod x11 {
             }
             while self.conn.poll_for_event().map_err(|_| fail())?.is_some() {}
             Ok(false)
+        }
+
+        pub(super) fn is_receiver(&self, window: Window, pid: u32) -> bool {
+            self.active().ok() == Some(window)
+                && self.property(window, self.pid_atom).ok() == Some(pid)
         }
 
         pub fn capture_target(&mut self) -> Result<(), AppError> {

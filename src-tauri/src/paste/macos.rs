@@ -1,3 +1,7 @@
+use crate::ax::{
+    cf_string, cf_string_bytes, copy_attribute, element_pid, focused_element, is_ax_element,
+    is_secure_field, set_timeout, trusted, CFRange, CfRef,
+};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2_app_kit::{
     NSApplicationActivationOptions, NSApplicationActivationPolicy, NSPasteboard,
@@ -8,6 +12,7 @@ use objc2_core_graphics::{
     CGRequestPostEventAccess,
 };
 use objc2_foundation::NSString;
+use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use uclip_core::{AppError, ErrorCode};
 use uclip_runtime::clipboard::MARKER;
@@ -165,6 +170,137 @@ impl Prepared {
             CGEvent::post_to_pid(pid, Some(&up));
             Ok(())
         })
+    }
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXUIElementIsAttributeSettable(
+        element: *const c_void,
+        attribute: *const c_void,
+        settable: *mut u8,
+    ) -> i32;
+    fn AXUIElementSetAttributeValue(
+        element: *const c_void,
+        attribute: *const c_void,
+        value: *const c_void,
+    ) -> i32;
+    fn AXValueGetTypeID() -> usize;
+    fn AXValueGetValue(value: *const c_void, kind: i32, out: *mut c_void) -> u8;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFGetTypeID(object: *const c_void) -> usize;
+    fn CFEqual(a: *const c_void, b: *const c_void) -> u8;
+    static kCFBooleanTrue: *const c_void;
+}
+
+pub(crate) fn marker_current(marker: &[u8]) -> bool {
+    autoreleasepool(|_| {
+        NSPasteboard::generalPasteboard()
+            .dataForType(&NSString::from_str(MARKER))
+            .is_some_and(|data| data.len() == marker.len() && data.to_vec() == marker)
+    })
+}
+
+// Retain the exact AX objects, not just the application. Do not read AXValue
+// or AXSelectedText from an editor, even to verify the inserted text.
+pub(super) struct Editor {
+    element: CfRef,
+    window: CfRef,
+    pid: i32,
+    caret: isize,
+}
+
+// SAFETY: Both owned references are AXUIElement objects (not AppKit views).
+// Access is serialized by the editor mutex after capture.
+unsafe impl Send for Editor {}
+
+impl Editor {
+    pub(super) fn capture(focus: Focus) -> Option<Self> {
+        if !trusted() {
+            return None;
+        }
+        let element = focused_element(focus.0)?;
+        set_timeout(&element);
+        let window = copy_attribute(&element, "AXWindow").ok()?;
+        if !is_ax_element(&window) || element_pid(&window)? != focus.0 {
+            return None;
+        }
+        let mut editor = Self {
+            element,
+            window,
+            pid: focus.0,
+            caret: 0,
+        };
+        editor.caret = editor.position()?;
+        (foreground()?.processIdentifier() == focus.0).then_some(editor)
+    }
+
+    fn position(&self) -> Option<isize> {
+        let element = &self.element;
+        if element_pid(element)? != self.pid || is_secure_field(element) {
+            return None;
+        }
+        let role = copy_attribute(element, "AXRole").ok()?;
+        if !matches!(
+            cf_string_bytes(&role, 128)?.as_slice(),
+            b"AXTextField" | b"AXTextArea" | b"AXComboBox"
+        ) {
+            return None;
+        }
+        let window = copy_attribute(element, "AXWindow").ok()?;
+        let enabled = copy_attribute(element, "AXEnabled").ok()?;
+        let attr = cf_string("AXSelectedText")?;
+        let selection = copy_attribute(element, "AXSelectedTextRange").ok()?;
+        let mut settable = 0;
+        let mut range = CFRange {
+            location: -1,
+            length: -1,
+        };
+        const AX_CF_RANGE: i32 = 4;
+        // SAFETY: All references are owned and live. Check the AXValue type
+        // before decoding the documented kAXValueCFRangeType into a CFRange.
+        unsafe {
+            if CFEqual(self.window.as_ptr(), window.as_ptr()) == 0
+                || CFEqual(enabled.as_ptr(), kCFBooleanTrue) == 0
+                || AXUIElementIsAttributeSettable(element.as_ptr(), attr.as_ptr(), &mut settable)
+                    != 0
+                || settable == 0
+                || CFGetTypeID(selection.as_ptr()) != AXValueGetTypeID()
+                || AXValueGetValue(
+                    selection.as_ptr(),
+                    AX_CF_RANGE,
+                    (&mut range as *mut CFRange).cast(),
+                ) == 0
+            {
+                return None;
+            }
+        }
+        (range.location >= 0 && range.length == 0).then_some(range.location)
+    }
+
+    pub(super) fn insert(&mut self, text: &str, valid: impl Fn() -> bool) -> Result<(), AppError> {
+        let next = isize::try_from(text.encode_utf16().count())
+            .ok()
+            .and_then(|n| self.caret.checked_add(n))
+            .ok_or_else(lost)?;
+        let value = cf_string(text).ok_or_else(lost)?;
+        let key = cf_string("AXSelectedText").ok_or_else(lost)?;
+        if self.position() != Some(self.caret) || !valid() {
+            return Err(lost());
+        }
+        // SAFETY: The element, key and value are retained across the single
+        // bounded AX request. A timeout may still mean the edit was applied.
+        let result = unsafe {
+            AXUIElementSetAttributeValue(self.element.as_ptr(), key.as_ptr(), value.as_ptr())
+        };
+        if result != 0 || self.position() != Some(next) {
+            return Err(AppError::new(ErrorCode::PasteUnconfirmed));
+        }
+        self.caret = next;
+        Ok(())
     }
 }
 

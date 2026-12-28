@@ -942,12 +942,13 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         finally:
             subprocess.run(['setxkbmap', '-layout', 'us'], env=env, check=True)
         assert set_quick('Control+Alt+V', False, 5)['ok']
-        action('create_text', text='series B')
-        action('create_text', text='series A')
+        action('create_text', text='series B 🍎')
+        action('create_text', text='series A 中文')
         panel = popup('ctrl+alt+v')
         initial_labels=execute('return [...document.querySelectorAll(".quick-panel-list .quick-panel-text")].map(e=>e.textContent)')
         click_panel('[data-testid=quick-continuous]')
         wait(lambda: execute('return document.querySelector("[data-testid=quick-continuous]").getAttribute("aria-pressed")==="true"'),'continuous enabled')
+        execute('window.seriesBlur = false; window.addEventListener("blur", () => window.seriesBlur = true, {once:true})')
         before=(received() or {}).get('text','')
         xdo('key','--delay','12','2','1','2')
         expected=before+initial_labels[1]+initial_labels[0]+initial_labels[1]
@@ -957,9 +958,91 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
             print('continuous failure',received(),expected,execute('return document.body.innerText'),invoke_current('quick_paste_snapshot'),flush=True)
             raise
         assert execute('return [...document.querySelectorAll(".quick-panel-list .quick-panel-text")].map(e=>e.textContent)')==initial_labels
+        assert execute('return !window.seriesBlur && document.hasFocus() && !document.hidden')
+        token = invoke_current('quick_paste_snapshot')['value']['token']
+        xdo('windowactivate', '--sync', target)
+        wait(lambda: invoke_current('quick_paste_snapshot')['value']['copyOnly'], 'blur revokes the editor')
+        assert panel in find_window('^UClip$')
+        assert popup('ctrl+alt+v') == panel
+        resumed = invoke_current('quick_paste_snapshot')['value']
+        assert resumed['token'] == token and not resumed['copyOnly']
+        assert execute('return [...document.querySelectorAll(".quick-panel-list .quick-panel-text")].map(e=>e.textContent)') == initial_labels
+        xdo('key', '1')
+        wait(lambda: (received() or {}).get('text') == expected + initial_labels[0], 'shortcut reattaches the editor')
         xdo('key','Escape')
         wait(lambda: xdo('getactivewindow')==target and invoke_current('quick_paste_snapshot')['value'] is None,'continuous Escape restores original focus')
         print('PASS continuous 2→1→2, stable slots, Escape',flush=True)
+
+        original = target
+        for scenario in ('slow', 'drift', 'readonly'):
+            output = Path(directory) / (scenario + '.json')
+            editor = subprocess.Popen(
+                ['/usr/bin/python3', 'scripts/paste-receiver.py', str(output), scenario],
+                env=env, stdout=log, stderr=log,
+            )
+            try:
+                target = wait(lambda: find_window('^UClip series fixture$'), 'series editor')[0]
+                panel = popup('ctrl+alt+v')
+                labels = execute('return [...document.querySelectorAll(".quick-panel-list .quick-panel-text")].map(e=>e.textContent)')
+                click_panel('[data-testid=quick-continuous]')
+                wait(lambda: execute('return document.querySelector("[data-testid=quick-continuous]").getAttribute("aria-pressed")==="true"'),
+                     'continuous mode enabled')
+                def snapshot():
+                    return invoke_current('quick_paste_snapshot')['value']
+                assert snapshot()['copyOnly'] == (scenario == 'readonly'), scenario
+                execute('window.seriesBlur = false; window.addEventListener("blur", () => window.seriesBlur = true, {once:true})')
+                if scenario == 'readonly':
+                    # Start with a different clipboard value so the copy assertion
+                    # cannot pass on the item from the previous session.
+                    slot = 2 if source.send({'op': 'read', 'kind': 'text'}).get('text') == labels[0] else 1
+                    xdo('key', str(slot))
+                else:
+                    xdo('key', '1')
+                if scenario == 'slow':
+                    # Press during the first edit, after the old 100 ms burst delay.
+                    time.sleep(.16)
+                    xdo('key', '2')
+                    wait(lambda: output.exists() and json.loads(output.read_text())['text'] == ''.join(labels[:2]),
+                         'slow editor received both items in the original field', timeout=5)
+                    assert not json.loads(output.read_text())['other']
+                elif scenario == 'drift':
+                    wait(lambda: output.exists() and execute('return !document.querySelector("[data-testid=quick-continuous]").disabled'),
+                         'first insertion was confirmed')
+                    assert not snapshot()['copyOnly']
+                    move = output.with_suffix('.move')
+                    move.touch()
+                    wait(lambda: not move.exists(), 'editor moved its caret between requests')
+                    xdo('key', '2')
+                    wait(lambda: snapshot()['copyOnly'], 'caret drift detached the editor')
+                    assert snapshot()['error']['code'] == 'target_lost'
+                    assert json.loads(output.read_text())['text'] == labels[0]
+                else:
+                    wait(lambda: source.send({'op': 'read', 'kind': 'text'}).get('text') == labels[slot - 1],
+                         'read-only field falls back to manual paste')
+                    assert not output.exists()
+                assert execute('return !window.seriesBlur && document.hasFocus() && !document.hidden')
+                assert xdo('getactivewindow') == panel
+                if scenario == 'slow':
+                    # Cancel during a real in-flight insert. The committed edit
+                    # may finish, but the next slot must never be dispatched.
+                    editing = output.with_suffix('.editing')
+                    editing.unlink()
+                    xdo('key', '1')
+                    wait(editing.exists, 'slow editor is processing the next insert')
+                    xdo('key', '2')
+                xdo('key', 'Escape')
+                wait(lambda: snapshot() is None, 'Esc closes the continuous panel')
+                if scenario == 'slow':
+                    expected = ''.join(labels[:2]) + labels[0]
+                    wait(lambda: json.loads(output.read_text())['text'] == expected,
+                         'the in-flight edit finished once')
+                    time.sleep(.45)
+                    assert json.loads(output.read_text()) == {'kind': 'text', 'text': expected, 'other': ''}
+            finally:
+                editor.terminate()
+                editor.wait(timeout=5)
+                target = original
+        print('PASS continuous paste keeps focus, waits for slow edits and stops on caret drift or read-only fields', flush=True)
         assert set_quick(None, True)['ok']
         assert set_quick('Control+1', True)['ok']
         print('PASS Quick Paste regressions: Dvorak final key, visible manual paste feedback after focus loss and user-only size persistence', flush=True)
