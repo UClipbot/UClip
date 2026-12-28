@@ -31,6 +31,19 @@ pub struct QuickPasteSlot {
     pub item: crate::QuickPasteItem,
 }
 
+/// The cursor refers to a position in the unfiltered, ordered history snapshot.
+#[derive(Debug, Clone)]
+pub struct QuickPasteCursor {
+    position: u32,
+    revision: String,
+}
+
+#[derive(Debug)]
+pub struct QuickPastePage {
+    pub slots: Vec<QuickPasteSlot>,
+    pub next: Option<QuickPasteCursor>,
+}
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HistoryMatchField {
@@ -64,6 +77,7 @@ struct HistoryWindowSpec<'a> {
     ids: Option<Arc<HashSet<String>>>,
     marked_versions: Option<Arc<std::collections::HashMap<String, String>>>,
     excluded: Option<Arc<HashSet<String>>>,
+    item_id: Option<String>,
     query: String,
     // Ordinary search also matches host names and image labels. Structured filters
     // only operate on stored text, file paths and notes.
@@ -89,6 +103,7 @@ impl HistoryWindowSpec<'_> {
             ids: None,
             marked_versions: None,
             excluded: None,
+            item_id: None,
             query: query.query,
             field: None,
             regex: query.regex,
@@ -112,6 +127,7 @@ impl HistoryWindowSpec<'_> {
             ids: filter.ids,
             marked_versions: filter.marked_versions,
             excluded: filter.excluded,
+            item_id: None,
             query: filter.query,
             field: Some(filter.field),
             regex: filter.regex,
@@ -900,6 +916,10 @@ impl Storage {
             "text"|"image"|"files"=>{filter.push_str(" AND kind=?");values.push(Value::Text(opts.kind.clone()));}
             ""|"all"=>(),_=>return Err(AppError::new(ErrorCode::InvalidInput))
         }
+        if let Some(id) = spec.item_id {
+            filter.push_str(" AND id=?");
+            values.push(Value::Text(id));
+        }
         if let Some(pinned) = spec.pinned {
             filter.push_str(" AND pinned=?");
             values.push(Value::Integer(i64::from(pinned)));
@@ -1253,7 +1273,27 @@ impl Storage {
         include_pinned: bool,
         limit: u32,
     ) -> Result<Vec<QuickPasteSlot>, AppError> {
-        Self::query_quick_paste_slots(connection, include_pinned, limit, None, || true)
+        if !(crate::QUICK_PASTE_MIN_ITEMS..=crate::QUICK_PASTE_MAX_ITEMS).contains(&limit) {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        Self::query_quick_paste_slots(connection, include_pinned, limit, None, None, || true)
+            .map(|page| page.slots)
+    }
+
+    /// Resolve a single active version for actions, independent of the main window's filters.
+    pub(crate) fn quick_paste_item_on(
+        connection: &Connection,
+        clip: ClipVersion,
+    ) -> Result<HistoryItem, AppError> {
+        let snapshot = connection.unchecked_transaction()?;
+        let mut spec = HistoryWindowSpec::from_filter(HistoryFilter::default(), 0, None);
+        spec.item_id = Some(clip.id);
+        let (mut page, _) =
+            Self::history_in_snapshot_on(&snapshot, spec, false, Some(1), None, None, || true)?;
+        page.items
+            .pop()
+            .filter(|item| item.revision == clip.expected_revision)
+            .ok_or_else(|| AppError::new(ErrorCode::Conflict))
     }
 
     pub(crate) fn query_quick_paste_slots(
@@ -1261,16 +1301,22 @@ impl Storage {
         include_pinned: bool,
         limit: u32,
         matcher: Option<&Regex>,
+        cursor: Option<QuickPasteCursor>,
         is_current: impl Fn() -> bool,
-    ) -> Result<Vec<QuickPasteSlot>, AppError> {
-        if !(crate::QUICK_PASTE_MIN_ITEMS..=crate::QUICK_PASTE_MAX_ITEMS).contains(&limit) {
-            return Err(AppError::new(ErrorCode::InvalidInput));
-        }
+    ) -> Result<QuickPastePage, AppError> {
         if !is_current() {
             return Err(AppError::new(ErrorCode::Conflict));
         }
         let started = std::time::Instant::now();
         let snapshot = connection.unchecked_transaction()?;
+        let revision = read_history_revision(&snapshot)?;
+        if cursor.as_ref().is_some_and(|c| c.revision != revision) {
+            return Err(AppError::new(ErrorCode::Conflict));
+        }
+        let offset = cursor.map_or(0, |c| c.position);
+        let searching = matcher.is_some();
+        // An empty search browses all active records using just the preview projection.
+        let matcher = matcher.filter(|m| !m.as_str().is_empty());
         let order = if crate::replica::enrolled(&snapshot)? {
             REPLICA_HISTORY_ORDER
         } else {
@@ -1282,7 +1328,10 @@ impl Storage {
             "deleted=0 AND pinned=0"
         };
         let (projection, paging) = if matcher.is_some() {
-            (Cow::Borrowed("text, file_count, note, width, height"), "")
+            (
+                Cow::Borrowed("text, file_count, note, width, height"),
+                "LIMIT -1 OFFSET ?1",
+            )
         } else {
             // Opening the panel only needs one path, even for a large file group.
             (
@@ -1290,7 +1339,7 @@ impl Storage {
                     "CASE WHEN kind='text' THEN substr(CAST(text AS BLOB),1,{HISTORY_PREVIEW_BYTES})
                           WHEN kind='files' THEN json_extract(text,'$[0]') ELSE X'' END, file_count"
                 )),
-                "LIMIT ?1",
+                "LIMIT ?1 OFFSET ?2",
             )
         };
         let mut statement = snapshot.prepare(&format!(
@@ -1298,12 +1347,13 @@ impl Storage {
              WHERE {filter} ORDER BY {order} DESC,id {paging}",
         ))?;
         let mut rows = if matcher.is_some() {
-            statement.query([])?
+            statement.query([offset])?
         } else {
-            statement.query([limit])?
+            statement.query([limit + u32::from(searching), offset])?
         };
         let mut slots = Vec::with_capacity(limit as usize);
-        let mut original_position = 0;
+        let mut original_position = offset;
+        let mut next = None;
         while let Some(row) = rows.next()? {
             original_position += 1;
             let kind = parse_kind(&row.get::<_, String>(2)?)?;
@@ -1372,6 +1422,15 @@ impl Storage {
             } else {
                 None
             };
+            // Look ahead to a real match, not just the next row. Resume immediately
+            // before that match so sparse searches never scan the gap twice.
+            if slots.len() == limit as usize {
+                next = Some(QuickPasteCursor {
+                    position: original_position - 1,
+                    revision,
+                });
+                break;
+            }
             slots.push(QuickPasteSlot {
                 id: row.get(0)?,
                 revision: row.get::<_, i64>(1)?.to_string(),
@@ -1396,11 +1455,8 @@ impl Storage {
                     original_position: matcher.map(|_| original_position),
                 },
             });
-            if slots.len() == limit as usize {
-                break;
-            }
         }
-        Ok(slots)
+        Ok(QuickPastePage { slots, next })
     }
 
     pub fn read_quick_paste_slot(&self, id: &str, revision: &str) -> Result<ClipPayload, AppError> {

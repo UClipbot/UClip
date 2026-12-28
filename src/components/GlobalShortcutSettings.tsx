@@ -241,6 +241,9 @@ export function GlobalShortcutSettings({
                 '',
             ),
           )}
+          {desktop.status?.assignedShortcut && (
+            <> {t('assigned_shortcut', { 0: desktop.status.assignedShortcut })}</>
+          )}
         </p>
       </form>
       <form
@@ -291,6 +294,9 @@ export function GlobalShortcutSettings({
                       ? 'quick_paste_shortcut_disabled'
                       : ''),
             ),
+          )}
+          {quickStatus?.assignedShortcut && (
+            <> {t('assigned_shortcut', { 0: quickStatus.assignedShortcut })}</>
           )}
         </p>
       </form>

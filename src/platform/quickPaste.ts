@@ -1,9 +1,13 @@
+import type { MenuPlugin } from './plugins';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { QUICK_PASTE_MAX_ITEMS } from '../generated/contracts';
 import { formatHistoryDate, formatHistoryTime, formatTimestamp, type Values } from '../i18n';
 import type {
   QuickPasteIntent,
   QuickPasteOpen,
+  HistoryItem,
+  RemoteFileStatus,
   CopyResult,
   ErrorCode,
   QuickPasteItem,
@@ -13,8 +17,9 @@ import type {
 } from '../generated/contracts';
 
 export const readQuickPaste = () => invoke<QuickPasteSnapshot | null>('quick_paste_snapshot');
-export const searchQuickPaste = (token: string, request: number, query: string) =>
-  invoke<QuickPasteItem[]>('search_quick_paste', { token, request, query });
+export type QuickPastePage = { items: QuickPasteItem[]; hasMore: boolean };
+export const searchQuickPaste = (token: string, request: number, query: string, offset = 0) =>
+  invoke<QuickPastePage>('search_quick_paste', { token, request, query, offset });
 export const setQuickPasteContinuous = (token: string, enabled: boolean) =>
   invoke<void>('set_quick_paste_continuous', { token, enabled });
 export const selectQuickPaste = (
@@ -48,9 +53,42 @@ export const takePendingQuickPasteEdit = () =>
   invoke<QuickPasteOpen | null>('take_pending_quick_paste_edit');
 export const onQuickPasteEditRequested = (handler: () => void) =>
   getCurrentWebviewWindow().listen('quick-paste-edit-requested', handler);
-export const fitQuickPaste = (token: string, height: number) =>
-  invoke<void>('fit_quick_paste', { token, height });
 export const startQuickPasteDrag = () => invoke<void>('start_window_drag');
+export type RecordAction =
+  | {
+      kind:
+        | 'preview'
+        | 'edit'
+        | 'translate'
+        | 'note'
+        | 'pin'
+        | 'delete'
+        | 'move'
+        | 'copyToCollection'
+        | 'upload'
+        | 'download';
+    }
+  | { kind: 'plugin'; plugin: string; digest: string; action: string };
+export type QuickPasteMenu = {
+  pinned: boolean;
+  hasNote: boolean;
+  hasCollections: boolean;
+  plugins: MenuPlugin[] | null;
+};
+export type QuickPasteTarget = { token: string; slot: number; search?: number };
+export const readQuickPasteMenu = (target: QuickPasteTarget) =>
+  invoke<QuickPasteMenu>('quick_paste_menu', target);
+export const quickPasteFileStatus = (target: QuickPasteTarget) =>
+  invoke<RemoteFileStatus>('quick_paste_file_status', target);
+export const openQuickPasteItem = (target: QuickPasteTarget, action: RecordAction) =>
+  invoke<void>('open_quick_paste_item', { ...target, action });
+export type PendingQuickPasteAction = { item: HistoryItem; action: RecordAction };
+export const takePendingQuickPasteAction = () =>
+  invoke<PendingQuickPasteAction | null>('take_pending_quick_paste_action');
+export const onQuickPasteActionRequested = (handler: () => void) =>
+  getCurrentWebviewWindow().listen('quick-paste-action-requested', handler);
+export type QuickPasteFit = { token: string; cssHeight: number; devicePixelRatio: number };
+export const fitQuickPaste = (request: QuickPasteFit) => invoke<void>('fit_quick_paste', request);
 export const expandQuickPaste = (token: string) => invoke('expand_quick_paste', { token });
 export const cancelQuickPaste = (token: string) => invoke('cancel_quick_paste', { token });
 export const onQuickPasteChanged = (refresh: () => void) =>
@@ -221,6 +259,21 @@ export function quickPasteItemSummary(
   return item.text;
 }
 
+export const searchRowHeight = 66;
+export const searchRowGap = 6;
+export const searchRowStride = searchRowHeight + searchRowGap;
+
+/** Leave room for keyboard focus on both sides of the visible rows. */
+export function quickPasteSearchRange(count: number, firstVisible: number) {
+  const first = Math.min(Math.max(0, firstVisible), Math.max(0, count - 1));
+  const overscan = 16;
+  const start = Math.max(0, first - overscan);
+  const end = Math.min(count, first + QUICK_PASTE_MAX_ITEMS + 1 + overscan);
+  // The list supplies a gap between each spacer and its adjacent row.
+  const spacer = (n: number) => Math.max(0, n * searchRowStride - searchRowGap);
+  return { start, end, before: spacer(start), after: spacer(count - end) };
+}
+
 /** Pure layout sum behind quickPasteWindowHeight: panel chrome, visible blocks and flex gaps. */
 export function quickPasteContentHeight(chrome: number, gap: number, blocks: number[]): number {
   const gaps = Math.max(blocks.length - 1, 0) * gap;
@@ -228,7 +281,7 @@ export function quickPasteContentHeight(chrome: number, gap: number, blocks: num
 }
 
 /**
- * Logical window height that shows every visible block of the panel without clipping.
+ * Required viewport height in CSS pixels, in the same units as window.innerHeight.
  * The list reports its full scroll height even when the current window clips it.
  */
 export function quickPasteWindowHeight(panel: HTMLElement, list: HTMLElement | null): number {

@@ -12,6 +12,7 @@ mod desktop;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod graphics;
 mod hover_preview;
+mod mobile_sync;
 #[cfg(target_os = "linux")]
 mod native_tray_menu;
 mod paste;
@@ -116,7 +117,9 @@ async fn register_main(handle: &tauri::AppHandle, shortcut: String) {
             .is_ok_and(|r| r.is_ok());
     let state = handle.state::<desktop::DesktopState>();
     if state.preferences().is_some_and(|p| p.shortcut == shortcut) {
-        state.shortcut_available.store(registered, Ordering::SeqCst);
+        state
+            .shortcut_available
+            .store(registered && !desktop::wayland(), Ordering::SeqCst);
     } else if registered {
         if let Ok(binding) = desktop::parse_shortcut(&shortcut) {
             let _ = desktop::unbind_shortcut(handle, binding);
@@ -142,6 +145,8 @@ pub fn run() {
             }
             desktop::show_from_tray(&app);
         }))
+        .manage(sync_qr::Camera::default())
+        .manage(mobile_sync::Sessions::default())
         .manage(desktop::DesktopState::default())
         .manage(window_frame::ThemeReadiness::default())
         .manage(hover_preview::PreviewState::default())
@@ -151,6 +156,7 @@ pub fn run() {
         .manage(auxiliary_window::SizeState::default())
         .manage(tray_menu::TrayMenuAnchor::default())
         .on_window_event(|window, event| {
+            mobile_sync::window_event(window, event);
             desktop::window_event(window, event);
             auxiliary_window::window_event(window, event);
             quick_paste::window_event(window, event);
@@ -198,10 +204,13 @@ pub fn run() {
             commands::upload_remote_file,
             commands::download_remote_file,
             commands::delete_remote_file,
-            sync_qr::export_sync_qr,
+            mobile_sync::start_device_sync,
+            mobile_sync::device_sync_status,
+            mobile_sync::stop_device_sync,
+            mobile_sync::client::connect_device_sync,
             sync_qr::save_sync_qr,
+            sync_qr::arm_sync_camera,
             sync_qr::read_sync_qr,
-            sync_qr::prepare_sync_qr_join,
             commands::open_data_directory,
             commands::open_project_page,
             commands::update_settings,
@@ -248,6 +257,10 @@ pub fn run() {
             quick_paste::trash_quick_paste_item,
             quick_paste::edit_quick_paste,
             quick_paste::take_pending_quick_paste_edit,
+            quick_paste::quick_paste_menu,
+            quick_paste::quick_paste_file_status,
+            quick_paste::open_quick_paste_item,
+            quick_paste::take_pending_quick_paste_action,
             quick_paste::expand_quick_paste,
             quick_paste::fit_quick_paste,
             quick_paste::cancel_quick_paste,
@@ -395,6 +408,10 @@ pub fn run() {
                     .inner_size(640.0, 650.0)
                     .min_inner_size(480.0, 390.0);
                 let result = async {
+                    // Reserve before the first WebView can submit settings writes.
+                    // Wayland restores every action in one authorization request.
+                    let desktop_state = handle.state::<desktop::DesktopState>();
+                    let _restore = commands::DesktopMutation::reserve(&desktop_state.updating)?;
                     let window = window
                         .build()
                         .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?;
@@ -408,6 +425,10 @@ pub fn run() {
                         .and_then(|_| window.set_focus())
                         .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?;
                     let _ = desktop::install_tray(&handle).await;
+                    #[cfg(target_os = "linux")]
+                    if desktop::wayland() {
+                        desktop_state.portals.begin_restore();
+                    }
                     if let Ok(core) = &handle.state::<AppState>().core {
                         if let Ok(keyboard) = core.keyboard_bindings().await {
                             handle
@@ -436,7 +457,8 @@ pub fn run() {
                                 }
                                 None => Ok(()),
                             };
-                            let available = prefs.shortcut.is_some() && result.is_ok();
+                            let available =
+                                prefs.shortcut.is_some() && result.is_ok() && !desktop::wayland();
                             handle.state::<quick_paste::QuickPasteState>().cache(
                                 prefs,
                                 available,
@@ -459,6 +481,17 @@ pub fn run() {
                         .and_then(|_| window.set_focus())
                         .map_err(|_| AppError::new(uclip_core::ErrorCode::Unavailable))?;
                     plugins::shortcuts::restore(&handle).await;
+                    #[cfg(target_os = "linux")]
+                    if desktop::wayland() {
+                        let app = handle.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            app.state::<desktop::DesktopState>()
+                                .portals
+                                .finish_restore(&app.config().identifier);
+                        })
+                        .await;
+                    }
+                    drop(_restore);
                     tools::start_shortcuts(&handle);
                     Ok::<(), AppError>(())
                 }

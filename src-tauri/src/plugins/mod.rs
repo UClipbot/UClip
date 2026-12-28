@@ -15,6 +15,7 @@ use crate::{desktop, AppState};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use copied::{Copied, Receipt};
 use engine::ExecutionOutput;
+pub(crate) use registry::MenuPlugin;
 use registry::{PluginInfo, Registry};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -299,6 +300,10 @@ impl Host {
 
     fn snapshot(&self) -> Result<Registry, Error> {
         self.registry.lock().map_err(|_| Error::Storage)?.clone()
+    }
+
+    pub(crate) fn menu_plugins(&self) -> Option<Vec<MenuPlugin>> {
+        self.snapshot().ok().map(|registry| registry.menu_plugins())
     }
 
     fn list(&self) -> Result<Vec<PluginInfo>, Error> {

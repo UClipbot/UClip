@@ -645,6 +645,46 @@
   }
 }
 
+.quick-paste-panel.quick-panel[data-search] .quick-panel-list {
+  flex: 1;
+  overflow-anchor: none;
+}
+
+.quick-paste-panel.quick-panel[data-search] .quick-panel-list > li {
+  flex: none;
+}
+
+.quick-paste-panel.quick-panel[data-search] .quick-panel-card {
+  height: 100%;
+}
+
+.quick-paste-panel.quick-panel[data-search] .quick-panel-kbd {
+  width: auto;
+  min-width: 21px;
+  padding-inline: 3px;
+}
+
+.quick-paste-panel.quick-panel[data-search] .quick-panel-footer {
+  max-height: 25%;
+  overflow: auto;
+}
+
+@media (max-height: 200px) {
+  .quick-paste-panel.quick-panel[data-search] .quick-panel-footer {
+    display: none;
+  }
+}
+
+.quick-paste-window .action-menu {
+  z-index: 102;
+  overscroll-behavior: contain;
+}
+
+.quick-menu-loading {
+  /* Keep Paste and Copy in place while the remaining actions load. */
+  min-height: calc(8 * 34px + 9px);
+}
+
 /* ===== Status, Feedback & Footer ===== */
 .quick-paste-panel.quick-panel .quick-panel-status {
   flex: none;

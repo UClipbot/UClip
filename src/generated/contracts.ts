@@ -25,13 +25,13 @@ export type UpdateDesktopPreferences = { closeToTray: boolean, autoHide: boolean
 
 export type HardwareAcceleration = { enabled: boolean, enabledAtStartup: boolean, };
 
-export type DesktopStatus = { keyboard: KeyboardSnapshot, preferences: DesktopPreferences, trayAvailable: boolean, shortcutAvailable: boolean, autostartEnabled: boolean | null, hardwareAcceleration: HardwareAcceleration | null, error: AppError | null, };
+export type DesktopStatus = { assignedShortcut: string | null, keyboard: KeyboardSnapshot, preferences: DesktopPreferences, trayAvailable: boolean, shortcutAvailable: boolean, autostartEnabled: boolean | null, hardwareAcceleration: HardwareAcceleration | null, error: AppError | null, };
 
 export type QuickPastePreferences = { shortcut: string | null, includePinned: boolean, itemCount: number, revision: string, };
 
 export type UpdateQuickPastePreferences = { shortcut: string | null, includePinned: boolean, itemCount: number, expectedRevision: string, };
 
-export type QuickPasteSettings = { preferences: QuickPastePreferences, available: boolean, error: AppError | null, };
+export type QuickPasteSettings = { assignedShortcut: string | null, preferences: QuickPastePreferences, available: boolean, error: AppError | null, };
 
 export type QuickPasteMatchField = "content" | "note" | "host";
 

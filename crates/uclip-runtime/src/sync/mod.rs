@@ -13,13 +13,11 @@ mod lan;
 pub use lan::direct::Direct;
 mod one_drive;
 mod pairing;
-mod qr;
 mod remote_files;
 mod sftp;
 mod transport;
 mod wire;
 
-pub use qr::is_sync_qr;
 pub use remote_files::DownloadedRemoteFiles;
 
 use std::{
@@ -403,7 +401,17 @@ fn decode_code(code: &str) -> Result<[u8; 32], AppError> {
 }
 
 pub fn is_pairing_code(text: &str) -> bool {
+    // Retired encrypted profiles may still be present on users' clipboards.
     decode_code(text).is_ok()
+        || text
+            .trim()
+            .strip_prefix("uclip-sync-v1:")
+            .is_some_and(|value| {
+                (76..=2317).contains(&value.len())
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
 }
 
 fn valid_text(text: &str, limit: usize) -> bool {

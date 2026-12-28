@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { invokeWithPreview } from './aiStream';
 import { listen } from '@tauri-apps/api/event';
 import { getLocale } from '../i18n';
-import type { PluginInfo, PluginRunClip } from './plugins';
+import type { MenuPlugin, PluginInfo, PluginRunClip } from './plugins';
 
 export const TRANSLATE_PLUGIN_ID = 'app.uclip.translate';
 export type TranslateSelectionEvent = {
@@ -52,7 +52,7 @@ const tools = new Map<string, ReadonlySet<string>>([
   ['app.uclip.config', new Set(['json', 'yaml', 'toml'])],
 ]);
 
-export function isOfficialTranslationCatalogPlugin(plugin: PluginInfo) {
+export function isOfficialTranslationCatalogPlugin(plugin: MenuPlugin) {
   const { manifest } = plugin;
   return (
     manifest.id === TRANSLATE_PLUGIN_ID &&
@@ -65,7 +65,7 @@ export function isOfficialTranslationCatalogPlugin(plugin: PluginInfo) {
   );
 }
 
-export function isTranslationPlugin(plugin: PluginInfo) {
+export function isTranslationPlugin(plugin: MenuPlugin) {
   return plugin.installed && plugin.enabled && isOfficialTranslationCatalogPlugin(plugin);
 }
 
@@ -78,7 +78,7 @@ export function findTranslationPlugin(
   );
 }
 
-export function hasTransformChoice(plugin: PluginInfo, type: string) {
+export function hasTransformChoice(plugin: MenuPlugin, type: string) {
   if (type === 'text' && isTranslationPlugin(plugin)) return true;
   return (
     plugin.installed &&

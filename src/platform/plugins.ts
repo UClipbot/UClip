@@ -34,19 +34,22 @@ export type Manifest = {
   actions: PluginAction[];
 };
 
-export type PluginInfo = {
+export type MenuPlugin = {
   manifest: Manifest;
   digest: string;
+  bundled: boolean;
+  itemShortcut: KeyChord | null;
+  translationAvailable?: boolean;
   installed: boolean;
   enabled: boolean;
-  bundled: boolean;
+};
+
+export type PluginInfo = MenuPlugin & {
   update: Manifest | null;
   release?: string | null;
   offer?: { tag: string; manifest: Manifest; digest: string } | null;
-  itemShortcut: KeyChord | null;
   screenShortcut: string | null;
   screenAvailable: boolean;
-  translationAvailable?: boolean;
 };
 
 export type PluginChangeOperation =
@@ -174,12 +177,12 @@ export function isSafePngDataUrl(value: string): boolean {
   return payload.length > 0 && payload.length % 4 === 0 && BASE64_BODY_RE.test(payload);
 }
 
-export function primaryPluginAction(plugin: PluginInfo): PluginAction | undefined {
+export function primaryPluginAction(plugin: MenuPlugin): PluginAction | undefined {
   return plugin.manifest.actions[0];
 }
 
 export function pluginActionLabel(
-  plugin: PluginInfo,
+  plugin: MenuPlugin,
   action: PluginAction,
   locale: Locale,
 ): string {
@@ -368,11 +371,15 @@ export function validatePluginCopyPreview(
 
 export function enabledActionsForClip(plugin: PluginInfo, clip: Clip | undefined): PluginAction[] {
   if (!clip || clip.deleted || !clip.revision) return [];
-  if (clip.type !== 'text' && clip.type !== 'image') return [];
+  return actionsForType(plugin, clip.type);
+}
+
+function actionsForType(plugin: MenuPlugin, type: Clip['type']) {
+  if (type !== 'text' && type !== 'image') return [];
   if (!plugin.installed || !plugin.enabled) return [];
-  if (!clipMatchesInput(clip.type, plugin.manifest.input)) return [];
+  if (!clipMatchesInput(type, plugin.manifest.input)) return [];
   return plugin.manifest.actions.filter((action) =>
-    clipMatchesInput(clip.type, actionInputFor(plugin, action)),
+    clipMatchesInput(type, actionInputFor(plugin, action)),
   );
 }
 
@@ -387,9 +394,16 @@ export function enabledPluginActionsForClip(
   plugins: readonly PluginInfo[],
   clip: Clip | undefined,
 ): Array<{ plugin: PluginInfo; action: PluginAction; isPrimary: boolean }> {
+  return clip?.revision && !clip.deleted ? pluginActionsForType(plugins, clip.type) : [];
+}
+
+export function pluginActionsForType<T extends MenuPlugin>(
+  plugins: readonly T[],
+  type: Clip['type'],
+) {
   return plugins.flatMap((plugin) => {
     const primary = primaryPluginAction(plugin);
-    return enabledActionsForClip(plugin, clip).map((action) => ({
+    return actionsForType(plugin, type).map((action) => ({
       plugin,
       action,
       isPrimary: action === primary,

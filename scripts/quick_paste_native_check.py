@@ -120,8 +120,8 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
 
     def open_item_menu(selector):
         click_panel(selector, '3')
-        wait(lambda: execute('return !!document.querySelector(".action-menu [role=menuitem]")'),
-             'quick paste row context menu')
+        wait(lambda: execute('return !!document.querySelector(".action-menu [data-testid=edit-note]")'),
+             'record context menu')
         return execute('return [...document.querySelectorAll(".action-menu button")].map(b=>b.textContent.trim())')
 
     try:
@@ -246,6 +246,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         close_settings()
         switch_window('main')
         action('create_text', text='前文' * 180 + '🦀 Needle.42 结束')
+        page_ids = [action('create_text', text=f'page fixture {number:02d}') for number in range(62)]
         older_text = 'quick older 1'
         action('create_text', text=older_text)
         for number in range(2):
@@ -315,22 +316,55 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         xdo('key', 'ctrl+f')
         wait(lambda: execute('return document.activeElement?.matches("#quick-paste-search input")'),
              'automatic layout search focused')
-        wait(lambda: viewport(execute)[1] > full_height + 25, 'automatic height includes search')
-        wait(lambda: (box := execute(layout)) and box['overflow'] == 0,
-             'opening search keeps every row visible')
+        wait(lambda: (box := execute(layout)) and box['overflow'] > 0 and viewport(execute)[1] == full_height,
+             'empty search browses all history within the compact window')
+        assert execute('return document.querySelector(".quick-panel-list .quick-panel-text").textContent') == 'quick pinned'
         # A pending search briefly has no rows. It must not collapse the native window.
         execute('''window.quickHeights = [innerHeight];
             window.recordQuickHeight = () => window.quickHeights.push(innerHeight);
             window.addEventListener("resize", window.recordQuickHeight);''')
         xdo('type', 'quick sample 5')
         wait(lambda: execute('return document.querySelectorAll(".quick-panel-list [data-quick-slot]").length === 1')
-             and viewport(execute)[1] < full_height - 50 and execute(layout)['overflow'] == 0,
-             'single search result shrinks the window')
+             and viewport(execute)[1] == full_height and execute(layout)['overflow'] == 0,
+             'single search result keeps the window height')
         search_heights = execute('''window.removeEventListener("resize", window.recordQuickHeight);
             return [...window.quickHeights, innerHeight];''')
-        assert min(search_heights) >= search_heights[-1], search_heights
+        assert set(search_heights) == {full_height}, search_heights
         xdo('key', 'Escape')
         wait(lambda: viewport(execute)[1] == full_height, 'collapsed search restores compact height')
+        xdo('key', 'ctrl+f')
+        wait(lambda: execute('return document.activeElement?.matches("#quick-paste-search input")'), 'page search focused')
+        xdo('type', 'page fixture')
+        wait(lambda: execute('return document.querySelector(".quick-panel-list .quick-panel-text")?.textContent === "page fixture 61"'),
+             'filtered first page')
+        def scroll_page():
+            return execute("""const list = document.querySelector('.quick-panel-list');
+                list.scrollTop = list.scrollHeight;
+                return list.querySelector('[data-quick-slot="61"] ~ .quick-panel-card-main .quick-panel-text')?.textContent === 'page fixture 00';""")
+        # A write between pages must not splice the old snapshot into the new one.
+        action('update_clip_note', request={'id': page_ids[0], 'expectedRevision': '0', 'note': 'page note'})
+        scroll_page()
+        wait(lambda: execute('return !!document.querySelector(".quick-panel-status button")'),
+             'history changed while paging')
+        assert execute('return document.querySelector(".quick-panel-list").scrollTop > 0')
+        click_panel('.quick-panel-status button')
+        wait(lambda: execute("""const list = document.querySelector('.quick-panel-list');
+            return list.scrollTop === 0 && list.querySelector('.quick-panel-text')?.textContent === 'page fixture 61' &&
+                !document.querySelector('.quick-panel-status button');"""), 'refresh shows the new first page')
+        wait(scroll_page, 'last result beyond page one')
+        assert viewport(execute)[1] == full_height
+        labels = open_item_menu('.quick-panel-list button[data-quick-slot="61"]')
+        assert execute("""return !!document.querySelector('.action-menu [data-testid=edit-clip]') &&
+            !!document.querySelector('.action-menu [data-testid=move-to-collection]')"""), labels
+        click_panel('.action-menu [data-testid=edit-clip]')
+        main_focused()
+        wait(lambda: execute('return document.querySelector(".clip-editor .cm-content")?.textContent === "page fixture 00"'),
+             'menu edits exact off-page search result')
+        xdo('key','Escape')
+        wait(lambda: execute('return !document.querySelector(".clip-editor")'), 'closed search editor')
+        panel = popup('ctrl+alt+v', at_edge=False)
+        wait(lambda: viewport(execute)[1] == full_height, 'reopened recent list after search')
+        print('PASS fixed-height browse and full-history search, second-page menu and exact editor', flush=True)
         layout_database, = Path(directory, 'data').rglob('foundation.sqlite3')
         with sqlite3.connect(layout_database) as database:
             assert database.execute("SELECT width,height FROM auxiliary_window_sizes WHERE window='quick-paste'").fetchone() is None
@@ -340,7 +374,9 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         assert not denied['ok'], denied
         panel_size = drag_resize(execute, wait, xdo, panel, horizontal_only=True)
         xdo('key', 'ctrl+f')
-        wait(lambda: viewport(execute)[1] > panel_size[1] + 25, 'resized panel fits its search box')
+        wait(lambda: execute('return document.activeElement?.matches("#quick-paste-search input")'),
+             'resized panel search focused')
+        assert viewport(execute) == panel_size
         xdo('key', 'Escape')
         wait(lambda: viewport(execute) == panel_size, 'resized panel refits after closing search')
         xdo('key', 'Escape')
@@ -360,7 +396,9 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         assert not invoke_current('select_quick_paste', {'token': token, 'slot': 99})['ok']
         names = open_item_menu('.quick-panel-list li:nth-child(2) [data-quick-slot]')
         assert '粘贴' in names and not {'复制', '置顶', '移入回收站'}.intersection(names), names
-        click('.action-menu [data-testid=paste-quick-item]')
+        assert execute("""return ['edit-clip', 'edit-note', 'move-to-collection', 'copy-to-collection',
+            'quick-main-actions'].every(id => document.querySelector('.action-menu [data-testid="' + id + '"]'));"""), names
+        click_panel('.action-menu [data-testid=paste-quick-item]')
         def received():
             try:
                 return json.loads(receiver_path.read_text())
@@ -654,12 +692,17 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         previous_paste = received()
         names = open_item_menu('.quick-panel-card:has(img) [data-quick-slot]')
         assert '粘贴' in names and '贴图到桌面' in names and '复制' not in names, names
+        assert execute("""return !document.querySelector('.action-menu [data-testid=edit-clip]') &&
+            !document.querySelector('.action-menu [data-testid=translate-item]') &&
+            !!document.querySelector('.action-menu [data-testid=edit-note]')"""), names
         click_panel('.action-menu [data-testid=pin-image]')
         floating = wait(lambda: find_window('^UClip Pin$'), 'right click pinned the image')[0]
         wait(lambda: execute('return document.hasFocus() && document.activeElement.matches(".quick-panel-card:has(img) [data-quick-slot]:enabled")'),
              'menu pin restores focus to the image row')
         assert xdo('getactivewindow') == panel
         assert invoke_current('quick_paste_snapshot')['value']['token'] == token
+        slot = int(execute('return document.activeElement.dataset.quickSlot'))
+        assert invoke_current('quick_paste_menu', {'token': token, 'slot': slot})['ok']
         assert received() == previous_paste
         xdo('windowactivate', '--sync', target)
         wait(lambda: invoke_current('quick_paste_snapshot')['value'] is None, 'external focus closed the panel after pinning')

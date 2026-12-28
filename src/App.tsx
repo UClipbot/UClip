@@ -24,9 +24,13 @@ import { WindowResizeHandles } from './components/WindowResizeHandles';
 import { GlobalShortcutSettings } from './components/GlobalShortcutSettings';
 import {
   onQuickPasteEditRequested,
+  takePendingQuickPasteEdit,
+  onQuickPasteActionRequested,
+  type PendingQuickPasteAction,
+  type RecordAction,
   onQuickPasteUnavailable,
   quickPasteDigitSlot,
-  takePendingQuickPasteEdit,
+  takePendingQuickPasteAction,
 } from './platform/quickPaste';
 import type { ClipVersion, QuickPasteOpen } from './generated/contracts';
 import appIcon from '../assets/app-icon.svg';
@@ -60,7 +64,7 @@ import {
 } from './demo/clips';
 import { useClipQuery } from './demo/useClipQuery';
 import { AiHistoryHeader } from './components/AiHistoryResult';
-import { useHistory } from './platform/useHistory';
+import { historyClip, useHistory } from './platform/useHistory';
 import { useCollectionCounts } from './platform/useCollectionCounts';
 import { KeyboardSettings } from './components/KeyboardSettings';
 import { AboutSettings } from './components/AboutSettings';
@@ -89,6 +93,7 @@ import {
   PLUGIN_COPY_TOKEN_TTL_MS,
   actionInputFor,
   clipMatchesInput,
+  enabledPluginActionsForClip,
   enabledScreenPlugins,
   isDirectCopyPlugin,
   isPluginCopyReceipt,
@@ -146,7 +151,7 @@ import {
 import { useDesktop } from './platform/useDesktop';
 import { useQuickPastePreferences } from './platform/useQuickPastePreferences';
 import { RemoteFileButton } from './components/RemoteFileButton';
-import { useRemoteFileTransfer } from './platform/useRemoteFileTransfer';
+import { transferRemoteFile, useRemoteFileTransfer } from './platform/useRemoteFileTransfer';
 import { safeError } from './platform/client';
 import { useAppearance } from './platform/useAppearance';
 import {
@@ -253,6 +258,7 @@ export function App({
     id: string;
     focus: HTMLElement | null;
     focusPanel?: boolean;
+    quickClip?: Clip;
   } | null>(null);
   const [menu, setMenu] = useState<Menu | null>(null);
   const [modal, setModal] = useState<AppModal | null>(null);
@@ -515,7 +521,7 @@ export function App({
   const exclusionScope = aiSearch ? searchScope : localScope;
   const { excluded, mask, update: updateExclusions } = aiSearch ? aiExclusions : localExclusions;
   const requestedDetailId =
-    detailTabActive && (!appearance.native || view !== 'trash')
+    detailTabActive && (!appearance.native || view !== 'trash' || preview?.quickClip)
       ? (preview?.id ?? (selectedId || undefined))
       : undefined;
   const live = useHistory(
@@ -531,6 +537,7 @@ export function App({
     aiSearch,
     mask,
     aiSearch ? undefined : tools.options,
+    preview?.quickClip?.revision,
   );
   const metadata = useRowMetadata(live.visibleRows, rowPreferences.display);
   const wayland = os === 'linux' && appearance.snapshot?.platform.sessionHint === 'wayland';
@@ -905,7 +912,8 @@ export function App({
     }
   }
   const previewCandidate = detailTabActive
-    ? ((preview && result.items.find((clip) => clip.id === preview.id)) ?? selected)
+    ? ((preview && (preview.quickClip ?? result.items.find((clip) => clip.id === preview.id))) ??
+      selected)
     : undefined;
   const previewDeletedUnavailable = !!(
     appearance.native &&
@@ -997,7 +1005,11 @@ export function App({
   function undoExclusion() {
     changeResultExclusions({ type: 'undo' });
   }
-  const menuClip = menu?.clipId ? result.items.find((clip) => clip.id === menu.clipId) : undefined;
+  const menuClip = menu?.clipId
+    ? preview?.quickClip?.id === menu.clipId
+      ? preview.quickClip
+      : result.items.find((clip) => clip.id === menu.clipId)
+    : undefined;
   const menuAiAttachment =
     menuClip && aiSettings?.enabled && view !== 'trash' && !aiTrashActive && !menuClip.deleted
       ? evaluateAttachableClips(aiAttachmentTargets(menuClip), view, appearance.native)
@@ -1046,16 +1058,26 @@ export function App({
   function changeClip(id: string, update: Partial<Clip>) {
     setClips((current) => current.map((clip) => (clip.id === id ? { ...clip, ...update } : clip)));
   }
-  async function togglePin(clip: Clip) {
-    if (!ready || batchLock.current || live.mutating || clip.deleted) return;
+  // A Quick Paste preview can be outside the current history scope, so a list
+  // refresh alone cannot supply its new revision after a successful mutation.
+  function updateQuickPreview(clip: Clip, update: Partial<Clip>) {
+    setPreview((current) =>
+      current?.quickClip && current.id === clip.id && current.quickClip.revision === clip.revision
+        ? { ...current, quickClip: { ...current.quickClip, ...update } }
+        : current,
+    );
+  }
+  async function togglePin(clip: Clip, quick = false) {
+    if ((!quick && !ready) || batchLock.current || live.mutating || clip.deleted) return;
     if (appearance.native) {
       if (!clip.revision) return;
       try {
-        await live.changePin({
+        const changed = await live.changePin({
           id: clip.id,
           expectedRevision: clip.revision,
           pinned: !clip.pinned,
         });
+        updateQuickPreview(clip, changed);
         setToast({ message: clip.pinned ? t('unpinned') : t('pinned') });
       } catch (error) {
         setToast({ message: safeError(error).message });
@@ -1115,22 +1137,20 @@ export function App({
       undo: () => changeClip(clip.id, { deleted: !!clip.deleted }),
     });
   }
-  async function deleteNativeClip(clip: Clip) {
-    if (!canRemoveRow || !clip.revision) return;
+  async function deleteNativeClip(clip: Clip, quick = false) {
+    if (!clip.revision || (quick ? live.mutating : !canRemoveRow)) return;
     // Retire the previous undo while the next write owns the history lock.
     setToast((current) => (current?.undo ? null : current));
     const index =
       positions.get(clip.id) ?? selectionEntries.find((entry) => entry.clip.id === clip.id)?.index;
     prepareRemovalFocus(index === undefined ? [] : [index]);
     try {
-      const outcome = await live.changeRowDeletion(
-        {
-          id: clip.id,
-          expectedRevision: clip.revision,
-          deleted: !clip.deleted,
-        },
-        index,
-      );
+      const request = { id: clip.id, expectedRevision: clip.revision, deleted: !clip.deleted };
+      // Quick Paste can supply a versioned clip before the main list has a snapshot.
+      const outcome =
+        quick && !ready
+          ? { last: await live.changeDeletion(request), completed: 1, total: 1, failure: undefined }
+          : await live.changeRowDeletion(request, index);
       if (!outcome) return;
       const { last: deleted, completed, total, failure } = outcome;
       finishRemovalFocus(deleted?.id === clip.id);
@@ -1179,7 +1199,17 @@ export function App({
     { paste = false, fallbackToCopy = false, numberedShortcut = false } = {},
   ) {
     const inResults = positions.has(clip.id);
-    if (batchLock.current || !ready || (!inResults && !selectedIds.has(clip.id))) return;
+    const fromQuickPreview = preview?.quickClip?.id === clip.id;
+    if (
+      batchLock.current ||
+      !ready ||
+      (!fromQuickPreview && !inResults && !selectedIds.has(clip.id))
+    )
+      return;
+    if (fromQuickPreview && live.detailError) {
+      setToast({ message: live.detailError });
+      return;
+    }
     if (clip.deleted) {
       removeClip(clip);
       return;
@@ -1342,7 +1372,12 @@ export function App({
       setMenu(null);
       return;
     }
-    if (clip && !selectedClips.some((item) => item.id === clip.id)) selectClip(clip.id);
+    if (
+      clip &&
+      preview?.quickClip?.id !== clip.id &&
+      !selectedClips.some((item) => item.id === clip.id)
+    )
+      selectClip(clip.id);
     setMenu({ anchor, point, clipId: clip?.id, source: clip ? source : undefined });
   }
   function menuAction(action: () => void) {
@@ -1581,14 +1616,14 @@ export function App({
       update({ feedback: { kind: 'error', message: pluginErrorMessageKey(failure) } });
     }
   }
-  function runItemPlugin(clip: Clip, plugin: PluginInfo, action: PluginAction) {
+  function runItemPlugin(clip: Clip, plugin: PluginInfo, action: PluginAction, quick = false) {
+    // Quick Panel supplies its own versioned target, independent of the main selection.
     if (
-      !ready ||
+      (!quick && (!ready || selectedClips.length > 1)) ||
       live.mutating ||
       batchLock.current ||
       !clip.revision ||
-      clip.deleted ||
-      selectedClips.length > 1
+      clip.deleted
     )
       return;
     const target = { id: clip.id, expectedRevision: clip.revision };
@@ -1769,7 +1804,7 @@ export function App({
       !copying.current &&
       !pendingTargetRef.current &&
       selectedClips.length <= 1 &&
-      view !== 'trash' &&
+      (view !== 'trash' || preview?.quickClip?.id === clip?.id) &&
       clip &&
       !clip.deleted &&
       clip.type !== 'image' &&
@@ -1806,11 +1841,12 @@ export function App({
       return;
     }
     try {
-      await live.updateNote({
+      const changed = await live.updateNote({
         id: noteClip.id,
         expectedRevision: noteClip.revision!,
         note: nextNote,
       });
+      updateQuickPreview(noteClip, { revision: changed.revision, note: changed.note ?? undefined });
       closeModal();
       setToast({ message: t(nextNote ? 'note_saved' : 'note_cleared') });
     } catch (error) {
@@ -1888,9 +1924,10 @@ export function App({
       setCollectionError(safeError(error).message);
     }
   }
-  function openTransfer(clip: Clip, mode: TransferMode) {
+  function openTransfer(clip: Clip, mode: TransferMode, single = false) {
     if (batchLock.current || clip.deleted) return;
-    const clips = selectedClips.some((item) => item.id === clip.id) ? selectedClips : [clip];
+    const clips =
+      !single && selectedClips.some((item) => item.id === clip.id) ? selectedClips : [clip];
     setTransfer({ clips, mode, completed: 0 });
     setTransferTarget(
       live.collections.find(
@@ -2249,6 +2286,7 @@ export function App({
       });
     }
   });
+
   useEffect(() => {
     if (!appearance.native || settingsWindow) return;
     let disposed = false;
@@ -2278,6 +2316,121 @@ export function App({
     return () => {
       disposed = true;
       window.removeEventListener('focus', consumePendingEdit);
+      unlisten?.();
+    };
+  }, [appearance.native, settingsWindow]);
+
+  function runRecordAction(clip: Clip, action: RecordAction, quick = false) {
+    if (!clip.revision) return;
+    const version = { id: clip.id, expectedRevision: clip.revision };
+    const excerpt = clip.content || clip.title;
+    setMenu(null);
+    switch (action.kind) {
+      case 'preview':
+        if (quick) {
+          setDetailSearch(undefined);
+          setRightTab('detail');
+          setRightPanelOpen(true);
+          setPreview({ id: clip.id, focus: list.current, focusPanel: true, quickClip: clip });
+        } else openPreview(clip);
+        return;
+      case 'edit':
+        if (quick) {
+          setEditingClip(version);
+          openModal('edit');
+        } else openClipEditor(clip);
+        return;
+      case 'translate': {
+        const plugin = findTranslationPlugin(pluginsState.plugins);
+        if (!plugin) setToast({ message: t('plugin_error_changed') });
+        else showTransform({ kind: 'plugin', plugin, clip: version, excerpt });
+        return;
+      }
+      case 'note':
+        openNoteEditor(clip);
+        return;
+      case 'pin':
+        void togglePin(clip, quick);
+        return;
+      case 'delete':
+        void deleteNativeClip(clip, quick);
+        return;
+      case 'move':
+      case 'copyToCollection':
+        openTransfer(clip, action.kind === 'move' ? 'move' : 'copy', quick);
+        return;
+      case 'upload':
+      case 'download':
+        setRemoteFileBusy(true);
+        void transferRemoteFile(version, action.kind === 'upload', setToast).finally(() =>
+          setRemoteFileBusy(false),
+        );
+        return;
+      case 'plugin': {
+        const entry = enabledPluginActionsForClip(pluginsState.plugins, clip).find(
+          ({ plugin, action: command }) =>
+            plugin.manifest.id === action.plugin &&
+            plugin.digest === action.digest &&
+            command.id === action.action,
+        );
+        if (!entry) {
+          setToast({ message: t('plugin_error_changed') });
+        } else {
+          runItemPlugin(clip, entry.plugin, entry.action, quick);
+        }
+        return;
+      }
+    }
+  }
+
+  const handleQuickPasteAction = useEffectEvent(({ item, action }: PendingQuickPasteAction) => {
+    if (
+      modalRef.current ||
+      tools.panel ||
+      batchLock.current ||
+      live.mutating ||
+      remoteFileBusyRef.current ||
+      pluginCopyPreviewRef.current
+    ) {
+      setToast({ message: t('quick_paste_unavailable') });
+      return;
+    }
+    clearPendingTarget();
+    setPendingQuick(null);
+    clearSelection();
+    setPreview(null);
+    runRecordAction(historyClip(item), action, true);
+    modalFocus.current = list.current;
+  });
+  useEffect(() => {
+    if (!appearance.native || settingsWindow) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const consumePendingAction = () => {
+      void takePendingQuickPasteAction().then(
+        (pending) => {
+          if (disposed || !pending) return;
+          handleQuickPasteAction(pending);
+        },
+        () => {
+          if (!disposed) setToast({ message: t('quick_paste_unavailable') });
+        },
+      );
+    };
+    void onQuickPasteActionRequested(consumePendingAction).then(
+      (stop) => {
+        if (disposed) stop();
+        else {
+          unlisten = stop;
+          consumePendingAction();
+        }
+      },
+      () => consumePendingAction(),
+    );
+    window.addEventListener('focus', consumePendingAction);
+    return () => {
+      disposed = true;
+      window.removeEventListener('focus', consumePendingAction);
       unlisten?.();
     };
   }, [appearance.native, settingsWindow]);
@@ -2479,7 +2632,12 @@ export function App({
     return () => clearTimeout(timer);
   }, [toast]);
   useEffect(() => {
-    if (preview && !result.items.some((clip) => clip.id === preview.id) && !result.pending) {
+    if (
+      preview &&
+      !preview.quickClip &&
+      !result.items.some((clip) => clip.id === preview.id) &&
+      !result.pending
+    ) {
       setPreview(null);
     }
     if ((menu?.clipId && (!ready || !menuClip)) || (menu?.collectionId && !menuCollection))
@@ -4232,7 +4390,11 @@ export function App({
                   })
                 }
                 onPin={() => menuAction(() => void togglePin(menuClip))}
-                onDetail={() => menuAction(() => openPreview(menuClip))}
+                onDetail={() =>
+                  menuAction(() => {
+                    if (!preview?.quickClip || preview.id !== menuClip.id) openPreview(menuClip);
+                  })
+                }
                 onAi={showMenuAddToAi ? () => menuAction(addClipToAi) : undefined}
                 aiTitle={
                   menuAiAttachment && !menuAiAttachment.ok

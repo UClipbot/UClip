@@ -192,9 +192,10 @@ async fn host_follows_captures_through_quick_search_sync_and_pin_changes() {
     .await
     .unwrap();
     let hit = b
-        .search_quick_paste_slots("Desk-A".into(), true, 5, || true)
+        .search_quick_paste_page("Desk-A".into(), None, || true)
         .await
         .unwrap()
+        .slots
         .remove(0);
     assert_eq!(hit.id, id);
     assert!(hit.item.pinned);

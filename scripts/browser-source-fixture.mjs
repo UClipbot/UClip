@@ -1,7 +1,9 @@
 // A disposable, headed Google Chrome process that writes the actual X11 clipboard.
 import { createInterface } from 'node:readline';
 const { chromium } = await import(process.argv[2] || 'playwright');
-const browser = await chromium.launch({
+// Use a disposable regular profile. Chrome marks incognito copies as secret,
+// which the clipboard monitor must ignore even for this synthetic text.
+const browser = await chromium.launchPersistentContext('', {
   headless: false,
   executablePath: process.env.UCLIP_SOURCE_CHROME || '/usr/bin/google-chrome',
   args: ['--ozone-platform=x11'],

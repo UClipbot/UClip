@@ -39,6 +39,42 @@ import type {
 } from '../generated/contracts';
 import type { Clip, ClipType } from '../demo/clips';
 
+export function historyClip(item: HistoryPage['items'][number], trash = false): Clip {
+  return {
+    id: item.id,
+    revision: item.revision,
+    savedAt: item.capturedAt,
+    matchPreview: item.matchPreview ?? undefined,
+    matchRanges: item.matchRanges,
+    originalPosition: item.originalPosition ?? undefined,
+    native: true,
+    type: item.kind === 'files' ? 'file' : item.kind,
+    title: item.kind === 'files' ? item.preview : '',
+    content:
+      item.kind === 'image'
+        ? t('image_0_1', { 0: item.width ?? 0, 1: item.height ?? 0 })
+        : item.preview,
+    customTitle: item.customTitle ?? undefined,
+    tags: item.tags ?? undefined,
+    sourceHost: item.sourceHost ?? undefined,
+    sourceApp: item.manual ? undefined : (item.sourceApp ?? undefined),
+    source: item.manual ? t('manually_created') : (item.sourceApp ?? t('unknown_source')),
+    time: formatHistoryTime(Number(item.capturedAt)),
+    day: formatHistoryDate(Number(item.capturedAt)),
+    pinned: item.pinned,
+    deleted: trash,
+    collection: null,
+    collectionId: item.collectionId ?? undefined,
+    size:
+      item.kind === 'image'
+        ? `${item.width} × ${item.height}`
+        : item.kind === 'files'
+          ? t('0_items', { 0: item.fileCount })
+          : undefined,
+    note: item.note ?? undefined,
+  };
+}
+
 let historySequence = 0;
 
 export type { HistoryRange };
@@ -132,6 +168,7 @@ export function useHistory(
   aiSearch?: HistoryPage & { requestId: string },
   exclusions?: ResultMask,
   options?: SearchOptions,
+  previewRevision?: string,
 ) {
   const aiSearchId = aiSearch?.requestId;
   const filterScope = JSON.stringify([
@@ -154,7 +191,9 @@ export function useHistory(
   const [windowIdleTick, setWindowIdleTick] = useState(0);
   const [failure, setFailure] = useState<{ key: string; message: string }>();
   const [statusError, setStatusError] = useState('');
-  const { detail, detailError } = useClipDetail(native, previewId);
+  const { detail, detailError } = useClipDetail(native, previewId, {
+    expectedRevision: previewRevision,
+  });
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
   const [visibleImages, setVisibleImages] = useState<readonly string[]>([]);
   const [mutating, setMutating] = useState(false);
@@ -646,39 +685,7 @@ export function useHistory(
     (item: HistoryPage['items'][number]): Clip => {
       const cached = baseClipCache.current.get(item);
       if (cached && cached.locale === locale && cached.trash === trash) return cached.clip;
-      const clip: Clip = {
-        id: item.id,
-        revision: item.revision,
-        savedAt: item.capturedAt,
-        matchPreview: item.matchPreview ?? undefined,
-        matchRanges: item.matchRanges,
-        originalPosition: item.originalPosition ?? undefined,
-        native: true,
-        type: item.kind === 'files' ? 'file' : item.kind,
-        title: item.kind === 'files' ? item.preview : '',
-        content:
-          item.kind === 'image'
-            ? t('image_0_1', { 0: item.width ?? 0, 1: item.height ?? 0 })
-            : item.preview,
-        customTitle: item.customTitle ?? undefined,
-        tags: item.tags ?? undefined,
-        sourceHost: item.sourceHost ?? undefined,
-        sourceApp: item.manual ? undefined : (item.sourceApp ?? undefined),
-        source: item.manual ? t('manually_created') : (item.sourceApp ?? t('unknown_source')),
-        time: formatHistoryTime(Number(item.capturedAt)),
-        day: formatHistoryDate(Number(item.capturedAt)),
-        pinned: item.pinned,
-        deleted: trash,
-        collection: null,
-        collectionId: item.collectionId ?? undefined,
-        size:
-          item.kind === 'image'
-            ? `${item.width} × ${item.height}`
-            : item.kind === 'files'
-              ? t('0_items', { 0: item.fileCount })
-              : undefined,
-        note: item.note ?? undefined,
-      };
+      const clip = historyClip(item, trash);
       baseClipCache.current.set(item, { locale, trash, clip });
       return clip;
     },

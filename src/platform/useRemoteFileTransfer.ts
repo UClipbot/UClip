@@ -23,7 +23,7 @@ export type RemoteFilePanelState = Probe & {
   busy: boolean;
   pending: boolean;
   transfer: () => void;
-  requestDelete: () => void;
+  requestDelete?: () => void;
   recheck: () => void;
 };
 
@@ -237,39 +237,13 @@ export function useRemoteFileTransfer(
     setProbe((current) =>
       current?.key === key ? { ...current, actionError: undefined } : current,
     );
-    const args = { clip: { id, expectedRevision: revision } };
-    onToast({
-      message: t(upload ? 'uploading_to_server' : 'downloading_from_server'),
-      persistent: true,
-    });
     try {
-      if (upload) {
-        const result = await invoke<RemoteFileUploadResult>('upload_remote_file', args);
-        updateStatus(key, { role: 'source', uploaded: true });
-        onToast({
-          message:
-            result.state === 'already_uploaded'
-              ? t('remote_file_already_uploaded')
-              : t('remote_file_uploaded_0', { 0: formatRemoteFileBytes(result.totalBytes) }),
-        });
-      } else {
-        const result = await invoke<RemoteFileDownloadResult>('download_remote_file', args);
-        if (result.cancelled) {
-          onToast(null);
-          return;
-        }
-        const size = formatRemoteFileBytes(result.totalBytes);
-        onToast({
-          message:
-            result.fileCount > 1
-              ? t('remote_file_downloaded_files_0_1', { 0: result.fileCount, 1: size })
-              : t('remote_file_downloaded_0', { 0: size }),
-        });
+      const failure = await transferRemoteFile({ id, expectedRevision: revision }, upload, onToast);
+      if (!failure) {
+        if (upload) updateStatus(key, { role: 'source', uploaded: true });
+        return;
       }
-    } catch (error) {
-      const message = upload ? mapRemoteFileUploadError(error) : mapRemoteFileDownloadError(error);
-      onToast({ message: t(message) });
-      const { code } = safeError(error);
+      const { message, code } = failure;
       if (code === 'conflict' || code === 'restricted') {
         recheck();
       } else if (!upload && code === 'missing_file') {
@@ -308,4 +282,45 @@ export function useRemoteFileTransfer(
     },
     deleteConfirmation,
   };
+}
+
+export async function transferRemoteFile(
+  clip: ClipVersion,
+  upload: boolean,
+  onToast: (toast: Toast) => void,
+) {
+  const args = { clip };
+  onToast({
+    message: t(upload ? 'uploading_to_server' : 'downloading_from_server'),
+    persistent: true,
+  });
+  try {
+    if (upload) {
+      const result = await invoke<RemoteFileUploadResult>('upload_remote_file', args);
+
+      onToast({
+        message:
+          result.state === 'already_uploaded'
+            ? t('remote_file_already_uploaded')
+            : t('remote_file_uploaded_0', { 0: formatRemoteFileBytes(result.totalBytes) }),
+      });
+    } else {
+      const result = await invoke<RemoteFileDownloadResult>('download_remote_file', args);
+      if (result.cancelled) {
+        onToast(null);
+        return;
+      }
+      const size = formatRemoteFileBytes(result.totalBytes);
+      onToast({
+        message:
+          result.fileCount > 1
+            ? t('remote_file_downloaded_files_0_1', { 0: result.fileCount, 1: size })
+            : t('remote_file_downloaded_0', { 0: size }),
+      });
+    }
+  } catch (error) {
+    const message = upload ? mapRemoteFileUploadError(error) : mapRemoteFileDownloadError(error);
+    onToast({ message: t(message) });
+    return { message, code: safeError(error).code };
+  }
 }

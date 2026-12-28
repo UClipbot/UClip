@@ -23,7 +23,7 @@ pub struct DesktopState {
     #[cfg(target_os = "macos")]
     settings_closed: AtomicBool,
     #[cfg(target_os = "linux")]
-    portals: Mutex<std::collections::HashMap<Shortcut, crate::wayland_portal::Session>>,
+    pub portals: crate::wayland_portal::Registry,
     shortcut_recording: Mutex<Option<ShortcutRecording>>,
     ai_panel: Mutex<ai_panel::State>,
     pub protected: AtomicBool,
@@ -64,6 +64,15 @@ impl DesktopState {
         if let Ok(mut p) = self.preferences.lock() {
             *p = Some(value);
         }
+    }
+    pub fn assigned_shortcut(&self, value: &str) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if wayland() {
+            return self.portals.description(parse_shortcut(value).ok()?);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = value;
+        None
     }
     pub fn recoverable(&self) -> bool {
         // Linux tray construction does not prove there is a visible tray host.
@@ -247,16 +256,6 @@ pub(crate) fn bind_shortcut(
     }
     #[cfg(target_os = "linux")]
     if wayland() {
-        let state = app.state::<DesktopState>();
-        if state
-            .portals
-            .lock()
-            .map_err(|_| unavailable())?
-            .get(&shortcut)
-            .is_some_and(crate::wayland_portal::Session::alive)
-        {
-            return Err(AppError::new(ErrorCode::ShortcutConflict));
-        }
         let handle = app.clone();
         let owner = app.clone();
         let (id, label) = match &binding {
@@ -269,21 +268,28 @@ pub(crate) fn bind_shortcut(
             Binding::Item(id) => (format!("item_{id}"), "UClip · Paste item"),
             Binding::Plugin(id) => (format!("plugin_{id}"), "UClip · Screen"),
         };
-        let closed = move || {
+        let changed = move |available: bool| {
             let state = owner.state::<DesktopState>();
             if matches!(binding, Binding::Item(_)) {
-                crate::tools::lost(&owner, shortcut)
+                if !available {
+                    crate::tools::lost(&owner, shortcut);
+                }
             } else if let Binding::Plugin(ref id) = binding {
-                crate::plugins::shortcuts::lost(&owner, id, shortcut);
+                if !available {
+                    crate::plugins::shortcuts::lost(&owner, id, shortcut);
+                }
             } else if matches!(binding, Binding::Translation) {
-                crate::translation::lost(&owner, shortcut);
+                if !available {
+                    crate::translation::lost(&owner, shortcut);
+                }
             } else if matches!(binding, Binding::Quick) {
-                crate::quick_paste::binding_lost(&owner, shortcut);
+                crate::quick_paste::binding_changed(&owner, shortcut, available);
             } else if state
                 .preferences()
                 .and_then(|prefs| parse_shortcut(&prefs.shortcut).ok())
                 == Some(shortcut)
-                && state.shortcut_available.swap(false, Ordering::SeqCst)
+                && state.shortcut_available.swap(available, Ordering::SeqCst)
+                && !available
                 && owner
                     .get_webview_window("main")
                     .is_some_and(|w| !w.is_visible().unwrap_or(true))
@@ -292,12 +298,12 @@ pub(crate) fn bind_shortcut(
             }
             let _ = owner.emit("settings-changed", ());
         };
-        let session = crate::wayland_portal::bind(
+        return app.state::<DesktopState>().portals.bind(
             &app.config().identifier,
-            closed,
             shortcut,
-            id,
+            &id,
             label,
+            changed,
             move |pressed| {
                 handler(
                     &handle,
@@ -309,18 +315,7 @@ pub(crate) fn bind_shortcut(
                     },
                 );
             },
-        )?;
-        // The portal may wait for user consent. Recheck after that wait
-        // without holding the registry lock across the D-Bus request.
-        let mut portals = state.portals.lock().map_err(|_| unavailable())?;
-        if portals
-            .get(&shortcut)
-            .is_some_and(crate::wayland_portal::Session::alive)
-        {
-            return Err(AppError::new(ErrorCode::ShortcutConflict));
-        }
-        portals.insert(shortcut, session);
-        return Ok(());
+        );
     }
     #[cfg(not(target_os = "linux"))]
     if let Binding::Plugin(id) | Binding::Item(id) = binding {
@@ -340,13 +335,7 @@ pub fn unbind_shortcut(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(),
     #[cfg(target_os = "linux")]
     if wayland() {
         let state = app.state::<DesktopState>();
-        let old = state
-            .portals
-            .lock()
-            .map_err(|_| unavailable())?
-            .remove(&shortcut);
-        drop(old);
-        return Ok(());
+        return state.portals.unbind(&app.config().identifier, shortcut);
     }
     app.global_shortcut()
         .unregister(shortcut)

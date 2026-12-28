@@ -67,6 +67,7 @@ def run(invoke, wait_for, env, directory, fixture, cli):
             set_data(mime, data)
             entry = wait_for(lambda: (page := query())['total'] == n and page['items'][0], kind, 5)
             assert entry['kind'] == kind, entry['kind']
+            assert entry['sourceApp'] == Path(fixture).name, entry['sourceApp']
             result = action('copy_clip', id=entry['id'], paste=False)
             assert result['copied'] and not result['pasteRequested'], result
             revision = query()['revision']

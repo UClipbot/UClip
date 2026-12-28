@@ -539,20 +539,6 @@
   }
 }
 
-.sync-join-qr-row {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-top: 9px;
-  border-top: 1px solid var(--border-subtle);
-  min-width: 0;
-}
-
-.sync-settings .sync-join-qr-row .sync-qr,
-.sync-settings .sync-device-actions .sync-qr {
-  margin-top: 0;
-}
-
 /* Confirmation & Switch Group Review */
 .sync-confirm-box {
   display: flex;
@@ -745,11 +731,6 @@
   min-width: 0;
 }
 
-.sync-device-actions .sync-qr:has(.settings-card) {
-  flex: 1 0 100%;
-  width: 100%;
-}
-
 .sync-code-reveal {
   display: flex;
   flex-direction: column;
@@ -814,4 +795,44 @@
 
 .sync-settings [hidden] {
   display: none;
+}
+
+.sync-device-details {
+  display: grid;
+  grid-template-columns: minmax(180px, 270px) minmax(185px, 1fr);
+  align-items: center;
+  gap: 16px;
+}
+.sync-device-details img {
+  width: min(100%, 290px);
+  justify-self: center;
+  image-rendering: pixelated;
+}
+.sync-device-info {
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.sync-device-info bdi {
+  font-size: 12px;
+  font-family: ui-monospace, monospace;
+}
+.sync-device-info select {
+  margin-inline-start: 8px;
+  max-width: 100%;
+}
+@container (max-width: 465px) {
+  .sync-device-details {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.sync-camera {
+  align-self: center;
+  width: min(100%, 400px);
+  max-height: 300px;
+  object-fit: contain;
+  border-radius: 10px;
+  background: var(--subtle);
 }

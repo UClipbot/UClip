@@ -269,6 +269,18 @@ pub(crate) struct PluginInfo {
     translation_available: bool,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MenuPlugin {
+    manifest: Manifest,
+    digest: String,
+    bundled: bool,
+    item_shortcut: Option<KeyChord>,
+    installed: bool,
+    enabled: bool,
+    translation_available: bool,
+}
+
 impl PluginInfo {
     fn from_package(package: &Package, bundled: bool) -> Self {
         Self::available(package.manifest.clone(), package.digest(), bundled)
@@ -436,6 +448,27 @@ impl Registry {
             pending: None,
             market: None,
         })
+    }
+
+    pub(super) fn menu_plugins(&self) -> Vec<MenuPlugin> {
+        let active_translation = self.active_translation_digest();
+        self.installed
+            .values()
+            .filter(|entry| entry.enabled)
+            .map(|entry| {
+                let digest = entry.package.digest();
+                MenuPlugin {
+                    manifest: entry.package.manifest.clone(),
+                    translation_available: entry.package.manifest.id == TRANSLATE_PLUGIN_ID
+                        && active_translation.as_deref() == Some(digest.as_str()),
+                    digest,
+                    bundled: entry.bundled,
+                    item_shortcut: entry.item_shortcut.clone(),
+                    installed: true,
+                    enabled: entry.enabled,
+                }
+            })
+            .collect()
     }
 
     pub fn list(&self) -> Vec<PluginInfo> {

@@ -232,10 +232,7 @@ pub(super) fn commit(app: &AppHandle, host: &Host, id: &str, next: Registry) -> 
 }
 
 pub(crate) async fn restore(app: &AppHandle) {
-    let desktop = app.state::<desktop::DesktopState>();
-    let Ok(_guard) = crate::commands::DesktopMutation::reserve(&desktop.updating) else {
-        return;
-    };
+    // Startup holds DesktopMutation across the entire shortcut restore.
     let state = app.state::<AppState>();
     let Ok(core) = &state.core else {
         return;

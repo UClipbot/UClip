@@ -20,6 +20,9 @@
     "allow-change-quick-paste-pin",
     "allow-trash-quick-paste-item",
     "allow-edit-quick-paste",
+    "allow-quick-paste-menu",
+    "allow-quick-paste-file-status",
+    "allow-open-quick-paste-item",
     "allow-expand-quick-paste",
     "allow-fit-quick-paste",
     "allow-cancel-quick-paste"

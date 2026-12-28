@@ -318,8 +318,14 @@ fn block<T>(future: impl std::future::Future<Output = T>) -> T {
 }
 
 fn pairing_code(payload: &ClipPayload, sync: Option<&crate::sync::SyncService>) -> bool {
-    matches!(payload, ClipPayload::Text(text) if crate::sync::is_pairing_code(text)
-        || sync.is_some_and(|service| service.is_local_pairing_pin(text)))
+    matches!(payload, ClipPayload::Text(text) if is_sync_credential(text, sync))
+}
+
+pub(crate) fn is_sync_credential(text: &str, sync: Option<&crate::sync::SyncService>) -> bool {
+    let text = text.trim();
+    crate::sync::is_pairing_code(text)
+        || crate::mobile_sync::is_invitation(text)
+        || sync.is_some_and(|service| service.is_local_pairing_pin(text))
 }
 
 impl ClipboardService {

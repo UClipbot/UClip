@@ -15,7 +15,7 @@ import { formatTimestamp, getLocale, t } from '../i18n';
 import { safeError } from '../platform/client';
 import { useDavCertificate } from '../platform/davCertificate';
 import { DavCertificateField } from './DavCertificateField';
-import { SyncConfigQr } from './SyncConfigQr';
+import { DeviceSync } from './DeviceSync';
 import './syncSettings.css';
 
 type RemoteKind = 'off' | SyncRemoteInput['kind'];
@@ -269,10 +269,7 @@ function SyncSettingsForm({
 }) {
   const [code, setCode] = useState('');
   const [visibleCode, setVisibleCode] = useState('');
-  const [pendingJoin, setPendingJoin] = useState<
-    (SyncJoinPreview & { qrLanEnabled?: boolean }) | null
-  >(null);
-  const [qrRevision, setQrRevision] = useState(0);
+  const [pendingJoin, setPendingJoin] = useState<SyncJoinPreview | null>(null);
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [error, setError] = useState('');
   const [historyOverLimit, setHistoryOverLimit] = useState<'create' | 'join' | null>(null);
@@ -367,9 +364,7 @@ function SyncSettingsForm({
         } else if (joining && reason.code === 'sync_authentication') {
           setPendingJoin(null);
           setConfirmReplace(false);
-          setError(
-            pendingJoin?.qrLanEnabled !== undefined ? 'sync_qr_expired' : 'sync_preview_expired',
-          );
+          setError('sync_preview_expired');
         } else {
           setError(reason.message);
         }
@@ -395,8 +390,6 @@ function SyncSettingsForm({
         setCode('');
         setHistoryOverLimit(null);
       }
-      if (joined || request.action === 'remote' || request.action === 'lan')
-        setQrRevision((value) => value + 1);
       if (joined || request.action === 'remote') {
         setStorageEditorOpen(false);
         setPartialDetailsOpen(false);
@@ -618,14 +611,12 @@ function SyncSettingsForm({
   const pendingGroupId = pendingJoin?.groupId;
   const hasLocalRemote = isSwitchingGroup && !!remote;
 
-  const renderPreviewDetails = (preview: SyncJoinPreview & { qrLanEnabled?: boolean }) => {
+  const renderPreviewDetails = (preview: SyncJoinPreview) => {
     const target = preview.remote;
     const storageLine = target
       ? hasLocalRemote
         ? t('sync_switch_storage_kept_0', { 0: describeRemoteTarget(target) })
-        : preview.qrLanEnabled !== undefined
-          ? t('sync_qr_storage_0', { 0: describeRemoteTarget(target) })
-          : t('sync_join_storage_copy_0', { 0: describeRemoteTarget(target) })
+        : t('sync_join_storage_copy_0', { 0: describeRemoteTarget(target) })
       : t('sync_active_storage_none');
     const hasExtraFields =
       target?.kind === 'sftp' ||
@@ -633,25 +624,14 @@ function SyncSettingsForm({
 
     return (
       <div className="sync-preview-details" role="status">
-        {preview.qrLanEnabled !== undefined ? (
-          <p>{t('sync_qr_review')}</p>
-        ) : (
-          !isSwitchingGroup && (
-            <p>
-              {target
-                ? t('sync_pairing_verified_storage_0', { 0: providerName(target.kind) })
-                : t(preview.verifiedOnLan ? 'sync_pairing_verified' : 'sync_group_key_ready')}
-            </p>
-          )
-        )}
-        {preview.qrLanEnabled !== undefined && (
-          <p className="settings-feedback">
-            {t(preview.qrLanEnabled ? 'sync_qr_lan_on' : 'sync_lan_off')}
+        {!isSwitchingGroup && (
+          <p>
+            {target
+              ? t('sync_pairing_verified_storage_0', { 0: providerName(target.kind) })
+              : t(preview.verifiedOnLan ? 'sync_pairing_verified' : 'sync_group_key_ready')}
           </p>
         )}
-        {(target || preview.qrLanEnabled !== undefined || isSwitchingGroup) && (
-          <p className="settings-feedback">{storageLine}</p>
-        )}
+        {(target || isSwitchingGroup) && <p className="settings-feedback">{storageLine}</p>}
         {hasExtraFields && target && (
           <dl className="sync-preview-kv">
             {target.kind === 'sftp' && (
@@ -729,7 +709,6 @@ function SyncSettingsForm({
           <ul className="sync-methods-list" aria-label={t('sync_join_methods_label')}>
             <li>{t('sync_join_method_lan')}</li>
             <li>{t('sync_join_method_key')}</li>
-            <li>{t('sync_join_method_qr')}</li>
           </ul>
           <form
             className="new-form sync-form"
@@ -758,21 +737,6 @@ function SyncSettingsForm({
               </button>
             </div>
           </form>
-          {native && (
-            <div className="sync-join-qr-row">
-              <SyncConfigQr
-                busy={busy}
-                run={run}
-                onPreview={(preview, qrLanEnabled) => {
-                  setPendingJoin({ ...preview, qrLanEnabled });
-                  setConfirmReplace(false);
-                  setHistoryOverLimit(null);
-                  setCode('');
-                  setError('');
-                }}
-              />
-            </div>
-          )}
         </>
       ) : (
         <div
@@ -940,6 +904,8 @@ function SyncSettingsForm({
           {t('sync_history_backup_saved_0', { 0: status.historyBackupFolder })}
         </p>
       )}
+
+      {native && !joinPanelOpen && <DeviceSync busy={busy} />}
 
       {status && !status.paired && (
         <>
@@ -1539,7 +1505,6 @@ function SyncSettingsForm({
               >
                 {t(status.pairingActive ? 'sync_hide_code' : 'sync_show_code')}
               </button>
-              {native && <SyncConfigQr key={qrRevision} busy={busy} run={run} />}
             </div>
             {pairingError && (
               <p className="sync-banner sync-banner--error" role="alert">

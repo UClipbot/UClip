@@ -36,6 +36,34 @@ struct Geometry {
     persisted: Option<AuxiliaryWindowSize>,
     #[cfg(target_os = "linux")]
     drag_request: Option<(AuxiliaryWindowSize, std::time::Instant)>,
+    #[cfg(target_os = "linux")]
+    panel_width: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+impl Geometry {
+    fn track_wayland_resize(
+        &mut self,
+        kind: AuxiliaryWindow,
+        size: AuxiliaryWindowSize,
+        work_width: Option<u32>,
+    ) -> bool {
+        if kind == AuxiliaryWindow::QuickPaste {
+            // Native edge drags bypass the GTK corner grip. After placement, the
+            // panel only adjusts its height, so compare actual logical widths.
+            let Some(previous) = self.panel_width.replace(size.width) else {
+                return false;
+            };
+            // Wayland may only reveal the actual output after mapping the panel.
+            let constrained = previous > size.width && work_width == Some(size.width);
+            return previous != size.width && !constrained;
+        }
+        self.drag_request
+            .take_if(|(expected, requested)| {
+                *expected == size && requested.elapsed() < Duration::from_secs(1)
+            })
+            .is_some()
+    }
 }
 
 impl SizeState {
@@ -100,6 +128,13 @@ impl SizeState {
                 width: preferred.width.max(minimum.width),
                 height: preferred.height.max(minimum.height),
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn place_panel(&self, width: u32) {
+        if let Ok(mut geometry) = self.quick.geometry.lock() {
+            geometry.panel_width = Some(width);
         }
     }
 
@@ -226,25 +261,33 @@ fn track_resize(window: &Window, event: &WindowEvent, kind: AuxiliaryWindow) {
         let Ok(native) = window.gtk_window() else {
             return;
         };
+        let work_width = if kind == AuxiliaryWindow::QuickPaste {
+            let Some(surface) = native.window() else {
+                return;
+            };
+            if surface.state().contains(gtk::gdk::WindowState::TILED) {
+                return;
+            }
+            let display = surface.display();
+            display
+                .monitor_at_window(&surface)
+                .or_else(|| display.monitor(0))
+                .map(|monitor| monitor.workarea().width() as u32)
+        } else {
+            None
+        };
         let (width, height) = native.size();
         let size = AuxiliaryWindowSize {
             width: width as u32,
             height: height as u32,
         };
         let sizes = window.state::<SizeState>();
-        let acknowledged = sizes
+        let changed = sizes
             .tracked(kind)
             .geometry
             .lock()
-            .is_ok_and(|mut geometry| {
-                geometry
-                    .drag_request
-                    .take_if(|(expected, requested)| {
-                        *expected == size && requested.elapsed() < Duration::from_secs(1)
-                    })
-                    .is_some()
-            });
-        if !acknowledged {
+            .is_ok_and(|mut geometry| geometry.track_wayland_resize(kind, size, work_width));
+        if !changed {
             return;
         }
         size
@@ -390,6 +433,10 @@ pub fn attach_resize_tracking(
                     let maximum = AuxiliaryWindow::MAXIMUM_DIMENSION as i32;
                     let width =
                         (width + (x - start_x).round() as i32).clamp(minimum.width as i32, maximum);
+                    if kind == AuxiliaryWindow::QuickPaste {
+                        window.resize(width, window.size().1);
+                        return Propagation::Stop;
+                    }
                     let height = (height + (y - start_y).round() as i32)
                         .clamp(minimum.height as i32, maximum);
                     expect_gtk_size(
@@ -696,6 +743,63 @@ async fn resize_auxiliary(window: Window, _direction: ResizeDirection) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_panel_tracks_native_width_changes_across_presentations() {
+        let sizes = SizeState::default();
+        let panel = AuxiliaryWindow::QuickPaste;
+        let resize = |width, height| {
+            let size = AuxiliaryWindowSize { width, height };
+            let mut geometry = sizes.quick.geometry.lock().unwrap();
+            if !geometry.track_wayland_resize(panel, size, None) {
+                return false;
+            }
+            geometry.preferred = Some(normalized(panel, size));
+            true
+        };
+
+        let initial = sizes.fit(panel, None).width;
+        sizes.place_panel(initial);
+        assert!(!resize(initial, 204));
+        assert!(sizes.quick.geometry.lock().unwrap().preferred.is_none());
+        assert!(resize(687, 204));
+        assert!(!resize(687, 251));
+        assert_eq!(sizes.fit(panel, None).width, 687);
+
+        // A smaller display temporarily limits the opening width.
+        sizes.place_panel(510);
+        assert!(!resize(510, 185));
+        assert_eq!(sizes.fit(panel, None).width, 687);
+        sizes.place_panel(687);
+        // A compositor can also impose its own limit after the panel is shown.
+        assert!(!sizes.quick.geometry.lock().unwrap().track_wayland_resize(
+            panel,
+            AuxiliaryWindowSize {
+                width: 640,
+                height: 185,
+            },
+            Some(640),
+        ));
+        assert!(!resize(640, 204));
+        sizes.cancel_resize(panel);
+        assert!(resize(519, 185));
+        assert!(resize(initial, 185));
+        assert_eq!(sizes.fit(panel, None), panel.default_size());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_settings_still_requires_a_matching_grip_request() {
+        let mut geometry = Geometry::default();
+        let kind = AuxiliaryWindow::Settings;
+        let size = kind.default_size();
+        assert!(!geometry.track_wayland_resize(kind, size, None));
+        geometry.drag_request = Some((size, std::time::Instant::now()));
+        assert!(!geometry.track_wayland_resize(kind, kind.minimum_size(), None));
+        assert!(geometry.track_wayland_resize(kind, size, None));
+        assert!(!geometry.track_wayland_resize(kind, size, None));
+    }
 
     #[test]
     fn quick_paste_keeps_width_but_never_a_height() {

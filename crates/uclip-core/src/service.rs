@@ -701,24 +701,24 @@ impl CoreService {
         self.read_only(move |conn| Storage::quick_paste_slots_on(conn, include_pinned, limit))
             .await
     }
-    pub async fn search_quick_paste_slots(
+    pub async fn search_quick_paste_page(
         &self,
         query: String,
-        include_pinned: bool,
-        limit: u32,
+        cursor: Option<crate::QuickPasteCursor>,
         is_current: impl Fn() -> bool + Send + 'static,
-    ) -> Result<Vec<crate::QuickPasteSlot>, AppError> {
+    ) -> Result<crate::QuickPastePage, AppError> {
         self.read_only(move |conn| {
             let matcher = crate::history::pattern(&query, true)?;
-            Storage::query_quick_paste_slots(
-                conn,
-                include_pinned,
-                limit,
-                Some(&matcher),
-                is_current,
-            )
+            Storage::query_quick_paste_slots(conn, true, 50, Some(&matcher), cursor, is_current)
         })
         .await
+    }
+    pub async fn quick_paste_item(
+        &self,
+        clip: crate::ClipVersion,
+    ) -> Result<crate::HistoryItem, AppError> {
+        self.read_only(move |conn| Storage::quick_paste_item_on(conn, clip))
+            .await
     }
     pub async fn read_quick_paste_slot(
         &self,

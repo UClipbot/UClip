@@ -6,6 +6,7 @@
 //! hands the results back through `mpsc`. No user content is logged.
 
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
@@ -52,7 +53,7 @@ fn handle_path(kind: &str, sender: &str, token: &str) -> String {
 }
 
 /// Portal session. Dropping it unsubscribes and closes the portal session.
-pub struct Session {
+struct Session {
     conn: gio::DBusConnection,
     handle: String,
     alive: Arc<AtomicBool>,
@@ -99,7 +100,7 @@ impl Session {
     }
 
     /// Whether the portal session is still open.
-    pub fn alive(&self) -> bool {
+    fn alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
     }
 }
@@ -128,41 +129,259 @@ impl Drop for Session {
     }
 }
 
-/// Registers one named global shortcut through the portal.
-/// `callback(true)` fires on press and `callback(false)` on release.
-pub fn bind(
-    app_id: &str,
-    closed: impl Fn() + Send + Sync + 'static,
-    shortcut: Shortcut,
+#[derive(Clone)]
+struct Action {
+    name: String,
     id: String,
-    description: &str,
-    callback: impl Fn(bool) + Send + Sync + 'static,
-) -> Result<Session, AppError> {
-    let trigger = trigger(shortcut.mods, shortcut.key)?;
+    key: Shortcut,
+    description: &'static str,
+    trigger: String,
+    changed: Arc<dyn Fn(bool) + Send + Sync>,
+    callback: Arc<dyn Fn(bool) + Send + Sync>,
+}
+
+impl Action {
+    fn variant(&self) -> glib::Variant {
+        tuple([
+            self.id.to_variant(),
+            dict(&[
+                ("description", self.description.to_variant()),
+                ("preferred_trigger", self.trigger.to_variant()),
+            ]),
+        ])
+    }
+}
+
+// A portal binding describes the whole application. KDE removes actions
+// omitted from a request and restores a previous key when an ID is reused.
+// Keep IDs stable across launches, but request a new action on a rebind.
+fn action_id(name: &str, trigger: &str) -> String {
+    format!("{name}__{}", trigger.replace('+', "_"))
+}
+
+// Retain an already authorized legacy ID if it still represents the requested
+// combination. Requesting the same key under a second ID conflicts with itself
+// on KDE. trigger_description is localized: never infer a mismatch from a
+// description that is not a parseable accelerator.
+fn restore_ids(actions: &mut [Action], listed: &[(String, String)]) {
+    for action in actions {
+        if listed.iter().any(|(id, _)| id == &action.id) {
+            continue;
+        }
+        if let Some((id, description)) = listed.iter().find(|(id, _)| id == &action.name) {
+            let current = description.parse::<Shortcut>().ok();
+            if current.is_none_or(|key| key == action.key) {
+                action.id.clone_from(id);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    Startup,
+    Add(Shortcut),
+    Remove,
+    Recover,
+}
+
+#[derive(Default)]
+struct Bindings {
+    collecting: bool,
+    actions: Vec<Action>,
+    session: Option<Session>,
+}
+
+#[derive(Default)]
+struct Assigned {
+    handle: String,
+    keys: HashMap<Shortcut, String>,
+}
+
+fn assignments(actions: &[Action], reply: &[(String, String)]) -> HashMap<Shortcut, String> {
+    actions
+        .iter()
+        .filter_map(|action| {
+            let (_, description) = reply
+                .iter()
+                .find(|(id, desc)| id == &action.id && !desc.trim().is_empty())?;
+            Some((action.key, description.clone()))
+        })
+        .collect()
+}
+
+/// Only workers hold `bindings` across IPC. The GTK signal handlers and
+/// synchronous settings reads must never wait for the authorization dialog.
+#[derive(Default)]
+pub struct Registry {
+    bindings: Mutex<Bindings>,
+    assigned: Arc<Mutex<Assigned>>,
+}
+
+impl Registry {
+    pub fn description(&self, shortcut: Shortcut) -> Option<String> {
+        self.assigned.lock().ok()?.keys.get(&shortcut).cloned()
+    }
+
+    pub fn begin_restore(&self) {
+        if let Ok(mut state) = self.bindings.lock() {
+            state.collecting = true;
+        }
+    }
+
+    pub fn finish_restore(&self, app_id: &str) {
+        let Ok(mut state) = self.bindings.lock() else {
+            return;
+        };
+        state.collecting = false;
+        let actions = std::mem::take(&mut state.actions);
+        let _ = self.apply(app_id, &mut state, actions, Change::Startup);
+    }
+
+    pub fn bind(
+        &self,
+        app_id: &str,
+        key: Shortcut,
+        name: &str,
+        description: &'static str,
+        changed: impl Fn(bool) + Send + Sync + 'static,
+        callback: impl Fn(bool) + Send + Sync + 'static,
+    ) -> Result<(), AppError> {
+        let trigger = trigger(key.mods, key.key)?;
+        let action = Action {
+            name: name.to_owned(),
+            id: action_id(name, &trigger),
+            key,
+            trigger,
+            description,
+            changed: Arc::new(changed),
+            callback: Arc::new(callback),
+        };
+        let mut state = self.bindings.lock().map_err(restricted)?;
+        if state.collecting {
+            state.actions.push(action);
+            return Ok(());
+        }
+        // Callers commit preferences only after a successful registration.
+        // Keep the old key until unbind so denial or a failed write can roll back.
+        let mut actions = state.actions.clone();
+        {
+            let assigned = self.assigned.lock().map_err(restricted)?;
+            actions.retain(|a| a.key != key && assigned.keys.contains_key(&a.key));
+        }
+        actions.push(action);
+        self.apply(app_id, &mut state, actions, Change::Add(key))
+    }
+
+    pub fn unbind(&self, app_id: &str, key: Shortcut) -> Result<(), AppError> {
+        let mut state = self.bindings.lock().map_err(restricted)?;
+        let Some(index) = state.actions.iter().position(|a| a.key == key) else {
+            return Ok(());
+        };
+        state.actions.remove(index);
+        let actions = state.actions.clone();
+        self.apply(app_id, &mut state, actions, Change::Remove)
+    }
+
+    fn apply(
+        &self,
+        app_id: &str,
+        state: &mut Bindings,
+        mut actions: Vec<Action>,
+        change: Change,
+    ) -> Result<(), AppError> {
+        // KDE uses shared application actions across sessions. Closing an
+        // overlapping old session unregisters the replacement session's keys.
+        *self.assigned.lock().map_err(restricted)? = Assigned::default();
+        state.session = None;
+        if actions.is_empty() {
+            state.actions.clear();
+            return Ok(());
+        }
+        let result = self.register(app_id, state, &mut actions, change);
+        if let Err(error) = result {
+            // On failure restore the previous set (or the remaining actions
+            // after removal). Only retry actions the portal already knows.
+            let mut previous = std::mem::take(&mut state.actions);
+            if !previous.is_empty()
+                && self
+                    .register(app_id, state, &mut previous, Change::Recover)
+                    .is_ok()
+            {
+                return if matches!(change, Change::Remove) {
+                    Ok(())
+                } else {
+                    Err(error)
+                };
+            }
+            for action in actions.iter().chain(
+                previous
+                    .iter()
+                    .filter(|old| !actions.iter().any(|a| a.id == old.id)),
+            ) {
+                (action.changed)(false);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn register(
+        &self,
+        app_id: &str,
+        state: &mut Bindings,
+        actions: &mut [Action],
+        change: Change,
+    ) -> Result<(), AppError> {
+        let (session, reply) = bind_group(app_id, actions, change, self.assigned.clone())?;
+        let keys = assignments(actions, &reply.shortcuts);
+        {
+            let mut assigned = self.assigned.lock().map_err(restricted)?;
+            if !session.alive() || matches!(change, Change::Add(key) if !keys.contains_key(&key)) {
+                return Err(restricted(()));
+            }
+            *assigned = Assigned {
+                handle: session.handle.clone(),
+                keys,
+            };
+        }
+        state.actions = actions.to_vec();
+        state.session = Some(session);
+        for action in actions {
+            (action.changed)(self.description(action.key).is_some());
+        }
+        Ok(())
+    }
+}
+
+fn bind_group(
+    app_id: &str,
+    actions: &mut [Action],
+    change: Change,
+    assigned: Arc<Mutex<Assigned>>,
+) -> Result<(Session, Reply), AppError> {
     let conn = connect(app_id)?;
     let session = Session::open(conn.clone(), &token("shortcuts"))?;
-
+    let active = assigned.clone();
+    let listeners = actions.to_vec();
+    let handle = session.handle.clone();
     let alive = session.alive.clone();
     let lost = Arc::new(move || {
-        if alive.swap(false, Ordering::SeqCst) {
-            closed();
+        if !alive.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let Ok(mut state) = active.lock() else { return };
+        if state.handle != handle {
+            return;
+        }
+        *state = Assigned::default();
+        drop(state);
+        for action in listeners.iter() {
+            (action.changed)(false);
         }
     });
     let notify = lost.clone();
     session.subscribe(SESSION, "Closed", &session.handle, move |_| notify());
-    let handle = session.handle.clone();
-    let notify = lost.clone();
-    let watched_id = id.clone();
-    session.subscribe(SHORTCUTS, "ShortcutsChanged", PORTAL_PATH, move |params| {
-        if params.n_children() == 2
-            && params.child_value(0).str() == Some(&handle)
-            && !parse_shortcuts(&params.child_value(1))
-                .iter()
-                .any(|(key, desc)| key == &watched_id && !desc.is_empty())
-        {
-            notify();
-        }
-    });
     let watcher = conn.signal_subscribe(
         Some("org.freedesktop.DBus"),
         Some("org.freedesktop.DBus"),
@@ -177,52 +396,74 @@ pub fn bind(
         },
     );
     session.subs.lock().map_err(restricted)?.push(watcher);
-    let callback = Arc::new(callback);
-    for (member, pressed) in [("Activated", true), ("Deactivated", false)] {
-        let (handle, callback) = (session.handle.clone(), callback.clone());
-        let active = session.alive.clone();
-        let id = id.clone();
-        session.subscribe(SHORTCUTS, member, PORTAL_PATH, move |params| {
-            if active.load(Ordering::SeqCst)
-                && params.n_children() >= 2
-                && params.child_value(0).str() == Some(handle.as_str())
-                && params.child_value(1).str() == Some(id.as_str())
+    create_session(&conn, &session, SHORTCUTS, &session_options(&session))?;
+    if matches!(change, Change::Startup | Change::Recover) {
+        let listed = request(
+            &conn,
+            SHORTCUTS,
+            "ListShortcuts",
+            tuple([session.object(), dict(&[])]),
+            CREATE_TIMEOUT,
+        );
+        if matches!(change, Change::Recover) {
+            let known = listed?.shortcuts;
+            if actions
+                .iter()
+                .any(|a| !known.iter().any(|(id, _)| *id == a.id))
             {
-                callback(pressed);
+                return Err(restricted(()));
+            }
+        } else if let Ok(reply) = listed {
+            restore_ids(actions, &reply.shortcuts);
+        }
+    }
+    let actions: Arc<[Action]> = Arc::from(&*actions);
+    let handle = session.handle.clone();
+    let active = assigned.clone();
+    let listeners = actions.clone();
+    session.subscribe(SHORTCUTS, "ShortcutsChanged", PORTAL_PATH, move |params| {
+        if params.n_children() != 2 || params.child_value(0).str() != Some(&handle) {
+            return;
+        }
+        let Ok(mut state) = active.lock() else { return };
+        if state.handle != handle {
+            return;
+        }
+        let keys = assignments(&listeners, &parse_shortcuts(&params.child_value(1)));
+        let previous = std::mem::replace(&mut state.keys, keys.clone());
+        drop(state);
+        for action in listeners.iter() {
+            if previous.get(&action.key) != keys.get(&action.key) {
+                (action.changed)(keys.contains_key(&action.key));
+            }
+        }
+    });
+    for (member, pressed) in [("Activated", true), ("Deactivated", false)] {
+        let handle = session.handle.clone();
+        let actions = actions.clone();
+        let active = assigned.clone();
+        session.subscribe(SHORTCUTS, member, PORTAL_PATH, move |params| {
+            if params.n_children() < 2 || params.child_value(0).str() != Some(handle.as_str()) {
+                return;
+            }
+            let id = params.child_value(1);
+            if let Some(action) = actions.iter().find(|a| id.str() == Some(&a.id)) {
+                if active.lock().is_ok_and(|state| {
+                    state.handle == handle && state.keys.contains_key(&action.key)
+                }) {
+                    (action.callback)(pressed);
+                }
             }
         });
     }
 
-    create_session(&conn, &session, SHORTCUTS, &session_options(&session))?;
-
-    let item = tuple([
-        id.to_variant(),
-        dict(&[
-            ("description", description.to_variant()),
-            ("preferred_trigger", trigger.to_variant()),
-        ]),
-    ]);
     let list = glib::Variant::array_from_iter_with_type(
         glib::VariantTy::new("(sa{sv})").map_err(restricted)?,
-        [item],
+        actions.iter().map(Action::variant),
     );
-    let params = tuple([
-        session.object(),
-        list,
-        "".to_variant(),
-        dict(&[]), // handle_token is added by `request`
-    ]);
+    let params = tuple([session.object(), list, "".to_variant(), dict(&[])]);
     let reply = request(&conn, SHORTCUTS, "BindShortcuts", params, PROMPT_TIMEOUT)?;
-    // The portal may accept the request yet leave the shortcut unassigned.
-    let bound = reply
-        .shortcuts
-        .iter()
-        .any(|(bound_id, desc)| bound_id == &id && !desc.is_empty());
-    if bound && session.alive() {
-        Ok(session)
-    } else {
-        Err(AppError::new(ErrorCode::Restricted))
-    }
+    Ok((session, reply))
 }
 
 pub fn screenshot(app_id: &str) -> Result<std::path::PathBuf, AppError> {
@@ -251,6 +492,16 @@ fn connect(app_id: &str) -> Result<gio::DBusConnection, AppError> {
         gio::Cancellable::NONE,
     )
     .map_err(restricted)?;
+    // Host registration uses the desktop filename without its suffix. The
+    // Tauri deb installs UClip.desktop, while the bundle ID is app.uclip.
+    let app_id = if app_id == "app.uclip"
+        && gio::DesktopAppInfo::new("app.uclip.desktop").is_none()
+        && gio::DesktopAppInfo::new("UClip.desktop").is_some()
+    {
+        "UClip"
+    } else {
+        app_id
+    };
     // A sandbox may already supply the app id. Older portals lack Registry.
     let _ = conn.call_sync(
         Some(PORTAL),
@@ -519,6 +770,66 @@ fn keysym_name(code: Code) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn action(name: &str, value: &str) -> Action {
+        let key = value.parse::<Shortcut>().unwrap();
+        let trigger = trigger(key.mods, key.key).unwrap();
+        Action {
+            name: name.into(),
+            id: action_id(name, &trigger),
+            key,
+            trigger,
+            description: "Test",
+            changed: Arc::new(|_| {}),
+            callback: Arc::new(|_| {}),
+        }
+    }
+
+    #[test]
+    fn upgrade_preserves_matching_keys_but_replaces_a_stale_quick_binding() {
+        let mut actions = [
+            action("main", "Control+Alt+Shift+E"),
+            action("quick_paste", "Alt+E"),
+        ];
+        let old = [
+            ("main".into(), "Ctrl+Alt+Shift+E".into()),
+            ("quick_paste".into(), "Ctrl+Shift+E".into()),
+        ];
+        restore_ids(&mut actions, &old);
+        assert_eq!(actions[0].id, "main");
+        assert_eq!(actions[1].id, "quick_paste__ALT_e");
+        assert_eq!(assignments(&actions, &old).len(), 1);
+        let mut both = old.to_vec();
+        both.push((actions[1].id.clone(), "Alt+E".into()));
+        assert_eq!(assignments(&actions, &both)[&actions[1].key], "Alt+E");
+        assert_eq!(
+            actions[1].variant().child_value(0).str(),
+            Some("quick_paste__ALT_e")
+        );
+        assert_eq!(actions[1].id, action("quick_paste", "Alt+KeyE").id);
+    }
+
+    #[test]
+    fn partial_denial_and_system_reassignment_are_per_action() {
+        let actions = [
+            action("main", "Ctrl+Shift+V"),
+            action("quick_paste", "Alt+E"),
+            action("translate_selection", "Alt+T"),
+            action("plugin_test", "Ctrl+Alt+X"),
+        ];
+        let result = assignments(
+            &actions,
+            &[
+                (actions[0].id.clone(), "Ctrl+Shift+V".into()),
+                (actions[1].id.clone(), " ".into()),
+                (actions[3].id.clone(), "Meta+X".into()),
+            ],
+        );
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[&actions[3].key], "Meta+X");
+        assert!(!result.contains_key(&actions[1].key));
+        assert!(!result.contains_key(&actions[2].key));
+    }
 
     #[test]
     fn converts_triggers() {

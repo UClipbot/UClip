@@ -16,13 +16,15 @@ use tauri_plugin_global_shortcut::{Modifiers, Shortcut, ShortcutState};
 use tauri_runtime::window::WindowSizeConstraints;
 use uclip_core::{
     AppError, AuxiliaryWindow, ChangeClipDeletion, ChangeClipPin, ClipKind, ClipVersion,
-    CopyResult, ErrorCode, HistoryQuery, KeyboardSnapshot, QuickPasteIntent, QuickPasteItem,
-    QuickPasteOpen, QuickPastePreferences, QuickPasteSettings, QuickPasteSlot, QuickPasteSnapshot,
+    CopyResult, ErrorCode, HistoryItem, HistoryQuery, KeyboardSnapshot, QuickPasteCursor,
+    QuickPasteIntent, QuickPasteItem, QuickPasteOpen, QuickPastePreferences, QuickPasteSettings,
+    QuickPasteSlot, QuickPasteSnapshot,
 };
 
 const LABEL: &str = "quick-paste";
 const CHANGED: &str = "quick-paste-changed";
 const EDIT_REQUESTED: &str = "quick-paste-edit-requested";
+const ACTION_REQUESTED: &str = "quick-paste-action-requested";
 static TRANSITION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Default)]
@@ -30,18 +32,21 @@ pub struct QuickPasteState {
     settings: Mutex<Option<QuickPasteSettings>>,
     session: Mutex<Option<Session>>,
     pending_edit: Mutex<Option<QuickPasteOpen>>,
+    pending_action: Mutex<Option<PendingQuickPasteAction>>,
     keyboard_mode: Mutex<(u64, bool)>,
     pressed: AtomicBool,
 }
 
 struct Session {
     view: QuickPasteSnapshot,
-    slots: Vec<QuickPasteSlot>,
-    search_slots: Vec<QuickPasteSlot>,
+    slots: Vec<SlotTarget>,
+    search_slots: Vec<SlotTarget>,
     search_slots_ready: bool,
-    search_request: Arc<AtomicU32>,
     include_pinned: bool,
     item_count: u32,
+    search_request: Arc<AtomicU32>,
+    next_page: Option<QuickPasteCursor>,
+    search_query: String,
     target: Option<InvocationTarget>,
     active: Arc<AtomicBool>,
     focused: bool,
@@ -57,6 +62,27 @@ struct SlotMutationTarget {
     include_pinned: bool,
     item_count: u32,
     active: Arc<AtomicBool>,
+}
+
+// Retain only what is needed to act on a row. Search previews can span the entire history.
+struct SlotTarget {
+    id: String,
+    revision: String,
+    kind: ClipKind,
+}
+
+fn split_slots(slots: Vec<QuickPasteSlot>) -> (Vec<QuickPasteItem>, Vec<SlotTarget>) {
+    slots
+        .into_iter()
+        .map(|slot| {
+            let target = SlotTarget {
+                id: slot.id,
+                revision: slot.revision,
+                kind: slot.item.kind,
+            };
+            (slot.item, target)
+        })
+        .unzip()
 }
 
 impl Session {
@@ -114,7 +140,7 @@ impl Session {
         Ok(())
     }
 
-    fn slot(&self, index: usize, search: Option<u32>) -> Result<&QuickPasteSlot, AppError> {
+    fn slot(&self, index: usize, search: Option<u32>) -> Result<&SlotTarget, AppError> {
         if self.executing || self.published || (search.is_none() && self.view.loading) {
             return Err(AppError::new(ErrorCode::Busy));
         }
@@ -161,8 +187,8 @@ impl Session {
                 if let Some(thumbnail) = self
                     .slots
                     .iter()
-                    .find(|prev| prev.id == next.id && prev.revision == next.revision)
-                    .and_then(|prev| prev.item.thumbnail.clone())
+                    .position(|prev| prev.id == next.id && prev.revision == next.revision)
+                    .and_then(|index| self.view.items.get(index)?.thumbnail.clone())
                 {
                     next.item.thumbnail = Some(thumbnail);
                 }
@@ -170,13 +196,13 @@ impl Session {
         }
         self.view.loading = false;
         self.view.error = None;
-        self.view.items = slots.iter().map(|slot| slot.item.clone()).collect();
-        self.slots = slots;
+        (self.view.items, self.slots) = split_slots(slots);
+        self.next_page = None;
         // Any search snapshot captured before the mutation is now stale and must not be acted on.
         self.search_slots.clear();
         self.search_slots_ready = false;
         self.executing = false;
-        image_thumbnails(&self.slots)
+        image_thumbnails(&self.slots, &self.view.items)
     }
 }
 
@@ -210,6 +236,7 @@ impl QuickPasteState {
         if let Ok(mut settings) = self.settings.lock() {
             *settings = Some(QuickPasteSettings {
                 preferences,
+                assigned_shortcut: None,
                 available,
                 error,
             });
@@ -233,6 +260,14 @@ impl QuickPasteState {
     fn take_pending_edit(&self) -> Result<Option<QuickPasteOpen>, AppError> {
         Ok(self.pending_edit.lock().map_err(|_| unavailable())?.take())
     }
+
+    fn take_pending_action(&self) -> Result<Option<PendingQuickPasteAction>, AppError> {
+        Ok(self
+            .pending_action
+            .lock()
+            .map_err(|_| unavailable())?
+            .take())
+    }
 }
 
 pub fn register(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppError> {
@@ -249,7 +284,9 @@ pub fn register(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppErr
                 state.pressed.store(false, Ordering::Release);
                 return;
             }
-            if state.pressed.swap(true, Ordering::AcqRel) {
+            // Portal Activated is a discrete event. A missing Deactivated must not
+            // suppress the next activation.
+            if !desktop::wayland() && state.pressed.swap(true, Ordering::AcqRel) {
                 return;
             }
             if desktop::forward_shortcut_to_recorder(app, shortcut) {
@@ -268,18 +305,21 @@ pub fn register(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), AppErr
 }
 
 #[cfg(target_os = "linux")]
-pub fn binding_lost(app: &tauri::AppHandle, shortcut: Shortcut) {
+pub fn binding_changed(app: &tauri::AppHandle, shortcut: Shortcut, available: bool) {
     let state = app.state::<QuickPasteState>();
-    if state.binding() == Some(shortcut) {
-        state.pressed.store(false, Ordering::Release);
-        if let Some(settings) = state.settings() {
-            state.cache(
-                settings.preferences,
-                false,
-                Some(AppError::new(ErrorCode::Restricted)),
-            );
+    if let Ok(mut settings) = state.settings.lock() {
+        if let Some(current) = settings.as_mut().filter(|s| {
+            s.preferences
+                .shortcut
+                .as_deref()
+                .and_then(|v| desktop::parse_shortcut(v).ok())
+                == Some(shortcut)
+        }) {
+            state.pressed.store(false, Ordering::Release);
+            current.available = available;
+            current.error = (!available).then(|| AppError::new(ErrorCode::Restricted));
         }
-    }
+    };
 }
 
 pub fn unregister(app: &tauri::AppHandle, shortcut: Shortcut) {
@@ -405,6 +445,11 @@ fn place(
     });
     desired.width = desired.width.min(width_limit);
     desired.height = panel_height(desired.height, height_limit);
+    #[cfg(target_os = "linux")]
+    if desktop::wayland() {
+        // A temporary work-area limit must not become the saved width.
+        sizes.place_panel(desired.width);
+    }
     constrain_panel(window, minimum.width.min(width_limit), desired.height)?;
     if inner.width.round() as u32 != desired.width || inner.height.round() as u32 != desired.height
     {
@@ -441,9 +486,17 @@ fn place(
 
 /// Height always follows content. It is never a saved preference.
 #[tauri::command]
-pub fn fit_quick_paste(window: WebviewWindow, token: String, height: u32) -> Result<(), AppError> {
+pub fn fit_quick_paste(
+    window: WebviewWindow,
+    token: String,
+    css_height: u32,
+    device_pixel_ratio: f64,
+) -> Result<(), AppError> {
     if window.label() != LABEL {
         return Err(AppError::new(ErrorCode::Restricted));
+    }
+    if !device_pixel_ratio.is_finite() || device_pixel_ratio <= 0.0 {
+        return Err(AppError::new(ErrorCode::InvalidInput));
     }
     if !window.is_visible().unwrap_or(false) {
         return Ok(());
@@ -482,7 +535,7 @@ pub fn fit_quick_paste(window: WebviewWindow, token: String, height: u32) -> Res
     let monitor = window.current_monitor().ok().flatten();
     let frame_height = (outer.height - inner.height).max(0.0);
     let target = panel_height(
-        height,
+        logical_height(css_height, device_pixel_ratio, scale),
         monitor.as_ref().map_or(u32::MAX, |monitor| {
             available_dimension(
                 monitor.work_area().size.height,
@@ -537,6 +590,12 @@ fn estimate_height(rows: u32) -> u32 {
     108 + rows * 62
 }
 
+/// WebKitGTK can scale CSS pixels independently of GTK's logical window units.
+/// Convert through device pixels and round only the final logical height.
+fn logical_height(css_height: u32, device_pixel_ratio: f64, window_scale: f64) -> u32 {
+    (f64::from(css_height) * (device_pixel_ratio / window_scale)).ceil() as u32
+}
+
 fn available_dimension(physical: u32, scale: f64, frame: f64) -> u32 {
     ((f64::from(physical) / scale - frame).floor() as u32).max(1)
 }
@@ -562,11 +621,11 @@ fn panel_axis(pointer: i64, origin: i64, extent: i64, size: i64, offset: i64) ->
 
 type ThumbnailTarget = (usize, String, String);
 
-fn image_thumbnails(slots: &[QuickPasteSlot]) -> Vec<ThumbnailTarget> {
+fn image_thumbnails(slots: &[SlotTarget], items: &[QuickPasteItem]) -> Vec<ThumbnailTarget> {
     slots
         .iter()
         .enumerate()
-        .filter(|(_, slot)| slot.item.kind == ClipKind::Image && slot.item.thumbnail.is_none())
+        .filter(|(i, slot)| slot.kind == ClipKind::Image && items[*i].thumbnail.is_none())
         .map(|(index, slot)| (index, slot.id.clone(), slot.revision.clone()))
         .collect()
 }
@@ -614,10 +673,7 @@ async fn load_thumbnails(
                 });
             if let Some(target_index) = target_index {
                 if let Some(item) = session.view.items.get_mut(target_index) {
-                    item.thumbnail = detail.image_data_url.clone();
-                }
-                if let Some(slot) = session.slots.get_mut(target_index) {
-                    slot.item.thumbnail = detail.image_data_url;
+                    item.thumbnail = detail.image_data_url;
                 }
                 true
             } else {
@@ -645,12 +701,11 @@ fn apply_slots(
         session.view.loading = false;
         match slots {
             Ok(slots) => {
-                session.view.items = slots.iter().map(|slot| slot.item.clone()).collect();
-                session.slots = slots;
+                (session.view.items, session.slots) = split_slots(slots);
             }
             Err(error) => session.view.error = Some(error),
         }
-        image_thumbnails(&session.slots)
+        image_thumbnails(&session.slots, &session.view.items)
     };
     notify(app);
     Ok(Some(thumbs))
@@ -819,8 +874,8 @@ pub(crate) async fn activate(
     };
     let (loading, initial_items, initial_slots, initial_error, initial_thumbs) = match preloaded {
         Some(Ok(slots)) => {
-            let items = slots.iter().map(|slot| slot.item.clone()).collect();
-            let thumbs = image_thumbnails(&slots);
+            let (items, slots) = split_slots(slots);
+            let thumbs = image_thumbnails(&slots, &items);
             (false, items, slots, None, thumbs)
         }
         Some(Err(error)) => (false, vec![], vec![], Some(error), vec![]),
@@ -858,11 +913,13 @@ pub(crate) async fn activate(
             result: None,
         },
         slots: initial_slots,
+        include_pinned: preferences.include_pinned,
+        item_count: preferences.item_count,
         search_slots: Vec::new(),
         search_slots_ready: false,
         search_request: Arc::new(AtomicU32::new(0)),
-        include_pinned: preferences.include_pinned,
-        item_count: preferences.item_count,
+        next_page: None,
+        search_query: String::new(),
         target,
         active: Arc::new(AtomicBool::new(true)),
         focused: false,
@@ -1104,14 +1161,27 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
 }
 
 pub fn settings(app: &tauri::AppHandle) -> Result<QuickPasteSettings, AppError> {
-    app.state::<QuickPasteState>()
+    let mut settings = app
+        .state::<QuickPasteState>()
         .settings()
-        .ok_or_else(unavailable)
+        .ok_or_else(unavailable)?;
+    settings.assigned_shortcut = settings.preferences.shortcut.as_deref().and_then(|value| {
+        app.state::<desktop::DesktopState>()
+            .assigned_shortcut(value)
+    });
+    Ok(settings)
 }
 
 #[tauri::command]
 pub fn quick_paste_snapshot(app: tauri::AppHandle) -> Result<Option<QuickPasteSnapshot>, AppError> {
     snapshot(&app)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchPage {
+    items: Vec<QuickPasteItem>,
+    has_more: bool,
 }
 
 #[tauri::command]
@@ -1120,7 +1190,8 @@ pub async fn search_quick_paste(
     token: String,
     request: u32,
     query: String,
-) -> Result<Vec<QuickPasteItem>, AppError> {
+    offset: usize,
+) -> Result<SearchPage, AppError> {
     let app = window.app_handle();
     let state = app.state::<QuickPasteState>();
     let core = app
@@ -1132,7 +1203,7 @@ pub async fn search_quick_paste(
     if !window.is_focused().unwrap_or(false) {
         return Err(target_lost());
     }
-    let (include_pinned, item_count, latest, active) = {
+    let (cursor, latest, active) = {
         let mut sessions = state.session.lock().map_err(|_| unavailable())?;
         let session = sessions
             .as_mut()
@@ -1141,21 +1212,36 @@ pub async fn search_quick_paste(
         if session.executing || session.published {
             return Err(AppError::new(ErrorCode::Busy));
         }
-        if request <= session.search_request.load(Ordering::Acquire) {
+        let current = session.search_request.load(Ordering::Acquire);
+        let cursor = if offset == 0 && request > current {
+            session.search_request.store(request, Ordering::Release);
+            session.search_slots.clear();
+            session.next_page = None;
+            session.search_query.clone_from(&query);
+            session.search_slots_ready = false;
+            None
+        } else if offset > 0
+            && request == current
+            && offset == session.search_slots.len()
+            && query == session.search_query
+        {
+            Some(
+                session
+                    .next_page
+                    .clone()
+                    .ok_or_else(|| AppError::new(ErrorCode::Conflict))?,
+            )
+        } else {
             return Err(AppError::new(ErrorCode::Conflict));
-        }
-        session.search_request.store(request, Ordering::Release);
-        session.search_slots.clear();
-        session.search_slots_ready = false;
+        };
         (
-            session.include_pinned,
-            session.item_count,
+            cursor,
             session.search_request.clone(),
             session.active.clone(),
         )
     };
-    let slots = core
-        .search_quick_paste_slots(query, include_pinned, item_count, move || {
+    let page = core
+        .search_quick_paste_page(query, cursor, move || {
             active.load(Ordering::Acquire) && latest.load(Ordering::Acquire) == request
         })
         .await?;
@@ -1164,13 +1250,19 @@ pub async fn search_quick_paste(
         .as_mut()
         .filter(|s| s.view.token == token && s.active.load(Ordering::Acquire))
         .ok_or_else(target_lost)?;
-    if session.search_request.load(Ordering::Acquire) != request {
+    if session.search_request.load(Ordering::Acquire) != request
+        || session.search_slots.len() != offset
+    {
         return Err(AppError::new(ErrorCode::Conflict));
     }
-    let items = slots.iter().map(|slot| slot.item.clone()).collect();
-    session.search_slots = slots;
+    let (items, slots) = split_slots(page.slots);
+    session.search_slots.extend(slots);
     session.search_slots_ready = true;
-    Ok(items)
+    session.next_page = page.next;
+    Ok(SearchPage {
+        items,
+        has_more: session.next_page.is_some(),
+    })
 }
 
 #[tauri::command]
@@ -1388,7 +1480,7 @@ pub async fn pin_quick_paste_image(
             .filter(|s| s.view.token == token && s.active.load(Ordering::Acquire))
             .ok_or_else(target_lost)?;
         let item = session.slot(slot, search)?;
-        if item.item.kind != ClipKind::Image {
+        if item.kind != ClipKind::Image {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let (id, revision) = (item.id.clone(), item.revision.clone());
@@ -1581,6 +1673,42 @@ pub async fn trash_quick_paste_item(
     .await
 }
 
+async fn focus_main(
+    app: &tauri::AppHandle,
+    token: &str,
+    active: Arc<AtomicBool>,
+) -> Result<(), AppError> {
+    let state = app.state::<QuickPasteState>();
+    // Focus main first: an intermediate external focus transition can retarget paste.
+    let window_app = app.clone();
+    let shown = tauri::async_runtime::spawn_blocking({
+        let active = active.clone();
+        move || {
+            if !active.load(Ordering::Acquire) {
+                return Err(target_lost());
+            }
+            desktop::show(&window_app, false)
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err(unavailable()));
+    if let Err(error) = shown {
+        if !active.load(Ordering::Acquire) || error.code == ErrorCode::TargetLost {
+            let _ = close_locked(app, token);
+            return Err(error);
+        }
+        if let Ok(mut sessions) = state.session.lock() {
+            if let Some(session) = sessions.as_mut().filter(|s| s.view.token == token) {
+                session.executing = false;
+                session.view.error = Some(error.clone());
+            }
+        }
+        notify(app);
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn edit_quick_paste(
     window: WebviewWindow,
@@ -1603,9 +1731,9 @@ pub async fn edit_quick_paste(
             .filter(|s| s.view.token == token && s.active.load(Ordering::Acquire))
             .ok_or_else(target_lost)?;
         let item = session.slot(slot, search)?;
-        if (intent == QuickPasteIntent::Edit && item.item.kind == ClipKind::Image)
+        if (intent == QuickPasteIntent::Edit && item.kind == ClipKind::Image)
             || (intent == QuickPasteIntent::Ai
-                && (!session.view.ai_enabled || item.item.kind == ClipKind::Files))
+                && (!session.view.ai_enabled || item.kind == ClipKind::Files))
         {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
@@ -1617,33 +1745,7 @@ pub async fn edit_quick_paste(
         session.view.error = None;
         (version, session.active.clone())
     };
-    // Focus main first: an intermediate external focus transition can retarget paste.
-    let window_app = app.clone();
-    let shown = tauri::async_runtime::spawn_blocking({
-        let active = active.clone();
-        move || {
-            if !active.load(Ordering::Acquire) {
-                return Err(target_lost());
-            }
-            desktop::show(&window_app, false)
-        }
-    })
-    .await
-    .unwrap_or_else(|_| Err(unavailable()));
-    if let Err(error) = shown {
-        if !active.load(Ordering::Acquire) || error.code == ErrorCode::TargetLost {
-            let _ = close_locked(app, &token);
-            return Err(error);
-        }
-        if let Ok(mut sessions) = state.session.lock() {
-            if let Some(session) = sessions.as_mut().filter(|s| s.view.token == token) {
-                session.executing = false;
-                session.view.error = Some(error.clone());
-            }
-        }
-        notify(app);
-        return Err(error);
-    }
+    focus_main(app, &token, active).await?;
     *state.pending_edit.lock().map_err(|_| unavailable())? = Some(QuickPasteOpen {
         clip: version,
         intent,
@@ -1651,6 +1753,158 @@ pub async fn edit_quick_paste(
     });
     let closed = close_locked(app, &token);
     let _ = app.emit_to("main", EDIT_REQUESTED, ());
+    closed
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum RecordAction {
+    Preview,
+    Edit,
+    Translate,
+    Note,
+    Pin,
+    Delete,
+    Move,
+    CopyToCollection,
+    Upload,
+    Download,
+    Plugin {
+        plugin: String,
+        digest: String,
+        action: String,
+    },
+}
+
+#[derive(serde::Serialize)]
+pub struct PendingQuickPasteAction {
+    item: HistoryItem,
+    action: RecordAction,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickPasteMenu {
+    pinned: bool,
+    has_note: bool,
+    has_collections: bool,
+    plugins: Option<Vec<crate::plugins::MenuPlugin>>,
+}
+
+// The panel can only target a slot in its own current result set. IDs and revisions
+// are resolved here, never supplied by the WebView.
+fn slot_version(
+    window: &WebviewWindow,
+    token: &str,
+    slot: usize,
+    search: Option<u32>,
+) -> Result<ClipVersion, AppError> {
+    if window.label() != LABEL || !window.is_focused().unwrap_or(false) {
+        return Err(target_lost());
+    }
+    let state = window.state::<QuickPasteState>();
+    let sessions = state.session.lock().map_err(|_| unavailable())?;
+    let session = sessions
+        .as_ref()
+        .filter(|s| s.view.token == token && s.active.load(Ordering::Acquire))
+        .ok_or_else(target_lost)?;
+    let item = session.slot(slot, search)?;
+    Ok(ClipVersion {
+        id: item.id.clone(),
+        expected_revision: item.revision.clone(),
+    })
+}
+
+#[tauri::command]
+pub async fn quick_paste_menu(
+    window: WebviewWindow,
+    token: String,
+    slot: usize,
+    search: Option<u32>,
+) -> Result<QuickPasteMenu, AppError> {
+    let clip = slot_version(&window, &token, slot, search)?;
+    let state = window.state::<AppState>();
+    let core = state.core.as_ref().map_err(Clone::clone)?;
+    let item = core.quick_paste_item(clip).await?;
+    let has_collections = !core.collections().await?.items.is_empty();
+    let plugins = if item.kind == ClipKind::Files {
+        Some(Vec::new())
+    } else {
+        window.state::<crate::plugins::Host>().menu_plugins()
+    };
+    slot_version(&window, &token, slot, search)?;
+    Ok(QuickPasteMenu {
+        pinned: item.pinned,
+        has_note: item.note.is_some(),
+        has_collections,
+        plugins,
+    })
+}
+
+#[tauri::command]
+pub async fn quick_paste_file_status(
+    window: WebviewWindow,
+    token: String,
+    slot: usize,
+    search: Option<u32>,
+) -> Result<uclip_core::RemoteFileStatus, AppError> {
+    let clip = slot_version(&window, &token, slot, search)?;
+    let status = crate::commands::remote_file_status(window.state::<AppState>(), clip).await?;
+    slot_version(&window, &token, slot, search)?;
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn open_quick_paste_item(
+    window: WebviewWindow,
+    token: String,
+    slot: usize,
+    search: Option<u32>,
+    action: RecordAction,
+) -> Result<(), AppError> {
+    let version = slot_version(&window, &token, slot, search)?;
+    let app = window.app_handle();
+    let item = app
+        .state::<AppState>()
+        .core
+        .as_ref()
+        .map_err(Clone::clone)?
+        .quick_paste_item(version)
+        .await?;
+    let _transition = TRANSITION.lock().await;
+    if !window.is_focused().unwrap_or(false) {
+        return Err(target_lost());
+    }
+    let state = app.state::<QuickPasteState>();
+    let active = {
+        let mut sessions = state.session.lock().map_err(|_| unavailable())?;
+        let session = sessions
+            .as_mut()
+            .filter(|s| s.view.token == token && s.active.load(Ordering::Acquire))
+            .ok_or_else(target_lost)?;
+        let current = session.slot(slot, search)?;
+        if current.id != item.id || current.revision != item.revision {
+            return Err(AppError::new(ErrorCode::Conflict));
+        }
+        let allowed = match action {
+            RecordAction::Edit => item.kind != ClipKind::Image,
+            RecordAction::Translate => item.kind == ClipKind::Text,
+            RecordAction::Upload | RecordAction::Download => item.kind == ClipKind::Files,
+            RecordAction::Plugin { .. } => item.kind != ClipKind::Files,
+            _ => true,
+        };
+        if !allowed {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        session.executing = true;
+        session.view.error = None;
+        session.active.clone()
+    };
+    focus_main(app, &token, active).await?;
+    *state.pending_action.lock().map_err(|_| unavailable())? =
+        Some(PendingQuickPasteAction { item, action });
+    let closed = close_locked(app, &token);
+    let _ = app.emit_to("main", ACTION_REQUESTED, ());
     closed
 }
 
@@ -1690,6 +1944,19 @@ pub async fn take_pending_quick_paste_edit(
             .await?;
     }
     Ok(Some(pending))
+}
+
+#[tauri::command]
+pub fn take_pending_quick_paste_action(
+    window: WebviewWindow,
+) -> Result<Option<PendingQuickPasteAction>, AppError> {
+    if window.label() != "main" {
+        return Err(AppError::new(ErrorCode::Restricted));
+    }
+    window
+        .app_handle()
+        .state::<QuickPasteState>()
+        .take_pending_action()
 }
 
 #[cfg(test)]
@@ -1735,6 +2002,16 @@ mod tests {
     }
 
     #[test]
+    fn five_row_panel_accounts_for_webview_and_native_scale() {
+        // At 168 DPI on X11, 310 native pixels only expose 177 CSS pixels.
+        assert_eq!(logical_height(310, 1.75, 1.0), 543);
+        assert_eq!(logical_height(310, 1.75, 2.0), 272);
+        for scale in [1.0, 1.1, 1.25, 1.75, 2.0] {
+            assert_eq!(logical_height(310, scale, scale), 310);
+        }
+    }
+
+    #[test]
     fn height_follows_measured_content_until_the_monitor_limit() {
         assert_eq!(panel_height(150, 900), 150);
         assert_eq!(panel_height(80, 900), 112);
@@ -1771,7 +2048,7 @@ mod tests {
     }
 
     fn make_session(slots: Vec<QuickPasteSlot>) -> Session {
-        let items = slots.iter().map(|slot| slot.item.clone()).collect();
+        let (items, slots) = split_slots(slots);
         Session {
             view: QuickPasteSnapshot {
                 ai_enabled: false,
@@ -1794,6 +2071,8 @@ mod tests {
             search_slots: Vec::new(),
             search_slots_ready: false,
             search_request: Arc::new(AtomicU32::new(0)),
+            next_page: None,
+            search_query: String::new(),
             include_pinned: true,
             item_count: 5,
             target: None,
@@ -1949,7 +2228,15 @@ mod tests {
             Some("data:image/png;base64,AAA"),
         )]);
         session.search_request.store(4, Ordering::Release);
-        session.search_slots = vec![make_slot(img_a, "1", ClipKind::Image, "Image", false, None)];
+        session.search_slots = split_slots(vec![make_slot(
+            img_a,
+            "1",
+            ClipKind::Image,
+            "Image",
+            false,
+            None,
+        )])
+        .1;
         session.search_slots_ready = true;
         session.executing = true;
 

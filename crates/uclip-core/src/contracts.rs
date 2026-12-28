@@ -544,6 +544,7 @@ pub struct UpdateDesktopPreferences {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopStatus {
+    pub assigned_shortcut: Option<String>,
     pub keyboard: crate::KeyboardSnapshot,
     pub preferences: DesktopPreferences,
     pub tray_available: bool,
@@ -587,6 +588,7 @@ pub struct UpdateQuickPastePreferences {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickPasteSettings {
+    pub assigned_shortcut: Option<String>,
     pub preferences: QuickPastePreferences,
     pub available: bool,
     pub error: Option<AppError>,

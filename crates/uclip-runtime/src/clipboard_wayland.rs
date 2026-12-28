@@ -9,12 +9,18 @@ use rustix::{
     event::{poll, PollFd, PollFlags},
     fs::{fcntl_getfl, fcntl_setfl, OFlags, Timespec},
     io::Errno,
+    net::{
+        recvmsg, sockopt::set_socket_passcred, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags,
+    },
     pipe::{pipe_with, PipeFlags},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
+    io::IoSliceMut,
+    mem::MaybeUninit,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
+    os::unix::net::UnixStream,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -440,7 +446,15 @@ impl Wayland {
         if sensitive(&formats, |mime| buffer(mime, SENSITIVE_PROBE_BYTES)) {
             return Ok(None);
         }
-        let Some(payload) = linux_payload(&formats, buffer)? else {
+        // Only inspect the sender of an accepted payload, never a sensitivity
+        // probe or a primary selection. The active window can be unrelated.
+        let source = Cell::new(None);
+        let Some(payload) = linux_payload(&formats, |mime, limit| {
+            let (bytes, application) = receive_payload(&conn, &offer, mime, limit)?;
+            source.set(application);
+            Ok(bytes)
+        })?
+        else {
             return Ok(None);
         };
         let rich = if matches!(payload, ClipPayload::Text(_)) {
@@ -455,7 +469,7 @@ impl Wayland {
         Ok(Some(Captured {
             formats: rich,
             payload,
-            source_app: None,
+            source_app: source.into_inner(),
         }))
     }
 
@@ -633,6 +647,70 @@ fn receive(
     read_limited(reader, limit, Instant::now() + READ_TIMEOUT)
 }
 
+// The compositor passes our writable FD to the provider. A private Unix stream
+// supports the same write/close contract as a pipe, with Linux SCM_CREDENTIALS
+// identifying the process that actually wrote the data (not the socket creator).
+fn receive_payload(
+    conn: &Connection,
+    offer: &Offer,
+    mime: &str,
+    limit: usize,
+) -> Result<(Vec<u8>, Option<String>), AppError> {
+    let Some((reader, writer)) = UnixStream::pair()
+        .ok()
+        .filter(|(reader, _)| set_socket_passcred(reader, true).is_ok())
+    else {
+        return receive(conn, offer, mime, limit).map(|bytes| (bytes, None));
+    };
+    offer.receive(mime, writer.as_fd());
+    conn.flush().map_err(|_| error())?;
+    drop(writer);
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let application = sender_application(&reader, deadline);
+    Ok((read_limited(reader.into(), limit, deadline)?, application))
+}
+
+fn sender_application(reader: &UnixStream, deadline: Instant) -> Option<String> {
+    if !wait(reader, PollFlags::IN, deadline) || rustix::io::ioctl_fionread(reader).ok()? == 0 {
+        return None;
+    }
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    // Peek one byte. Missing metadata must not consume or invalidate the payload.
+    let received = recvmsg(
+        reader,
+        &mut [IoSliceMut::new(&mut [0])],
+        &mut control,
+        RecvFlags::PEEK | RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC,
+    )
+    .ok()?;
+    if received.bytes != 1 {
+        return None;
+    }
+    let sender = control.drain().find_map(|entry| match entry {
+        RecvAncillaryMessage::ScmCredentials(cred) => Some(cred),
+        _ => None,
+    })?;
+    if sender.uid != rustix::process::getuid() || sender.pid == rustix::process::getpid() {
+        return None;
+    }
+    let executable = std::fs::read_link(format!("/proc/{}/exe", sender.pid.as_raw_pid())).ok()?;
+    // Only the executable's base name may be stored. A relay cannot tell us
+    // which application originally supplied its data.
+    let name = executable.file_name()?.to_str()?.trim();
+    if name.is_empty()
+        || name.len() > 256
+        || name.chars().any(char::is_control)
+        || matches!(
+            name,
+            "kwin_wayland" | "Xwayland" | "plasmashell" | "klipper" | "wl-clipboard-history"
+        )
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
 /// Writes all of `data` without ever blocking past `deadline`; closes `fd`.
 fn write_all(fd: OwnedFd, data: &[u8], deadline: Instant) {
     let Ok(flags) = fcntl_getfl(&fd) else { return };
@@ -688,6 +766,48 @@ mod tests {
 
     fn soon(ms: u64) -> Instant {
         Instant::now() + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn payload_credentials_identify_writer_without_consuming_data() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let (reader, writer) = UnixStream::pair().unwrap();
+        set_socket_passcred(&reader, true).unwrap();
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(OwnedFd::from(writer))
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"payload").unwrap();
+        let source = sender_application(&reader, soon(3000));
+        assert!(child.wait().unwrap().success());
+        assert_eq!(source.as_deref(), Some("cat"));
+        assert_eq!(
+            read_limited(reader.into(), 7, soon(1000)).unwrap(),
+            b"payload"
+        );
+    }
+
+    #[test]
+    fn missing_or_self_credentials_do_not_affect_stream_limits() {
+        for passcred in [true, false] {
+            let (reader, writer) = UnixStream::pair().unwrap();
+            set_socket_passcred(&reader, passcred).unwrap();
+            rustix::io::write(&writer, b"abcd").unwrap();
+            drop(writer);
+            assert_eq!(sender_application(&reader, soon(1000)), None);
+            assert_eq!(
+                read_limited(reader.into(), 3, soon(1000)).unwrap_err().code,
+                ErrorCode::LimitExceeded
+            );
+        }
+        let (reader, writer) = UnixStream::pair().unwrap();
+        set_socket_passcred(&reader, true).unwrap();
+        drop(writer);
+        assert_eq!(sender_application(&reader, soon(1000)), None);
     }
 
     #[test]

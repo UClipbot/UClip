@@ -249,11 +249,12 @@ async fn quick_paste_reads_preserve_nuls_and_do_not_wait_behind_storage_worker()
 
     let matching_slots = tokio::time::timeout(
         std::time::Duration::from_millis(500),
-        service.search_quick_paste_slots("TAIL".into(), false, QUICK_PASTE_DEFAULT_ITEMS, || true),
+        service.search_quick_paste_page("TAIL".into(), None, || true),
     )
     .await
-    .expect("search_quick_paste_slots stalled behind storage worker")
-    .unwrap();
+    .expect("search_quick_paste_page stalled behind storage worker")
+    .unwrap()
+    .slots;
     assert_eq!(matching_slots.len(), 1);
     assert_eq!(matching_slots[0].id, id);
     assert_eq!(matching_slots[0].revision, slots[0].revision);
@@ -271,7 +272,7 @@ async fn quick_paste_reads_preserve_nuls_and_do_not_wait_behind_storage_worker()
     );
     assert_eq!(
         service
-            .search_quick_paste_slots("tail".into(), false, QUICK_PASTE_DEFAULT_ITEMS, || false)
+            .search_quick_paste_page("tail".into(), None, || false)
             .await
             .unwrap_err()
             .code,
@@ -356,14 +357,16 @@ async fn quick_search_distinguishes_notes_and_individual_file_paths_from_the_pay
         .await
         .unwrap();
     let by_note = service
-        .search_quick_paste_slots("attachment".into(), false, 5, || true)
+        .search_quick_paste_page("attachment".into(), None, || true)
         .await
-        .unwrap();
+        .unwrap()
+        .slots;
     assert_eq!(by_note[0].item.text, files[0]);
     let slots = service
-        .search_quick_paste_slots("v1.2".into(), false, 5, || true)
+        .search_quick_paste_page("v1.2".into(), None, || true)
         .await
-        .unwrap();
+        .unwrap()
+        .slots;
     assert_eq!(slots.len(), 2);
     assert_eq!(slots[0].item.text, files[1]);
     let file = slots[0].item.search_match.as_ref().unwrap();
@@ -376,4 +379,106 @@ async fn quick_search_distinguishes_notes_and_individual_file_paths_from_the_pay
     assert_eq!(note.preview, "📎 v1.2 V1.2");
     assert_eq!(note.ranges, [(3, 7), (8, 12)]);
     assert_eq!(slots[1].item.text, "original");
+}
+
+#[tokio::test]
+async fn quick_search_pages_all_active_records_and_rejects_snapshot_drift() {
+    let directory = tempfile::tempdir().unwrap();
+    let service = CoreService::open(directory.path().join("pages.sqlite3"))
+        .await
+        .unwrap();
+    let mut ids = vec![];
+    for n in 0..63 {
+        let suffix = if n >= 13 { " exact-page" } else { "" };
+        ids.push(
+            service
+                .create_text(format!("match {n}{suffix}"))
+                .await
+                .unwrap(),
+        );
+        service.create_text(format!("other {n}")).await.unwrap();
+    }
+    let version = ClipVersion {
+        id: ids[0].clone(),
+        expected_revision: "0".into(),
+    };
+    assert!(
+        !service
+            .quick_paste_item(version.clone())
+            .await
+            .unwrap()
+            .pinned
+    );
+    service
+        .change_clip_pin(ChangeClipPin {
+            id: ids[0].clone(),
+            expected_revision: "0".into(),
+            pinned: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        service.quick_paste_item(version).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    let deleted = ids.remove(1);
+    service.delete_clip(deleted.clone()).await.unwrap();
+    assert_eq!(
+        service
+            .quick_paste_item(ClipVersion {
+                id: deleted,
+                expected_revision: "1".into(),
+            })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    let exact = service
+        .search_quick_paste_page("exact-page".into(), None, || true)
+        .await
+        .unwrap();
+    assert_eq!(exact.slots.len(), 50);
+    assert!(
+        exact.next.is_none(),
+        "nonmatching tail must not create an empty page"
+    );
+    let first = service
+        .search_quick_paste_page("MATCH".into(), None, || true)
+        .await
+        .unwrap();
+    assert!(first.slots.len() > 9 && first.slots.len() < ids.len());
+    let second = service
+        .search_quick_paste_page("MATCH".into(), first.next.clone(), || true)
+        .await
+        .unwrap();
+    assert!(second.next.is_none());
+    assert_eq!(
+        first
+            .slots
+            .iter()
+            .chain(&second.slots)
+            .map(|slot| &slot.id)
+            .collect::<Vec<_>>(),
+        ids.iter().rev().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        second.slots.last().unwrap().item.original_position,
+        Some(125)
+    );
+    let all = service
+        .search_quick_paste_page(String::new(), None, || true)
+        .await
+        .unwrap();
+    assert!(all.next.is_some());
+    assert_eq!(all.slots[0].item.text, "other 62");
+    service.create_text("another".into()).await.unwrap();
+    assert_eq!(
+        service
+            .search_quick_paste_page("MATCH".into(), first.next, || true)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
 }

@@ -205,7 +205,8 @@ def run(c,capture,close_settings):
     wait(lambda:c.source.send({'op':'read','kind':'text'})['text']=='分页分类 fixture 00','global search Enter copies current valid result')
     c.enter('#history-search', '');scope(c,'collection:'+a['id']);settled(c,3)
     c.key('windowsize',c.window('^UClip$'),'480','650')
-    wait(lambda: c.execute('return innerWidth === 480'), 'window resized before using footer')
+    # Wait for the WebView to relayout before WebDriver computes the footer button's position.
+    wait(lambda:c.execute('return innerWidth===480 && innerHeight===650'), 'compact collection window resized')
     for theme in ['light','dark']:
         c.click('[data-testid="footer-settings"]');c.click(f'#theme option[value="{theme}"]')
         wait(lambda:c.execute('return document.documentElement.dataset.theme===arguments[0]',[theme]),'collection theme')

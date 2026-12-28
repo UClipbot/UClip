@@ -3,14 +3,32 @@ use std::{
     io::{Cursor, Read},
 };
 
+use crate::mobile_sync::{client::Preview, Sessions};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{ImageFormat, ImageReader, Luma};
 use qrcode::QrCode;
 use tauri::State;
-use uclip_core::{AppError, ErrorCode, SyncJoinPreview};
-use uclip_runtime::sync::is_sync_qr;
+use uclip_core::{AppError, ErrorCode};
 
-use crate::AppState;
+// WebKitGTK denies camera requests by default. Authorize one camera-only
+// request from the local settings window after the user opens the scanner.
+#[derive(Default)]
+pub struct Camera(std::sync::Mutex<Option<std::time::Instant>>);
+impl Camera {
+    pub fn take(&self) -> bool {
+        self.0.lock().is_ok_and(|mut request| {
+            request
+                .take()
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5))
+        })
+    }
+}
+
+#[tauri::command]
+pub fn arm_sync_camera(camera: State<'_, Camera>) -> Result<(), AppError> {
+    *camera.0.lock().map_err(|_| invalid())? = Some(std::time::Instant::now());
+    Ok(())
+}
 
 const MAX_FILE: u64 = 8 * 1024 * 1024;
 
@@ -22,10 +40,7 @@ fn storage(_: std::io::Error) -> AppError {
     AppError::new(ErrorCode::Storage)
 }
 
-fn png(text: &str) -> Result<Vec<u8>, AppError> {
-    if !is_sync_qr(text) {
-        return Err(invalid());
-    }
+pub(crate) fn render_png(text: &str) -> Result<Vec<u8>, AppError> {
     let qr = QrCode::new(text).map_err(|_| AppError::new(ErrorCode::LimitExceeded))?;
     let image = qr.render::<Luma<u8>>().module_dimensions(6, 6).build();
     let mut buffer = Cursor::new(Vec::new());
@@ -35,7 +50,7 @@ fn png(text: &str) -> Result<Vec<u8>, AppError> {
     Ok(buffer.into_inner())
 }
 
-fn decode(bytes: &[u8]) -> Result<String, AppError> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<String, AppError> {
     if bytes.len() as u64 > MAX_FILE {
         return Err(invalid());
     }
@@ -57,7 +72,7 @@ fn decode(bytes: &[u8]) -> Result<String, AppError> {
         return Err(invalid());
     };
     let (_, text) = grid.decode().map_err(|_| invalid())?;
-    if !is_sync_qr(&text) {
+    if !crate::mobile_sync::is_invitation(&text) {
         return Err(invalid());
     }
     Ok(text)
@@ -72,24 +87,9 @@ async fn background<T: Send + 'static>(
 }
 
 #[tauri::command]
-pub async fn export_sync_qr(
-    state: State<'_, AppState>,
-    passphrase: String,
-) -> Result<(String, String), AppError> {
-    let sync = state.sync.as_ref().map_err(Clone::clone)?.clone();
+pub async fn save_sync_qr(sessions: State<'_, Sessions>, id: String) -> Result<bool, AppError> {
+    let bytes = sessions.png(&id)?;
     background(move || {
-        let text = sync.export_sync_qr(&passphrase)?;
-        let image = STANDARD.encode(png(&text)?);
-        Ok((text, image))
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn save_sync_qr(text: String) -> Result<bool, AppError> {
-    background(move || {
-        // Render the encrypted text ourselves. Neither a path nor file bytes come from the WebView.
-        let bytes = png(&text)?;
         let Some(path) = rfd::FileDialog::new()
             .add_filter("PNG", &["png"])
             .set_file_name("UClip-Sync.png")
@@ -103,103 +103,74 @@ pub async fn save_sync_qr(text: String) -> Result<bool, AppError> {
     .await
 }
 
-#[tauri::command]
-pub async fn read_sync_qr() -> Result<Option<String>, AppError> {
-    background(|| {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("PNG / JPEG", &["png", "jpg", "jpeg"])
-            .pick_file()
-        else {
-            return Ok(None);
-        };
-        if !path.is_file() {
-            return Err(invalid());
-        }
-        let mut bytes = Vec::new();
-        File::open(path)
-            .map_err(storage)?
-            .take(MAX_FILE + 1)
-            .read_to_end(&mut bytes)
-            .map_err(storage)?;
-        decode(&bytes).map(Some)
-    })
-    .await
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum Input {
+    Image,
+    Camera { jpeg: String },
+    Invitation { text: String },
 }
 
 #[tauri::command]
-pub async fn prepare_sync_qr_join(
-    state: State<'_, AppState>,
-    text: String,
-    passphrase: String,
-) -> Result<(SyncJoinPreview, bool), AppError> {
-    let sync = state.sync.as_ref().map_err(Clone::clone)?.clone();
-    background(move || sync.prepare_sync_qr_join(&text, &passphrase)).await
+pub async fn read_sync_qr(
+    sessions: State<'_, Sessions>,
+    input: Input,
+) -> Result<Option<Preview>, AppError> {
+    let text = background(move || match input {
+        Input::Image => {
+            let Some(path) = rfd::FileDialog::new()
+                .add_filter("PNG / JPEG", &["png", "jpg", "jpeg"])
+                .pick_file()
+            else {
+                return Ok(None);
+            };
+            if !path.is_file() {
+                return Err(invalid());
+            }
+            let mut bytes = Vec::new();
+            File::open(path)
+                .map_err(storage)?
+                .take(MAX_FILE + 1)
+                .read_to_end(&mut bytes)
+                .map_err(storage)?;
+            decode(&bytes).map(Some)
+        }
+        Input::Camera { jpeg } => {
+            if jpeg.len() > 2 * 1024 * 1024 {
+                return Err(invalid());
+            }
+            let bytes = STANDARD.decode(jpeg).map_err(|_| invalid())?;
+            Ok(decode(&bytes).ok())
+        }
+        Input::Invitation { text } => Ok(Some(text)),
+    })
+    .await?;
+    text.map(|value| sessions.preview(&value)).transpose()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     #[test]
-    fn offline_image_round_trip_between_two_profiles() {
-        use uclip_core::{CoreService, SyncJoinMode, UpdateSync};
-        use uclip_runtime::sync::SyncService;
-
-        let device = || {
-            let dir = tempfile::tempdir().unwrap();
-            let core =
-                tauri::async_runtime::block_on(CoreService::open(dir.path().join("db.sqlite3")))
-                    .unwrap();
-            let sync = SyncService::configure(core, dir.path()).unwrap();
-            (dir, sync)
-        };
-        let (_source_dir, source) = device();
-        let (_target_dir, target) = device();
-        source.update(UpdateSync::Create).unwrap();
-        let passphrase = "test passphrase";
-        let text = source.export_sync_qr(passphrase).unwrap();
-        let bytes = png(&text).unwrap();
-        let image = image::load_from_memory(&bytes).unwrap();
+    fn device_invites_round_trip_png_and_jpeg_but_not_old_profiles() {
+        let text = format!(
+            "uclip://192.168.2.5:40210/#{}.{}",
+            "b5".repeat(32),
+            "D8_-".repeat(8)
+        );
+        let png = render_png(&text).unwrap();
+        assert_eq!(decode(&png).unwrap(), text);
+        let image = image::load_from_memory(&png).unwrap();
         let mut jpeg = Cursor::new(Vec::new());
         image.write_to(&mut jpeg, ImageFormat::Jpeg).unwrap();
         assert_eq!(decode(jpeg.get_ref()).unwrap(), text);
-        let (preview, lan) = target
-            .prepare_sync_qr_join(&decode(&bytes).unwrap(), passphrase)
-            .unwrap();
-        assert!(lan && !preview.verified_on_lan);
-        target
-            .update(UpdateSync::FinishJoin {
-                id: preview.id,
-                mode: SyncJoinMode::Merge,
-            })
-            .unwrap();
-        assert_eq!(
-            target.pairing_code().unwrap(),
-            source.pairing_code().unwrap()
-        );
-    }
-
-    #[test]
-    fn generated_png_reads_back_even_for_dense_codes() {
-        for len in [130, 217, 371, 1024, 1737] {
-            let bytes: Vec<_> = (0..len).map(|i| (i * 97) as u8).collect();
-            let text = format!("uclip-sync-v1:{}", URL_SAFE_NO_PAD.encode(bytes));
-            let encoded = png(&text).unwrap();
-            assert_eq!(decode(&encoded).unwrap(), text);
-        }
-    }
-
-    #[test]
-    fn rejects_non_images_and_unrelated_qr_codes() {
         assert!(decode(b"not an image").is_err());
-        assert!(png("https://example.test").is_err());
-        let image = QrCode::new("https://example.test")
-            .unwrap()
-            .render::<Luma<u8>>()
-            .build();
-        let mut encoded = Cursor::new(Vec::new());
-        image.write_to(&mut encoded, ImageFormat::Png).unwrap();
-        assert!(decode(encoded.get_ref()).is_err());
+        for code in [
+            "https://example.test",
+            &format!("uclip-sync-v1:{}", "A".repeat(120)),
+        ] {
+            assert!(decode(&render_png(code).unwrap()).is_err());
+        }
     }
 }

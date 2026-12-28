@@ -628,6 +628,7 @@ pub async fn desktop_status(
             .map_err(Clone::clone)?
             .keyboard_bindings()
             .await?,
+        assigned_shortcut: desktop.assigned_shortcut(&preferences.shortcut),
         preferences,
         tray_available: desktop
             .tray_available
@@ -988,6 +989,16 @@ pub(crate) async fn show_settings(app: tauri::AppHandle, ai: bool) -> Result<(),
         "index.html?window=settings"
     };
     let builder = crate::window_frame::builder(&app, "settings", page, false)
+        .on_permission_request(|webview, kind| {
+            use tauri::webview::{PermissionKind, PermissionResponse};
+            match kind {
+                PermissionKind::Camera if webview.state::<crate::sync_qr::Camera>().take() => {
+                    PermissionResponse::Allow
+                }
+                PermissionKind::Camera => PermissionResponse::Deny,
+                _ => PermissionResponse::Default,
+            }
+        })
         .title(crate::desktop::settings_title(&app))
         .inner_size(f64::from(size.width), f64::from(size.height))
         .min_inner_size(f64::from(minimum.width), f64::from(minimum.height))
