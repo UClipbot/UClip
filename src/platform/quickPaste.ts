@@ -209,7 +209,11 @@ export function quickPasteItemSummary(
   translate: (key: string, values?: Values) => string,
 ): string {
   if (item.kind === 'files') {
-    return translate('0_file_references', { 0: item.fileCount ?? 0 });
+    const path = item.text;
+    if (!path.trim()) return translate('0_file_references', { 0: item.fileCount ?? 0 });
+    // A backslash is a valid character in a Unix filename.
+    const parts = path.startsWith('/') ? path.split('/') : path.split(/[\\/]/);
+    return parts.reverse().find(Boolean) || path;
   }
   if (item.kind === 'image') {
     return item.text.trim() || translate('image');

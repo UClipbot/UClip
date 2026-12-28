@@ -972,6 +972,10 @@ export function QuickPasteWindow() {
               </>
             );
             const replaceSummary = item.kind === 'text' && hit?.field === 'content';
+            const filePath = item.kind === 'files' && item.text.trim() ? item.text : '';
+            const fileCount = filePath ? (item.fileCount ?? 0) : 0;
+            const showFilePath =
+              Boolean(filePath) && hit?.field !== 'content' && filePath !== summary;
             const shortLabel = summary.slice(0, 32) || kindLabel(item.kind);
             const sourceApp = item.manual ? t('manually_created') : item.sourceApp?.trim();
             const sourceHost = hit?.field === 'host' ? undefined : item.sourceHost?.trim();
@@ -981,9 +985,10 @@ export function QuickPasteWindow() {
             const rowAriaLabel = [
               `${index + 1}.`,
               kindLabel(item.kind),
-              !replaceSummary && summary,
+              !replaceSummary && (filePath || summary),
+              fileCount > 1 && t('0_file_references', { 0: fileCount }),
               hitLabel,
-              hit?.preview,
+              !(filePath && hit?.field === 'content') && hit?.preview,
               item.pinned ? t('pinned') : '',
               sourceApp,
               sourceHost,
@@ -1016,6 +1021,7 @@ export function QuickPasteWindow() {
                     type="button"
                     className="quick-panel-card-select"
                     data-quick-slot={index}
+                    title={filePath || undefined}
                     aria-label={rowAriaLabel}
                     aria-keyshortcuts={
                       item.kind === 'image'
@@ -1065,14 +1071,19 @@ export function QuickPasteWindow() {
                   <div className="quick-panel-card-main" aria-hidden="true">
                     {item.kind === 'text' ? (
                       <div className="quick-panel-text">{replaceSummary ? match : summary}</div>
+                    ) : fileCount > 1 ? (
+                      <div className="quick-panel-media-heading">
+                        <span className="quick-panel-media-title">{summary}</span>
+                        <span className="quick-panel-pill quick-panel-file-count">
+                          +{fileCount - 1}
+                        </span>
+                      </div>
                     ) : (
                       <span className="quick-panel-media-title">{summary}</span>
                     )}
+                    {showFilePath && <span className="quick-panel-media-sub">{filePath}</span>}
                     {!replaceSummary && match && (
                       <span className="quick-panel-media-sub">{match}</span>
-                    )}
-                    {!match && item.kind === 'files' && item.text.trim() && (
-                      <span className="quick-panel-media-sub">{item.text}</span>
                     )}
                   </div>
                   <div className="quick-panel-card-meta">

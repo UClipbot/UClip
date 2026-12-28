@@ -206,7 +206,7 @@ test('formats quick paste timestamps and item summaries safely', () => {
 
   const tr = (key: string, values?: Record<string, string | number>) =>
     values && 0 in values ? `${key}:${values[0]}` : key;
-  expect(quickPasteItemSummary({ kind: 'files', text: 'a.txt', fileCount: 3 }, tr)).toBe(
+  expect(quickPasteItemSummary({ kind: 'files', text: '', fileCount: 3 }, tr)).toBe(
     '0_file_references:3',
   );
   expect(quickPasteItemSummary({ kind: 'image', text: '', fileCount: null }, tr)).toBe('image');
@@ -214,6 +214,16 @@ test('formats quick paste timestamps and item summaries safely', () => {
     quickPasteItemSummary({ kind: 'image', text: 'Image 640 × 480', fileCount: null }, tr),
   ).toBe('Image 640 × 480');
   expect(quickPasteItemSummary({ kind: 'text', text: 'hello', fileCount: null }, tr)).toBe('hello');
+});
+
+test.each([
+  ['/tmp/项目/annual report.pdf', 'annual report.pdf'],
+  ['C:\\Users\\Alice\\report.txt', 'report.txt'],
+  ['\\\\server\\share\\folder\\', 'folder'],
+  ['/tmp/a\\b.txt', 'a\\b.txt'],
+  ['/', '/'],
+])('quick panel names the file at %s', (text, name) => {
+  expect(quickPasteItemSummary({ kind: 'files', text, fileCount: 3 }, (key) => key)).toBe(name);
 });
 
 test('quick panel drag accepts titlebar/blank areas and rejects interactive or list targets', () => {

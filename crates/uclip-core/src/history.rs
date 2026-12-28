@@ -1284,7 +1284,14 @@ impl Storage {
         let (projection, paging) = if matcher.is_some() {
             (Cow::Borrowed("text, file_count, note, width, height"), "")
         } else {
-            (Cow::Owned(format!("CASE WHEN kind='text' THEN substr(CAST(text AS BLOB),1,{HISTORY_PREVIEW_BYTES}) ELSE X'' END, file_count")), "LIMIT ?1")
+            // Opening the panel only needs one path, even for a large file group.
+            (
+                Cow::Owned(format!(
+                    "CASE WHEN kind='text' THEN substr(CAST(text AS BLOB),1,{HISTORY_PREVIEW_BYTES})
+                          WHEN kind='files' THEN json_extract(text,'$[0]') ELSE X'' END, file_count"
+                )),
+                "LIMIT ?1",
+            )
         };
         let mut statement = snapshot.prepare(&format!(
             "SELECT id, revision, kind, {projection}, pinned, source_app, captured_at, source_host, origin FROM clips
@@ -1300,15 +1307,22 @@ impl Storage {
         while let Some(row) = rows.next()? {
             original_position += 1;
             let kind = parse_kind(&row.get::<_, String>(2)?)?;
-            let text = if kind == ClipKind::Text || (matcher.is_some() && kind == ClipKind::Files) {
+            let text = if matches!(kind, ClipKind::Text | ClipKind::Files) {
                 let bytes = row
                     .get_ref(3)?
                     .as_bytes()
                     .map_err(|_| AppError::new(ErrorCode::Storage))?;
-                decode_preview_text(bytes, matcher.is_none())?
+                decode_preview_text(bytes, matcher.is_none() && kind == ClipKind::Text)?
             } else {
                 ""
             };
+            let paths = if kind == ClipKind::Files && matcher.is_some() {
+                serde_json::from_str::<Vec<String>>(text)
+                    .map_err(|_| AppError::new(ErrorCode::Storage))?
+            } else {
+                Vec::new()
+            };
+            let mut file_path = paths.first().map_or(text, String::as_str);
             let search_match = if let Some(matcher) = matcher.filter(|r| !r.as_str().is_empty()) {
                 if !is_current() {
                     return Err(AppError::new(ErrorCode::Conflict));
@@ -1329,10 +1343,11 @@ impl Storage {
                 };
                 let content = match kind {
                     ClipKind::Text => preview(QuickPasteMatchField::Content, text),
-                    ClipKind::Files => serde_json::from_str::<Vec<String>>(text)
-                        .map_err(|_| AppError::new(ErrorCode::Storage))?
-                        .iter()
-                        .find_map(|path| preview(QuickPasteMatchField::Content, path)),
+                    ClipKind::Files => paths.iter().find_map(|path| {
+                        let hit = preview(QuickPasteMatchField::Content, path)?;
+                        file_path = path;
+                        Some(hit)
+                    }),
                     ClipKind::Image => preview(
                         QuickPasteMatchField::Content,
                         &format!(
@@ -1371,10 +1386,10 @@ impl Storage {
                     captured_at: row.get::<_, i64>("captured_at")?.to_string(),
                     kind,
                     search_match,
-                    text: if kind == ClipKind::Text {
-                        text.chars().take(HISTORY_PREVIEW_CHARS).collect()
-                    } else {
-                        String::new()
+                    text: match kind {
+                        ClipKind::Text => text.chars().take(HISTORY_PREVIEW_CHARS).collect(),
+                        ClipKind::Files => file_path.to_owned(),
+                        ClipKind::Image => String::new(),
                     },
                     file_count: row.get(4)?,
                     thumbnail: None,

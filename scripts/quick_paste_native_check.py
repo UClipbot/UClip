@@ -687,6 +687,13 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         source.send({'op': 'set', 'kind': 'files', 'files': [str(file_path)]})
         wait(lambda: len(query_kind('files')) == 1, 'native file reference captured')
         popup('ctrl+1')
+        assert execute('''const row = document.querySelector(".quick-panel-card[data-kind=files]");
+            const button = row?.querySelector("[data-quick-slot]");
+            return row?.querySelector(".quick-panel-media-title")?.textContent === arguments[0]
+                && row.querySelector(".quick-panel-media-sub")?.textContent === arguments[1]
+                && button.title === arguments[1]
+                && button.getAttribute("aria-label").includes(arguments[1]);''',
+                       [file_path.name, str(file_path)])
         xdo('key', '1')
         assert wait(lambda: (value := received()) and value.get('kind') == 'files' and value,
                     'external file paste') == {'kind': 'files', 'uris': [file_path.as_uri()]}
@@ -1045,6 +1052,15 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         print('PASS continuous paste keeps focus, waits for slow edits and stops on caret drift or read-only fields', flush=True)
         assert set_quick(None, True)['ok']
         assert set_quick('Control+1', True)['ok']
+        # The original resize used five text rows. File rows now include a path,
+        # so compare the fitted height for the same history across the restart.
+        popup('ctrl+1', at_edge=False)
+        wait(lambda: viewport(execute)[0] == panel_size[0] and (box := execute(layout))
+             and box['overflow'] == 0 and 0 <= box['gap'] <= 9, 'final history fits the saved width')
+        fitted_size = viewport(execute)
+        print('Quick Paste fitted sizes for text and final history:', panel_size, fitted_size, flush=True)
+        xdo('key', 'Escape')
+        wait(lambda: invoke_current('quick_paste_snapshot')['value'] is None, 'panel closed before restart')
         print('PASS Quick Paste regressions: Dvorak final key, visible manual paste feedback after focus loss and user-only size persistence', flush=True)
 
         print('PASS Quick Paste: native settings, three actual paste formats, held modifiers, numeric and letter expansion, slot ACL, pinned filtering, Escape/focus cancellation and edge placement', flush=True)
@@ -1053,7 +1069,7 @@ def run(invoke, invoke_current, execute, click, close_settings, switch_window, w
         return {
             'preferences': action('quick_paste_settings')['preferences'],
             'settingsSize': settings_size,
-            'panelSize': panel_size,
+            'panelSize': fitted_size,
         }
     finally:
         if source:

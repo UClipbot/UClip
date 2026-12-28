@@ -332,16 +332,40 @@ async fn quick_search_distinguishes_notes_and_individual_file_paths_from_the_pay
         .unwrap();
     let prefix = if cfg!(windows) { "C:\\tmp\\" } else { "/tmp/" };
     let files = vec![format!("{prefix}v1x2"), format!("{prefix}V1.2.txt")];
-    service
+    let file_id = service
         .capture(ClipPayload::Files(files.clone()))
         .await
         .unwrap()
         .unwrap();
+    let normal = service.quick_paste_slots(false, 5).await.unwrap();
+    assert_eq!(normal[0].item.text, files[0]);
+    assert_eq!(normal[0].item.file_count, Some(2));
+    assert_eq!(
+        service
+            .read_quick_paste_slot(normal[0].id.clone(), normal[0].revision.clone())
+            .await
+            .unwrap(),
+        ClipPayload::Files(files.clone())
+    );
+    service
+        .update_clip_note(UpdateClipNote {
+            id: file_id,
+            expected_revision: normal[0].revision.clone(),
+            note: Some("attachment".into()),
+        })
+        .await
+        .unwrap();
+    let by_note = service
+        .search_quick_paste_slots("attachment".into(), false, 5, || true)
+        .await
+        .unwrap();
+    assert_eq!(by_note[0].item.text, files[0]);
     let slots = service
         .search_quick_paste_slots("v1.2".into(), false, 5, || true)
         .await
         .unwrap();
     assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0].item.text, files[1]);
     let file = slots[0].item.search_match.as_ref().unwrap();
     assert_eq!(file.field, QuickPasteMatchField::Content);
     assert_eq!(file.preview, files[1]);
