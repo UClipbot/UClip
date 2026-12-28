@@ -104,7 +104,7 @@ Linux 用户可以用系统包管理器安装 `.deb` 或 `.rpm`。使用 AppImag
 | 查看完整内容 | <kbd>Space</kbd> |
 | 显示或隐藏搜索与筛选 | <kbd>Ctrl</kbd>+<kbd>F</kbd> / <kbd>⌘</kbd>+<kbd>F</kbd> |
 | 打开设置 | <kbd>Ctrl</kbd>+<kbd>,</kbd> / <kbd>⌘</kbd>+<kbd>,</kbd> |
-| 删除所选记录 | <kbd>Delete</kbd> |
+| 删除历史列表中的所选记录 | <kbd>Delete</kbd> / <kbd>Backspace</kbd> |
 | 返回、清空搜索或隐藏窗口 | <kbd>Esc</kbd> |
 
 ### 使用说明

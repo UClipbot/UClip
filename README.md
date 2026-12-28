@@ -104,7 +104,7 @@ To skip short copies, enable **Filter short text** in **Settings → Capture** a
 | View full content | <kbd>Space</kbd> |
 | Show or hide search & filters | <kbd>Ctrl</kbd>+<kbd>F</kbd> / <kbd>⌘</kbd>+<kbd>F</kbd> |
 | Open Settings | <kbd>Ctrl</kbd>+<kbd>,</kbd> / <kbd>⌘</kbd>+<kbd>,</kbd> |
-| Delete selected record | <kbd>Delete</kbd> |
+| Delete selected history items | <kbd>Delete</kbd> / <kbd>Backspace</kbd> |
 | Go back, clear search, or hide window | <kbd>Esc</kbd> |
 
 ### Workflow Notes

@@ -4,6 +4,7 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { safeError } from './client';
 import { createRefreshScheduler, sameClipboardStatus } from './historyRefresh';
+import { createRowDeletions } from './rowDeletions';
 import { useClipDetail } from './useClipDetail';
 import { HISTORY_BATCH, MAX_CACHED_ROWS, missingWindow, type HistoryRange } from './historyWindow';
 import { omitHistoryRows } from './selection';
@@ -158,6 +159,7 @@ export function useHistory(
   const [visibleImages, setVisibleImages] = useState<readonly string[]>([]);
   const [mutating, setMutating] = useState(false);
   const [historyDeletion, setHistoryDeletion] = useState<HistoryDeletion>();
+  const rowDeletions = useRef<ReturnType<typeof createRowDeletions> | null>(null);
   const statusGeneration = useRef(0);
   const collectionsRevision = useRef<string>(undefined);
   const mutation = useRef(false);
@@ -189,13 +191,14 @@ export function useHistory(
   const pending = native && !settingsOnly && (mutating || (!fresh && !queryError));
   const loadingWindow = !!windowTarget && !pending && !queryError;
   const page = matching ?? (!queryError && result?.filters === filterScope ? result : undefined);
-  // Keep confirmed removals hidden while the viewport still displays an older snapshot.
+  // Pending and confirmed removals share the original snapshot's coordinates.
   const removedPositions =
     historyDeletion &&
     page?.key === historyDeletion.key &&
     page.revision === historyDeletion.revision
       ? historyDeletion.positions
       : undefined;
+  const canQueueDeletion = sameVisit && !!rowDeletions.current?.matches(matching);
   const displayedScope = page?.scope ?? queryScope;
   const requestRange = useCallback(
     ({ start, end }: HistoryRange) => {
@@ -317,7 +320,7 @@ export function useHistory(
                 undefined,
                 streamFirstPage
                   ? (page) => {
-                      if (active && !finished)
+                      if (active && !finished && !mutation.current)
                         setResult({
                           filters: filterScope,
                           scope: queryScope,
@@ -333,7 +336,7 @@ export function useHistory(
                   : undefined,
               );
         finished = true;
-        if (!active) return;
+        if (!active || mutation.current) return;
         let rows = cacheRows(undefined, head, 0);
         // Refresh the region being read together with the new total, so a
         // recently captured record does not displace the reader's anchor.
@@ -359,7 +362,7 @@ export function useHistory(
             rows = cacheRows(rows, next, offset);
           }
         }
-        if (active)
+        if (active && !mutation.current)
           setResult({
             filters: filterScope,
             scope: queryScope,
@@ -373,7 +376,7 @@ export function useHistory(
           });
       } catch (error) {
         finished = true;
-        if (!active) return;
+        if (!active || mutation.current) return;
         const reason = safeError(error);
         setFailure({ key: loadKey, message: reason.message });
         if (reason.code === 'conflict') void refresh();
@@ -562,42 +565,55 @@ export function useHistory(
     await refresh();
     return result;
   }
-  async function mutateHistory<T>(command: string, request: unknown) {
+  function beginHistoryMutation() {
     if (mutation.current) throw safeError({ code: 'busy' });
     mutation.current = true;
     statusGeneration.current++;
     setMutating(true);
+  }
+  function finishHistoryMutation() {
+    mutation.current = false;
+    if (mounted.current) {
+      setMutating(false);
+      setQueryEpoch((epoch) => epoch + 1);
+    }
+  }
+  async function mutateHistory<T>(command: string, request: unknown) {
+    beginHistoryMutation();
     try {
       return await invoke<T>(command, { request, exclusionGeneration: exclusions?.generation });
     } finally {
       try {
         await refresh(true);
       } finally {
-        mutation.current = false;
-        if (mounted.current) {
-          setMutating(false);
-          setQueryEpoch((epoch) => epoch + 1);
-        }
+        finishHistoryMutation();
       }
     }
   }
-  async function changeDeletion(request: ChangeClipDeletion, position?: number) {
-    if (mutation.current) throw safeError({ code: 'busy' });
-    const deletion =
-      position !== undefined && page
-        ? {
-            key: page.key,
-            revision: page.revision,
-            positions: new Map([[request.id, position]]),
-          }
-        : undefined;
-    if (deletion) setHistoryDeletion(deletion);
-    try {
-      return await mutateHistory<ClipDeletionSnapshot>('change_clip_deletion', request);
-    } catch (error) {
-      if (deletion) setHistoryDeletion((current) => (current === deletion ? undefined : current));
-      throw error;
+  async function changeRowDeletion(request: ChangeClipDeletion, position?: number) {
+    if (!sameVisit) throw safeError({ code: 'conflict' });
+    if (removedPositions?.has(request.id)) return;
+    if (!rowDeletions.current) {
+      const { key, revision } = matching;
+      beginHistoryMutation();
+      rowDeletions.current = createRowDeletions(matching, removedPositions, {
+        project: (positions) => setHistoryDeletion({ key, revision, positions }),
+        write: (request) => {
+          // Invalidate a forced refresh that started between two clicks.
+          statusGeneration.current++;
+          return invoke<ClipDeletionSnapshot>('change_clip_deletion', {
+            request,
+            exclusionGeneration: exclusions?.generation,
+          });
+        },
+        refresh: () => refresh(true),
+        finish: () => {
+          rowDeletions.current = null;
+          finishHistoryMutation();
+        },
+      });
     }
+    return rowDeletions.current.enqueue(matching, request, position);
   }
   async function changeDeletions(
     request: ChangeClipDeletion[],
@@ -745,7 +761,10 @@ export function useHistory(
       : page?.revision,
     updatePolicy,
     importCurrentClipboard: () => mutateHistory<boolean>('import_current_clipboard', undefined),
-    changeDeletion,
+    canQueueDeletion,
+    changeRowDeletion,
+    changeDeletion: (request: ChangeClipDeletion) =>
+      mutateHistory<ClipDeletionSnapshot>('change_clip_deletion', request),
     changeDeletions,
     savingDeletions: !!historyDeletion && mutating,
     createCollection: (name: string) =>

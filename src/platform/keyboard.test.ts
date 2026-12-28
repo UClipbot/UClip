@@ -6,7 +6,9 @@ import {
   clampHistoryIndex,
   decodeViHistoryKey,
   DEFAULT_KEYS,
+  formatRemovalKey,
   matchesKey,
+  matchesRemovalKey,
   resolvePendingHistoryTarget,
   VI_PREFIX_TIMEOUT_MS,
   type PendingHistoryTarget,
@@ -32,6 +34,33 @@ const viKey = (key: string, extra: Partial<ViKeyEvent> = {}): ViKeyEvent => ({
   ...extra,
 });
 describe('window shortcut boundaries', () => {
+  it('matches distinct unmodified presses of Delete and Backspace on all platforms', () => {
+    expect(formatRemovalKey(DEFAULT_KEYS)).toBe('Delete / Backspace');
+    for (const mac of [false, true]) {
+      for (const key of ['Delete', 'Backspace']) {
+        const press = { ...event, key, code: key, ctrlKey: false };
+        expect(matchesRemovalKey(press, DEFAULT_KEYS, mac)).toBe(true);
+        expect(matchesRemovalKey({ ...press, code: '' }, DEFAULT_KEYS, mac)).toBe(true);
+        for (const flag of ['ctrlKey', 'metaKey', 'altKey', 'shiftKey', 'isComposing', 'repeat']) {
+          expect(matchesRemovalKey({ ...press, [flag]: true }, DEFAULT_KEYS, mac)).toBe(false);
+        }
+      }
+    }
+    const numpad = { ...event, code: 'NumpadDecimal', ctrlKey: false };
+    expect(matchesRemovalKey({ ...numpad, key: 'Delete' }, DEFAULT_KEYS, false)).toBe(true);
+    expect(matchesRemovalKey({ ...numpad, key: '.' }, DEFAULT_KEYS, false)).toBe(false);
+  });
+  it('respects reassigned deletion and Backspace shortcuts', () => {
+    const backspace = { ...event, code: 'Backspace', ctrlKey: false };
+    const reassigned = { ...DEFAULT_KEYS, preview: { ...DEFAULT_KEYS.preview, code: 'Backspace' } };
+    expect(formatRemovalKey(reassigned)).toBe('Delete');
+    expect(matchesRemovalKey(backspace, reassigned, false)).toBe(false);
+    const custom = { ...DEFAULT_KEYS, remove: { ...DEFAULT_KEYS.remove, code: 'F6' } };
+    expect(formatRemovalKey(custom)).toBe('F6');
+    expect(matchesRemovalKey(backspace, custom, false)).toBe(false);
+    expect(matchesRemovalKey({ ...backspace, code: 'Delete' }, custom, false)).toBe(false);
+    expect(matchesRemovalKey({ ...backspace, code: 'F6' }, custom, false)).toBe(true);
+  });
   it('uses the platform primary key and refuses IME and repeated copy actions', () => {
     expect(matchesKey(event, DEFAULT_KEYS.search, false)).toBe(true);
     expect(matchesKey(event, DEFAULT_KEYS.search, true)).toBe(false);

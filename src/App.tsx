@@ -132,8 +132,10 @@ import {
   clampHistoryIndex,
   decodeViHistoryKey,
   formatKey,
+  formatRemovalKey,
   isViHistoryFocusTarget,
   matchesKey,
+  matchesRemovalKey,
   resolvePendingHistoryTarget,
   type HistoryKeyAction,
   type HistoryKeymap,
@@ -664,8 +666,22 @@ export function App({
     result.pending,
     result.error,
   ]);
+  // Keep the next selection visible and actionable between distinct key presses.
+  // Never infer a deletion target from the vacated index or an unloaded row.
+  const neighbourIndex =
+    pendingRemoval?.query === selectionQuery &&
+    pendingRemoval.id &&
+    !batchBusy &&
+    (live.canQueueDeletion || pendingRemoval.confirmed)
+      ? positions.get(pendingRemoval.id)
+      : undefined;
+  const neighbour = neighbourIndex === undefined ? undefined : itemsByPosition.get(neighbourIndex);
   const selectionEntries =
-    selection.scope === selectionScope && !pendingRemoval?.confirmed ? selection.entries : [];
+    neighbour && neighbourIndex !== undefined
+      ? [{ clip: neighbour, index: neighbourIndex }]
+      : selection.scope === selectionScope && !pendingRemoval?.confirmed
+        ? selection.entries
+        : [];
   const selectedClips = appearance.native
     ? selectionEntries.map(({ clip }) => clip)
     : result.items.filter((clip) => selectionEntries.some((entry) => entry.clip.id === clip.id));
@@ -741,8 +757,8 @@ export function App({
     setPendingRemoval((target) => (success && target ? { ...target, confirmed: true } : null));
   }
   async function removeSelected() {
-    if (!ready || batchLock.current || copying.current || live.mutating || !selectedClips.length)
-      return;
+    if (batchLock.current || copying.current || !selectedClips.length) return;
+    if (!ready && !(canRemoveRow && neighbour)) return;
     if (selectedClips.length === 1) {
       removeClip(selectedClips[0]!);
       return;
@@ -952,6 +968,7 @@ export function App({
       ]
     : Object.entries(viewTitles).map(([value, label]) => ({ value, label: t(label) }));
   const ready = !result.error && (appearance.native ? live.rowsReady : !result.pending);
+  const canRemoveRow = ready || (!result.error && live.canQueueDeletion);
   const historyReady = ready && !result.pending;
   const exclusionBusy = (!ready && !result.error) || batchBusy || live.mutating;
   function changeResultExclusions(action: Parameters<typeof updateExclusions>[0]) {
@@ -1099,12 +1116,14 @@ export function App({
     });
   }
   async function deleteNativeClip(clip: Clip) {
-    if (!ready || live.mutating || !clip.revision) return;
+    if (!canRemoveRow || !clip.revision) return;
+    // Retire the previous undo while the next write owns the history lock.
+    setToast((current) => (current?.undo ? null : current));
     const index =
       positions.get(clip.id) ?? selectionEntries.find((entry) => entry.clip.id === clip.id)?.index;
     prepareRemovalFocus(index === undefined ? [] : [index]);
     try {
-      const deleted = await live.changeDeletion(
+      const outcome = await live.changeRowDeletion(
         {
           id: clip.id,
           expectedRevision: clip.revision,
@@ -1112,17 +1131,28 @@ export function App({
         },
         index,
       );
-      finishRemovalFocus(true);
+      if (!outcome) return;
+      const { last: deleted, completed, total, failure } = outcome;
+      finishRemovalFocus(deleted?.id === clip.id);
+      if (!deleted) {
+        setToast({ message: safeError(failure).message });
+        return;
+      }
+      const partial = failure
+        ? t('batch_partial', { 0: completed, 1: total, 2: t(failure.message) })
+        : undefined;
       if (preview) setPreview(null);
       if (clip.deleted) {
         const missingCollection =
           clip.collectionId &&
           !live.collections.some((collection) => collection.id === clip.collectionId);
-        setToast({ message: t(missingCollection ? 'restored_to_history' : 'record_restored') });
+        setToast({
+          message: partial ?? t(missingCollection ? 'restored_to_history' : 'record_restored'),
+        });
         return;
       }
       setToast({
-        message: t('deleted'),
+        message: partial ?? t('deleted'),
         undo: () => {
           void (async () => {
             try {
@@ -2585,7 +2615,11 @@ export function App({
           ? historyKeymap(event)
           : undefined;
       const isHistoryAction = (action: HistoryKeyAction) =>
-        mappedAction === undefined ? is(action) : mappedAction === action;
+        mappedAction !== undefined
+          ? mappedAction === action
+          : action === 'remove'
+            ? matchesRemovalKey(event, keys, modifier === '⌘')
+            : is(action);
       if (isHistoryAction('search') && (!inAiEditable || keys.search.primary || keys.search.alt)) {
         clearViPrefix();
         clearPendingTarget();
@@ -2643,7 +2677,7 @@ export function App({
         }
         return;
       }
-      if (withinList && isHistoryAction('remove') && (!appearance.native || view !== 'trash')) {
+      if (inList && isHistoryAction('remove') && view !== 'trash') {
         clearViPrefix();
         event.preventDefault();
         if (pendingTargetRef.current) return;
@@ -3681,6 +3715,7 @@ export function App({
                         setSelectedId(clip.id);
                       }}
                       onClick={(event) => {
+                        event.currentTarget.focus({ preventScroll: true });
                         selectClip(clip.id, event.shiftKey, event.ctrlKey || event.metaKey);
                       }}
                       onDoubleClick={(event) => {
@@ -3846,6 +3881,7 @@ export function App({
                         0: clip.title || clip.content.slice(0, 20),
                       })}
                       disabled={!ready || batchBusy || live.mutating}
+                      deleteDisabled={!canRemoveRow || batchBusy}
                       singleDisabled={selectedClips.length > 1}
                       showCopy={rowPreferences.display.inlineCopy}
                       showPin={rowPreferences.display.inlinePin}
@@ -5579,7 +5615,7 @@ export function App({
             </div>
             <div>
               <span>{t('delete_record_list_focus')}</span>
-              <kbd>{formatKey(activeKeys.remove, modifier)}</kbd>
+              <kbd>{formatRemovalKey(activeKeys, modifier)}</kbd>
             </div>
             <div>
               <span>{t('close_panel_or_hide_search')}</span>

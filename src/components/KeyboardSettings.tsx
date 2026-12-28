@@ -1,7 +1,13 @@
 import { t } from '../i18n';
 import { useEffect, useRef, useState } from 'react';
 import type { KeyBindings, KeyboardSnapshot, UpdateKeyBindings } from '../generated/contracts';
-import { DEFAULT_KEYS, bindingError, formatKey, keyLabels } from '../platform/keyboard';
+import {
+  DEFAULT_KEYS,
+  bindingError,
+  formatKey,
+  formatRemovalKey,
+  keyLabels,
+} from '../platform/keyboard';
 import { safeError } from '../platform/client';
 
 export function KeyboardSettings({
@@ -109,7 +115,11 @@ export function KeyboardSettings({
                 setRecording(null);
               }}
             >
-              {recording === action ? t('press_keys') : formatKey(draft[action], primary)}
+              {recording === action
+                ? t('press_keys')
+                : action === 'remove'
+                  ? formatRemovalKey(draft, primary)
+                  : formatKey(draft[action], primary)}
             </button>
           </div>
         ))}

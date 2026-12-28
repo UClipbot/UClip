@@ -64,7 +64,7 @@ try {
     .locator('.clip-row:not(.selected)')
     .first()
     .getAttribute('data-clip-id');
-  await page.keyboard.press('Delete');
+  await page.keyboard.press('Backspace');
   await page.waitForFunction(
     (before) => document.querySelectorAll('[data-row-main]').length === before - 2,
     before,
@@ -81,6 +81,7 @@ try {
   await page.locator('.history-scroll').evaluate((element) => element.click());
   assert.equal(await page.locator('.clip-row.selected').count(), 0);
   await page.keyboard.press('Delete');
+  await page.keyboard.press('Backspace');
   assert.equal(await rows.count(), before);
   await page.keyboard.press('Space');
   assert.equal(await page.locator('.detail-panel').count(), 0);
@@ -118,6 +119,23 @@ try {
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'search text');
   await page.locator('#history-search').fill('');
   await rows.first().waitFor();
+  // Editing in search never deletes the selected list item.
+  await rows.first().click();
+  await search.focus();
+  await page.keyboard.press('Backspace');
+  await page.keyboard.press('Delete');
+  assert.equal(await rows.count(), before);
+  assert.equal(await page.locator('.clip-row.selected').count(), 1);
+  await search.fill('abc');
+  await page.keyboard.press('Backspace');
+  await page.keyboard.press('Home');
+  await page.keyboard.press('Delete');
+  assert.equal(await search.inputValue(), 'b');
+  await search.fill('');
+  await page.waitForFunction(
+    (before) => document.querySelectorAll('[data-row-main]').length === before,
+    before,
+  );
   await textRows.nth(0).click();
   await textRows.nth(1).click({ modifiers: ['ControlOrMeta'] });
   await textRows.nth(0).click({ button: 'right' });
@@ -140,8 +158,11 @@ try {
     .locator('.clip-row')
     .evaluateAll((nodes) => nodes.map((node) => node.dataset.clipId));
   await rows.nth(1).click();
-  for (const id of [clipIds[2], clipIds[3]]) {
-    await page.keyboard.press('Delete');
+  for (const [key, id] of [
+    ['Delete', clipIds[2]],
+    ['Backspace', clipIds[3]],
+  ]) {
+    await page.keyboard.press(key);
     await waitForFocusedClip(id);
   }
   await page.keyboard.press('Shift+ArrowDown');
@@ -188,7 +209,7 @@ try {
   await toolbar.waitFor();
   assert.deepEqual(errors, []);
   console.log(
-    'PASS multi-selection: light/dark, toggle/range/arrows/select-all, merged copy shortcut, consecutive Delete/focus/undo, minimal context menu, blank deselection, native input copy, query reset',
+    'PASS multi-selection: light/dark, toggle/range/arrows/select-all, merged copy shortcut, consecutive Delete/Backspace/focus/undo, minimal context menu, blank deselection, native input copy, query reset',
   );
 } finally {
   await browser.close();

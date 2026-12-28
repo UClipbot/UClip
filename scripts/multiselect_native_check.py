@@ -151,3 +151,54 @@ def run(invoke, execute, click, wait, env):
     wait(recorded_copies, 'both clipboard changes are recorded after the batch')
     print('PASS: native Ctrl+C merged text clipboard without history insertion, blank deselection, Delete/undo, rejected batch leaves clipboard intact, real second-delete revision conflict and partial undo; actual merged text received by external GTK app', flush=True)
     print('PASS: two native clipboard changes are retained while a batch is waiting for SQLite', flush=True)
+    check_row_deletions(action, execute, click, key, wait, database)
+
+
+def check_row_deletions(action, execute, click, key, wait, database):
+    ids = [action('create_text', text=f'rapid delete {i}') for i in range(5)][::-1]
+
+    def visible():
+        return execute('return [...document.querySelectorAll(".clip-row")].map(row => row.dataset.clipId).filter(id => arguments[0].includes(id))', [ids])
+
+    def settled():
+        return execute('return document.querySelector(".history-scroll").getAttribute("aria-busy") === "false"')
+
+    wait(lambda: settled() and visible() == ids, 'rapid deletion fixture')
+    remaining = ids.copy()
+    with sqlite3.connect(database, isolation_level=None) as writer:
+        writer.execute('BEGIN IMMEDIATE')
+        # Later clicks use shifted indices. All three must work before the first commit.
+        for index in [0, 1, 0]:
+            target = remaining.pop(index)
+            selector = f'[data-clip-id="{target}"] .row-delete'
+            assert execute('return !document.querySelector(arguments[0]).disabled', [selector])
+            click(selector)
+            wait(lambda: visible() == remaining, 'optimistic removal of only the clicked row', timeout=1)
+            assert execute('return document.querySelector(".row-pin").disabled')
+        assert writer.execute('SELECT count(*) FROM clips WHERE deleted=0 AND id IN (?,?,?,?,?)', ids).fetchone()[0] == 5
+        writer.rollback()
+    wait(lambda: settled() and visible() == remaining and execute('return !!document.querySelector(".toast .text-button")'), 'all three deletions committed')
+    wait(lambda: execute('return document.querySelector(".clip-row.selected")?.dataset.clipId') == remaining[0],
+         'selection follows the last removal')
+    click('.toast .text-button')
+    wait(lambda: settled() and visible() == [ids[1], *remaining], 'undo restores only the last click')
+    print('PASS: inline deletes remain responsive while SQLite is locked, preserving order, focus and single undo', flush=True)
+
+    # A programmatic click also covers WebViews that do not focus a clicked button.
+    execute('document.querySelector(arguments[0]).click()', [f'[data-clip-id="{ids[1]}"] [data-row-main]'])
+    assert execute('return document.activeElement.matches("[data-row-main][aria-pressed=true]")')
+    with sqlite3.connect(database, isolation_level=None) as writer:
+        writer.execute('BEGIN IMMEDIATE')
+        for shortcut, expected in [('BackSpace', remaining), ('Delete', remaining[1:]), ('BackSpace', [])]:
+            key(shortcut)
+            wait(lambda: visible() == expected, f'{shortcut} removed exactly one item', timeout=1)
+            if expected:
+                assert execute('return document.querySelector(".clip-row.selected")?.dataset.clipId') == expected[0]
+            execute('''document.activeElement.dispatchEvent(new KeyboardEvent("keydown",
+                {key:"Backspace",code:"Backspace",repeat:true,bubbles:true,cancelable:true}))''')
+            assert visible() == expected, 'holding Backspace must not remove the next item'
+        writer.rollback()
+    wait(lambda: settled() and not visible(), 'all three separate keypresses committed')
+    click('.toast .text-button')
+    wait(lambda: settled() and visible() == [ids[4]], 'undo restores only the last keyboard deletion')
+    print('PASS: distinct Backspace/Delete presses follow the selection before SQLite commits', flush=True)

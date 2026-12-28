@@ -8,6 +8,7 @@ type RowActions = {
   expanded: boolean;
   label: string;
   disabled?: boolean;
+  deleteDisabled?: boolean;
   singleDisabled?: boolean;
   showCopy?: boolean;
   showPin?: boolean;
@@ -28,6 +29,7 @@ export function ClipRowActions({
   expanded,
   label,
   disabled,
+  deleteDisabled = disabled,
   singleDisabled,
   showCopy = true,
   showPin = true,
@@ -115,7 +117,7 @@ export function ClipRowActions({
         <button
           type="button"
           className="icon-button row-delete"
-          disabled={disabled || singleDisabled}
+          disabled={deleteDisabled || singleDisabled}
           title={remove}
           aria-label={remove}
           onClick={onDelete}

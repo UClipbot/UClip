@@ -166,25 +166,60 @@ export const keyLabels: Record<keyof KeyBindings, string> = {
   down: 'next_record',
   dismiss: 'back_clear_hide',
 };
+type ShortcutEvent = Pick<
+  KeyboardEvent,
+  'code' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey' | 'isComposing' | 'repeat'
+> & { key?: string };
+
 export function matchesKey(
-  event: Pick<
-    KeyboardEvent,
-    'code' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey' | 'isComposing' | 'repeat'
-  >,
+  event: ShortcutEvent,
   chord: KeyChord,
   mac: boolean,
   allowRepeat = false,
 ) {
+  let code = event.code === 'NumpadEnter' ? 'Enter' : event.code;
+  if (
+    (!code || code === 'Unidentified' || code === 'NumpadDecimal') &&
+    (event.key === 'Delete' || event.key === 'Backspace')
+  )
+    code = event.key;
   return (
     !event.isComposing &&
     (!event.repeat || allowRepeat) &&
-    (event.code === 'NumpadEnter' ? 'Enter' : event.code) === chord.code &&
+    code === chord.code &&
     (mac ? event.metaKey : event.ctrlKey) === chord.primary &&
     !(mac ? event.ctrlKey : event.metaKey) &&
     event.altKey === chord.alt &&
     event.shiftKey === chord.shift
   );
 }
+
+// Keep saved bindings authoritative. The default also works on keyboards
+// whose only deletion key produces Backspace.
+function backspaceRemoves(bindings: KeyBindings) {
+  const { code, primary, alt, shift } = bindings.remove;
+  return (
+    code === 'Delete' &&
+    !primary &&
+    !alt &&
+    !shift &&
+    !Object.values(bindings).some(
+      (key) => key.code === 'Backspace' && !key.primary && !key.alt && !key.shift,
+    )
+  );
+}
+
+export function matchesRemovalKey(event: ShortcutEvent, bindings: KeyBindings, mac: boolean) {
+  return (
+    matchesKey(event, bindings.remove, mac) ||
+    (matchesKey(event, plain('Backspace'), mac) && backspaceRemoves(bindings))
+  );
+}
+
+export function formatRemovalKey(bindings: KeyBindings, primary = 'Ctrl') {
+  return backspaceRemoves(bindings) ? 'Delete / Backspace' : formatKey(bindings.remove, primary);
+}
+
 export function formatKey(chord: KeyChord, primary = 'Ctrl') {
   const names: Record<string, string> = {
     Comma: ',',
