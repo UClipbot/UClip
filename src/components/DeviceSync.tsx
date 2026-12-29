@@ -6,6 +6,8 @@ import { safeError } from '../platform/client';
 type Peer = { id: string; address: string; pin: string };
 type Host = Peer & { addresses: string[]; png: string };
 type Report = {
+  setup_code?: string | null;
+  setup_sent?: boolean;
   remaining: number;
   successes: number;
   sent: number;
@@ -107,7 +109,8 @@ function Result({ report }: { report: Report | null }) {
   );
 }
 
-export function DeviceSync({ busy }: { busy: boolean }) {
+export function DeviceSync({ busy, canShareSetup }: { busy: boolean; canShareSetup: boolean }) {
+  const [includeConfig, setIncludeConfig] = useState(false);
   const [session, setSession] = useState<Host | Peer | null>(null);
   const [report, setReport] = useState<Report | null>(null);
   const [pending, setPending] = useState(false);
@@ -164,7 +167,22 @@ export function DeviceSync({ busy }: { busy: boolean }) {
   }
 
   function start(ip: string | null = null) {
-    void change(() => invoke<Host>('start_device_sync', { ip }));
+    void change(() =>
+      invoke<Host>('start_device_sync', { ip, includeConfig: canShareSetup && includeConfig }),
+    );
+  }
+
+  async function review(allow: boolean) {
+    if (!host || !report?.setup_code) return;
+    setPending(true);
+    try {
+      await invoke('review_device_setup', { id: host.id, code: report.setup_code, allow });
+      setReport(null);
+    } catch {
+      setNotice('device_retry');
+    } finally {
+      setPending(false);
+    }
   }
 
   async function perform(peer: Peer, save = false) {
@@ -237,6 +255,17 @@ export function DeviceSync({ busy }: { busy: boolean }) {
           )}
         </div>
         <p className="sync-muted-note">{t('device_scope')}</p>
+        {!session && mode === 'idle' && canShareSetup && (
+          <label className="sync-muted-note">
+            <input
+              type="checkbox"
+              checked={includeConfig}
+              disabled={pending}
+              onChange={(event) => setIncludeConfig(event.target.checked)}
+            />{' '}
+            {t('device_include_setup')}
+          </label>
+        )}
         {!session && mode === 'idle' && (
           <div className="sync-device-actions">
             <button
@@ -360,6 +389,30 @@ export function DeviceSync({ busy }: { busy: boolean }) {
                         : 'sync_storage_now',
                 )}
               </button>
+              {host && report?.setup_code && (
+                <div role="alert" className="sync-banner">
+                  <p>{t('device_check_setup', { 0: report.setup_code })}</p>
+                  <div className="sync-device-actions">
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={pending}
+                      onClick={() => void review(false)}
+                    >
+                      {t('device_deny_setup')}
+                    </button>
+                    <button
+                      type="button"
+                      className="primary-button"
+                      disabled={pending}
+                      onClick={() => void review(true)}
+                    >
+                      {t('device_allow_setup')}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {host && report?.setup_sent && <p role="status">{t('device_setup_sent')}</p>}
               <Result report={report} />
             </div>
           </div>

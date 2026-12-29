@@ -34,6 +34,7 @@
     "allow-start-device-sync",
     "allow-device-sync-status",
     "allow-stop-device-sync",
+    "allow-review-device-setup",
     "allow-connect-device-sync",
     "allow-save-sync-qr",
     "allow-arm-sync-camera",

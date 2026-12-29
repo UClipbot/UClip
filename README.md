@@ -250,7 +250,9 @@ Keep history synchronized across devices without a central UClip account. LAN sy
 
 On either device, open **Settings → Sync → Device sync** and choose **Show QR code**. On the other device on the same LAN, scan the code or select its image. Check the address and fingerprint, then choose **Sync now**. Choose **Sync again** within 10 minutes of generation. Stop sharing or leave the desktop sharing page to end the invitation early. Only show the code to devices you trust.
 
-The devices merge up to 100 recent unique texts of up to 64 KiB each. Desktop history is preserved. Pinned, filed and local-only desktop records are excluded. Scanning requires no passphrase, leaves sync groups unchanged and shares no group keys or server credentials.
+The devices merge up to 100 recent unique clips, including text up to 64 KiB and images up to 4,194,304 pixels. Desktop history is preserved. Pinned, filed and local-only desktop records are excluded. By default, scanning leaves sync groups unchanged and shares no group keys or server credentials.
+
+To connect Android to your existing SFTP or WebDAV storage, enable **Offer WebDAV or SFTP settings to Android after approval** before showing the code. On Android, scan it and select **Receive file sync settings**. Compare the six digits, then approve on desktop within 30 seconds. Verify the destination and group on Android and enable sync. The QR contains only a short-lived invitation. The pinned TLS connection transfers the server password and group key once after approval. Cloud tokens and WebDAV connections with a custom trust certificate are excluded. File sync includes recent text, images and categories.
 
 ### Setup Steps
 1. **Create & pair a group**: In **Settings → Sync**, create a sync group on one device and generate an 8-digit pairing code. Enter it on another device on the same network within two minutes. The one-time code transfers the sync key and saved WebDAV or SFTP credentials, except WebDAV profiles with custom certificates. Choose whether to **merge** existing local history or **replace** it with the group's history.

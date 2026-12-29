@@ -1,6 +1,6 @@
-//! Additive import for the bounded device text protocol. Its inventory
+//! Additive import for the bounded device protocol. Its inventory
 //! never describes deletes, mutations or membership in a desktop replica.
-use crate::{history, replica, AppError, CoreService, ErrorCode};
+use crate::{history, replica, AppError, ClipPayload, CoreService, ErrorCode};
 use rusqlite::{params, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,6 +16,75 @@ pub struct Text {
     pub id: Uuid,
     pub at: i64,
     pub text: String,
+}
+
+pub const MOBILE_PIXELS: u64 = 4 * 1024 * 1024;
+
+pub enum Offer {
+    Text(Text),
+    Image {
+        id: Uuid,
+        at: i64,
+        key: String,
+        fingerprint: [u8; 32],
+    },
+}
+
+pub enum Incoming {
+    Text(Text),
+    Image {
+        id: Uuid,
+        at: i64,
+        width: u32,
+        height: u32,
+        pixels: std::fs::File,
+    },
+}
+
+impl From<Text> for Incoming {
+    fn from(text: Text) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl Incoming {
+    fn unpack(self) -> Result<(Uuid, i64, ClipPayload), AppError> {
+        use std::io::{Read, Seek};
+        match self {
+            Self::Text(Text { id, at, text }) => {
+                if !(1..=TEXT_LIMIT).contains(&text.len()) {
+                    return Err(AppError::new(ErrorCode::InvalidInput));
+                }
+                Ok((id, at, ClipPayload::Text(text)))
+            }
+            Self::Image {
+                id,
+                at,
+                width,
+                height,
+                mut pixels,
+            } => {
+                let len = u64::from(width) * u64::from(height);
+                if !(1..=MOBILE_PIXELS).contains(&len) {
+                    return Err(AppError::new(ErrorCode::InvalidInput));
+                }
+                let mut rgba = vec![0; len as usize * 4];
+                pixels
+                    .rewind()
+                    .and_then(|()| pixels.read_exact(&mut rgba))
+                    .map_err(|_| AppError::new(ErrorCode::Unavailable))?;
+                Ok((
+                    id,
+                    at,
+                    ClipPayload::Image {
+                        width,
+                        height,
+                        rgba,
+                    },
+                ))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -47,25 +116,39 @@ fn remember(tx: &rusqlite::Transaction<'_>, id: Uuid) -> Result<bool, AppError> 
         == 1)
 }
 
-fn import(tx: &rusqlite::Transaction<'_>, incoming: Vec<Text>) -> Result<Merge, AppError> {
+fn import(tx: &rusqlite::Transaction<'_>, incoming: Vec<Incoming>) -> Result<Merge, AppError> {
     let policy = history::read_capture_policy(tx)?;
     let pattern = exclusion(&policy.exclude_pattern)?;
     let mut result = Merge::default();
     tx.execute_batch("SAVEPOINT mobile_import")?;
     // Only missing phone bodies are candidates. Check against the current library
     // so unrelated captures during transfer do not invalidate the exchange.
-    for Text { id, at, text } in incoming.into_iter().rev() {
-        if !(1..=history::now() + 300_000).contains(&at) || !(1..=TEXT_LIMIT).contains(&text.len())
-        {
+    for item in incoming.into_iter().rev() {
+        let (id, at, payload) = item.unpack()?;
+        if !(1..=history::now() + 300_000).contains(&at) {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
-        if pattern.as_ref().is_some_and(|p| p.is_match(&text)) || !remember(tx, id)? {
+        if pattern
+            .as_ref()
+            .is_some_and(|p| history::matches_capture_exclusion(&payload, p))
+            || !remember(tx, id)?
+        {
             continue;
         }
-        let exact = history::capture::text_fingerprint(&text);
+        let exact = payload.fingerprint();
+        let (kind, text, width, height, data) = match &payload {
+            ClipPayload::Text(text) => ("text", text.as_str(), None, None, &[][..]),
+            ClipPayload::Image {
+                width,
+                height,
+                rgba,
+            } => ("image", "", Some(*width), Some(*height), rgba.as_slice()),
+            ClipPayload::Files(_) => return Err(AppError::new(ErrorCode::Restricted)),
+        };
         let existing: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM clips WHERE fingerprint=? AND kind='text' AND text=?)",
-            params![exact, text],
+            "SELECT EXISTS(SELECT 1 FROM clips c WHERE fingerprint=? AND kind=? AND text=?
+                AND width IS ? AND height IS ? AND coalesce((SELECT data FROM clip_blobs WHERE id=c.id),c.data)=?)",
+            params![exact, kind, text, width, height, data],
             |r| r.get(0),
         )?;
         if existing {
@@ -73,11 +156,19 @@ fn import(tx: &rusqlite::Transaction<'_>, incoming: Vec<Text>) -> Result<Merge, 
         }
         let local_id = Uuid::new_v4().to_string();
         tx.execute(
-            "INSERT INTO clips(id,kind,text,data,fingerprint,captured_at,sequence,origin,revision,source_app)
-             VALUES(?1,'text',?2,X'',?3,?4,(SELECT revision+1 FROM history_meta WHERE singleton=1),'capture',0,'UClip')",
-            params![local_id, text, exact, at],
+            "INSERT INTO clips(id,kind,text,data,width,height,fingerprint,captured_at,sequence,origin,revision,source_app)
+             VALUES(?1,?2,?3,X'',?4,?5,?6,?7,(SELECT revision+1 FROM history_meta WHERE singleton=1),'capture',0,'UClip')",
+            params![local_id, kind, text, width, height, exact, at],
         )?;
-        history::capture::set_text_key(tx, &local_id, &history::capture::text_key(&text, &exact))?;
+        if kind == "text" {
+            history::capture::set_text_key(
+                tx,
+                &local_id,
+                &history::capture::text_key(text, &exact),
+            )?;
+        } else {
+            history::set_clip_blob(tx, &local_id, data)?;
+        }
         tx.execute(
             "UPDATE history_meta SET revision=revision+1 WHERE singleton=1",
             [],
@@ -89,7 +180,7 @@ fn import(tx: &rusqlite::Transaction<'_>, incoming: Vec<Text>) -> Result<Merge, 
             if error.code != ErrorCode::LimitExceeded {
                 return Err(error);
             }
-            // Let the phone keep its new texts and receive our exports. Roll back
+            // Let the phone keep its new items and receive our exports. Roll back
             // both the local additions and their receipts to allow a later retry.
             tx.execute_batch("ROLLBACK TO mobile_import")?;
             result.deferred = std::mem::take(&mut result.added);
@@ -104,6 +195,22 @@ impl CoreService {
         &self,
         exclude: impl Fn(&str) -> bool + Send + 'static,
     ) -> Result<Vec<Text>, AppError> {
+        Ok(self
+            .mobile_offers(false, exclude)
+            .await?
+            .into_iter()
+            .filter_map(|item| match item {
+                Offer::Text(text) => Some(text),
+                Offer::Image { .. } => None,
+            })
+            .collect())
+    }
+
+    pub async fn mobile_offers(
+        &self,
+        media: bool,
+        exclude: impl Fn(&str) -> bool + Send + 'static,
+    ) -> Result<Vec<Offer>, AppError> {
         self.history_read_only(move |conn| {
             let tx = conn.unchecked_transaction()?;
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -111,45 +218,70 @@ impl CoreService {
             let pattern = exclusion(&policy.exclude_pattern)?;
             // Sort only keys. A large desktop history may contain many MiB of text.
             let mut query = tx.prepare(
-                "SELECT id,captured_at FROM clips c WHERE deleted=0 AND pinned=0
-                 AND collection IS NULL AND kind='text' AND octet_length(text) BETWEEN 1 AND ?1
+                "SELECT id,captured_at,kind,fingerprint FROM clips c WHERE deleted=0 AND pinned=0
+                 AND collection IS NULL AND ((kind='text' AND octet_length(text) BETWEEN 1 AND ?1)
+                 OR (?3 AND kind='image' AND width*height BETWEEN 1 AND ?4))
                  AND captured_at>0 AND captured_at<=?2
                  AND NOT EXISTS (SELECT 1 FROM replica_local_clips l WHERE l.id=c.id)
                  ORDER BY captured_at DESC, id",
             )?;
-            let mut rows = query.query(params![TEXT_LIMIT as i64, history::now() + 300_000])?;
+            let mut rows = query.query(params![
+                TEXT_LIMIT as i64,
+                history::now() + 300_000,
+                media,
+                MOBILE_PIXELS as i64
+            ])?;
             let mut read = tx.prepare("SELECT text FROM clips WHERE id=?")?;
             let mut seen = HashSet::new();
-            let mut texts = Vec::new();
+            let mut offers = Vec::new();
             while let Some(row) = rows.next()? {
                 if Instant::now() >= deadline {
                     break;
                 }
                 let key: String = row.get(0)?;
                 let at: i64 = row.get(1)?;
-                let text: String = read.query_row([&key], |r| r.get(0))?;
-                if exclude(&text)
-                    || pattern.as_ref().is_some_and(|p| p.is_match(&text))
-                    || !seen.insert(Sha256::digest(text.as_bytes()))
-                {
+                let image = row.get::<_, String>(2)? == "image";
+                let mut version = Sha256::new()
+                    .chain_update(&key)
+                    .chain_update(at.to_be_bytes());
+                let (text, hash): (Option<String>, [u8; 32]) = if image {
+                    let hash = row
+                        .get::<_, Vec<u8>>(3)?
+                        .try_into()
+                        .map_err(|_| AppError::new(ErrorCode::SyncData))?;
+                    version.update(hash);
+                    (None, hash)
+                } else {
+                    let text: String = read.query_row([&key], |r| r.get(0))?;
+                    if exclude(&text) || pattern.as_ref().is_some_and(|p| p.is_match(&text)) {
+                        continue;
+                    }
+                    version.update(text.as_bytes());
+                    let hash = Sha256::digest(text.as_bytes()).into();
+                    (Some(text), hash)
+                };
+                if !seen.insert(hash) {
                     continue;
                 }
                 // Phone UUIDs identify immutable versions. Editing or recapturing
-                // text on a desktop can change the body or time under the same ID.
-                let digest = Sha256::new()
-                    .chain_update(key)
-                    .chain_update(at.to_be_bytes())
-                    .chain_update(text.as_bytes())
-                    .finalize();
+                // a desktop clip can change the body or time under the same ID.
                 let mut bytes = [0; 16];
-                bytes.copy_from_slice(&digest[..16]);
+                bytes.copy_from_slice(&version.finalize()[..16]);
                 let id = uuid::Builder::from_custom_bytes(bytes).into_uuid();
-                texts.push(Text { id, at, text });
-                if texts.len() == WINDOW {
+                offers.push(match text {
+                    Some(text) => Offer::Text(Text { id, at, text }),
+                    None => Offer::Image {
+                        id,
+                        at,
+                        key,
+                        fingerprint: hash,
+                    },
+                });
+                if offers.len() == WINDOW {
                     break;
                 }
             }
-            Ok(texts)
+            Ok(offers)
         })
         .await
     }
@@ -158,7 +290,7 @@ impl CoreService {
     /// that the user has since edited, trashed or permanently removed.
     pub async fn merge_mobile(
         &self,
-        incoming: Vec<Text>,
+        incoming: Vec<impl Into<Incoming> + Send + 'static>,
         shared: Vec<Uuid>,
         active: impl Fn() -> bool + Send + 'static,
     ) -> Result<Merge, AppError> {
@@ -180,7 +312,7 @@ impl CoreService {
             for id in shared {
                 remember(&tx, id)?;
             }
-            let result = import(&tx, incoming)?;
+            let result = import(&tx, incoming.into_iter().map(Into::into).collect())?;
             if !active() {
                 return Err(AppError::new(ErrorCode::Conflict));
             }

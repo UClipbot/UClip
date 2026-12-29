@@ -1,5 +1,5 @@
 //! Wire format shared with Android RecentSync. Frames are big-endian u32
-//! lengths, followed by UTF-8 bytes. Only missing winning bodies cross the wire.
+//! lengths, followed by UTF-8 or negotiated PNG bytes. Only missing winning bodies cross the wire.
 use super::{invalid, unavailable, Lease, Profile};
 use crate::clipboard::is_sync_credential;
 use serde::{Deserialize, Serialize};
@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uclip_core::{
-    mobile::{Merge, Text, TEXT_LIMIT, WINDOW},
-    AppError, ErrorCode,
+    mobile::{Incoming, Merge, Offer, Text, MOBILE_PIXELS, TEXT_LIMIT, WINDOW},
+    AppError, ClipPayload, ErrorCode,
 };
 use uuid::Uuid;
 
@@ -19,6 +19,8 @@ struct Info {
     at: i64,
     hash: String,
     sensitive: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    image: bool,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -26,18 +28,101 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 impl Info {
-    fn of(text: &Text) -> Self {
+    fn of(item: &Offer) -> Self {
+        let (id, at, hash, image) = match item {
+            Offer::Text(text) => (text.id, text.at, digest(text.text.as_bytes()), false),
+            Offer::Image {
+                id,
+                at,
+                fingerprint,
+                ..
+            } => (*id, *at, hex(fingerprint), true),
+        };
         Self {
-            id: text.id.to_string(),
-            at: text.at,
-            hash: digest(text.text.as_bytes()),
+            id: id.to_string(),
+            at,
+            hash,
             sensitive: false,
+            image,
         }
     }
 
     fn uuid(&self) -> Result<Uuid, AppError> {
         Uuid::parse_str(&self.id).map_err(|_| invalid())
     }
+}
+
+const PNG_LIMIT: usize = 18 * 1024 * 1024;
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(&mut encoded, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    encoded
+}
+
+fn encode_image(payload: ClipPayload, expected: [u8; 32]) -> Result<Vec<u8>, AppError> {
+    use image::ImageEncoder;
+    if payload.fingerprint() != expected {
+        return Err(invalid());
+    }
+    let ClipPayload::Image {
+        width,
+        height,
+        rgba,
+    } = payload
+    else {
+        return Err(invalid());
+    };
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|_| invalid())?;
+    if png.len() > PNG_LIMIT {
+        return Err(invalid());
+    }
+    Ok(png)
+}
+
+// Stage one verified payload at a time. An interrupted exchange must not import a
+// partial window, and a 100-image window must not require 100 bitmaps in memory.
+fn stage_image(png: Vec<u8>, item: &Info) -> Result<Incoming, AppError> {
+    use image::ImageDecoder;
+    use std::io::{Cursor, Write};
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(48 * 1024 * 1024);
+    let decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(png), limits)
+        .map_err(|_| invalid())?;
+    let (width, height) = decoder.dimensions();
+    if !(1..=MOBILE_PIXELS).contains(&(u64::from(width) * u64::from(height))) {
+        return Err(invalid());
+    }
+    let rgba = image::DynamicImage::from_decoder(decoder)
+        .map_err(|_| invalid())?
+        .into_rgba8()
+        .into_raw();
+    let payload = ClipPayload::Image {
+        width,
+        height,
+        rgba,
+    };
+    if hex(&payload.fingerprint()) != item.hash {
+        return Err(invalid());
+    }
+    let ClipPayload::Image { rgba, .. } = payload else {
+        unreachable!()
+    };
+    let mut pixels = tempfile::tempfile().map_err(unavailable)?;
+    pixels.write_all(&rgba).map_err(unavailable)?;
+    Ok(Incoming::Image {
+        id: item.uuid()?,
+        at: item.at,
+        width,
+        height,
+        pixels,
+    })
 }
 
 fn parse(bytes: &[u8]) -> Result<Vec<Info>, AppError> {
@@ -93,6 +178,41 @@ async fn write(stream: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<(
     stream.flush().await.map_err(unavailable)
 }
 
+async fn send_setup(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    profile: &Profile,
+    lease: &Lease,
+) -> Result<(), AppError> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::sync::atomic::Ordering;
+    let restricted = || AppError::new(ErrorCode::Restricted);
+    let offer = lease.setup.as_ref().ok_or_else(restricted)?;
+    if offer.consumed.load(Ordering::Acquire) {
+        return Err(restricted());
+    }
+    let mut random = [0u8; 4];
+    SystemRandom::new().fill(&mut random).map_err(unavailable)?;
+    let code = format!("{:06}", u32::from_be_bytes(random) % 1_000_000);
+    let (sender, decision) = tokio::sync::oneshot::channel();
+    *offer.pending.lock().map_err(unavailable)? = Some((code.clone(), sender));
+    write(stream, code.as_bytes()).await?;
+    if !decision.await.map_err(unavailable)? {
+        return Err(restricted());
+    }
+    lease.check()?;
+    let config = profile
+        .sync
+        .as_ref()
+        .ok_or_else(restricted)?
+        .mobile_setup()?;
+    if Sha256::digest(config.as_slice()).as_slice() != offer.profile_hash
+        || offer.consumed.swap(true, Ordering::AcqRel)
+    {
+        return Err(restricted());
+    }
+    write(stream, config.as_slice()).await
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Side {
     Host,
@@ -111,13 +231,22 @@ pub(super) async fn exchange(
     lease.check()?;
     if client {
         write(stream, expected.as_bytes()).await?;
-    } else if !bool::from(expected.as_bytes().ct_eq(&read(stream, 128).await?)) {
-        return Err(AppError::new(ErrorCode::SyncAuthentication));
+    } else {
+        let hello = read(stream, 128).await?;
+        if bool::from(format!("uclip-setup-1/{token}").as_bytes().ct_eq(&hello)) {
+            send_setup(stream, profile, &lease).await?;
+            return Ok((0, Merge::default()));
+        }
+        if !bool::from(expected.as_bytes().ct_eq(&hello)) {
+            return Err(AppError::new(ErrorCode::SyncAuthentication));
+        }
     }
     let sync = profile.sync.clone();
     let snapshot = profile
         .core
-        .mobile_snapshot(move |text| is_sync_credential(text, sync.as_ref()))
+        .mobile_offers(lease.media, move |text| {
+            is_sync_credential(text, sync.as_ref())
+        })
         .await?;
     let local: Vec<_> = snapshot.iter().map(Info::of).collect();
     let inventory = serde_json::to_vec(&local).map_err(|_| invalid())?;
@@ -126,11 +255,14 @@ pub(super) async fn exchange(
         write(stream, &inventory).await?;
     }
     let remote = parse(&read(stream, 48 * 1024).await?)?;
+    if !lease.media && remote.iter().any(|i| i.image) {
+        return Err(invalid());
+    }
     let winners = winners(&local, &remote)?;
     let bodies: HashMap<_, _> = local
         .iter()
         .zip(&snapshot)
-        .map(|(info, text)| (&info.hash, &text.text))
+        .map(|(info, item)| (&info.hash, item))
         .collect();
     let known: HashSet<_> = remote.iter().map(|info| &info.hash).collect();
     if !client {
@@ -146,22 +278,48 @@ pub(super) async fn exchange(
             lease.check()?;
             if sending {
                 if !known.contains(&item.hash) {
-                    let text = bodies.get(&item.hash).ok_or_else(invalid)?;
-                    write(stream, text.as_bytes()).await?;
+                    match bodies.get(&item.hash).ok_or_else(invalid)? {
+                        Offer::Text(text) => write(stream, text.text.as_bytes()).await?,
+                        Offer::Image {
+                            key, fingerprint, ..
+                        } => {
+                            let payload = profile.core.read_clip(key.clone()).await?;
+                            let expected = *fingerprint;
+                            let png = tokio::task::spawn_blocking(move || {
+                                encode_image(payload, expected)
+                            })
+                            .await
+                            .map_err(unavailable)??;
+                            lease.check()?;
+                            write(stream, &png).await?;
+                        }
+                    }
                     sent += 1;
                 }
             } else if !bodies.contains_key(&item.hash) {
+                if item.image {
+                    let png = read(stream, PNG_LIMIT).await?;
+                    if !item.sensitive {
+                        let meta = (*item).clone();
+                        incoming.push(
+                            tokio::task::spawn_blocking(move || stage_image(png, &meta))
+                                .await
+                                .map_err(unavailable)??,
+                        );
+                    }
+                    continue;
+                }
                 let data = read(stream, TEXT_LIMIT).await?;
                 if digest(&data) != item.hash {
                     return Err(invalid());
                 }
                 let text = String::from_utf8(data).map_err(|_| invalid())?;
                 if !item.sensitive && !is_sync_credential(&text, profile.sync.as_ref()) {
-                    incoming.push(Text {
+                    incoming.push(Incoming::Text(Text {
                         id: item.uuid()?,
                         at: item.at,
                         text,
-                    });
+                    }));
                 }
             }
         }
@@ -198,7 +356,76 @@ mod tests {
             at,
             hash: digest(body.as_bytes()),
             sensitive: false,
+            image: false,
         }
+    }
+
+    #[test]
+    fn png_requires_matching_dimensions_and_pixels() {
+        let payload = ClipPayload::Image {
+            width: 2,
+            height: 1,
+            rgba: vec![11, 22, 33, 255, 31, 67, 99, 89],
+        };
+        let fingerprint: [u8; 32] = payload.fingerprint().try_into().unwrap();
+        let mut item = Info {
+            image: true,
+            hash: hex(&fingerprint),
+            ..info(1, 42, "photo")
+        };
+        let png = encode_image(payload, fingerprint).unwrap();
+        assert!(stage_image(png.clone(), &item).is_ok());
+        assert!(stage_image(png[..8].to_vec(), &item).is_err());
+        item.hash = digest(&png);
+        assert!(stage_image(png, &item).is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_session_neither_offers_nor_accepts_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile {
+            core: CoreService::open(dir.path().join("db")).await.unwrap(),
+            sync: None,
+        };
+        profile
+            .core
+            .capture(ClipPayload::Image {
+                width: 1,
+                height: 1,
+                rgba: vec![1, 2, 3, 255],
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(profile
+            .core
+            .mobile_offers(false, |_| false)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            profile
+                .core
+                .mobile_offers(true, |_| false)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        write(&mut client, b"uclip-recent-1/auth").await.unwrap();
+        let item = Info {
+            image: true,
+            ..info(1, 42, "photo")
+        };
+        write(&mut client, &serde_json::to_vec(&[item]).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            exchange(&mut server, "auth", &profile, Lease::new(), Side::Host)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

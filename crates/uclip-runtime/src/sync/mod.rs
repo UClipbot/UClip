@@ -2209,6 +2209,18 @@ impl SyncService {
         self.status()
     }
 
+    /// For a one-time transfer over the pinned device session. Never return this through IPC.
+    pub fn mobile_setup(&self) -> Result<zeroize::Zeroizing<Vec<u8>>, AppError> {
+        let state = self.runtime.lock().map_err(|_| storage())?;
+        let pairing = state.profile.to_pairing();
+        if !state.running || pairing.code.is_none() || pairing.remote.is_none() {
+            return Err(AppError::new(ErrorCode::Restricted));
+        }
+        serde_json::to_vec(&pairing)
+            .map(zeroize::Zeroizing::new)
+            .map_err(|_| invalid())
+    }
+
     pub fn start_pairing(&self) -> Result<String, AppError> {
         let state = self.runtime.lock().map_err(|_| storage())?;
         if !state.running || !state.profile.lan || state.profile.key()?.is_none() {

@@ -45,6 +45,7 @@ fn main() {
             "start_device_sync",
             "device_sync_status",
             "stop_device_sync",
+            "review_device_setup",
             "connect_device_sync",
             "save_sync_qr",
             "arm_sync_camera",

@@ -1,5 +1,5 @@
-//! Temporary, user-initiated device sessions. No desktop replica credentials
-//! are exported and the settings WebView receives only the rendered QR image.
+//! Temporary, user-initiated device sessions. The optional setup transfer requires
+//! a separate approval. Credentials never enter the QR code or the settings WebView.
 pub(crate) mod client;
 mod protocol;
 
@@ -25,6 +25,7 @@ use tokio_rustls::TlsAcceptor;
 use uclip_core::{AppError, CoreService, ErrorCode};
 use uuid::Uuid;
 
+const MEDIA: &[u8] = b"uclip-media-1";
 const LIFETIME: Duration = Duration::from_secs(600);
 const TRANSFER: Duration = Duration::from_secs(30);
 
@@ -83,11 +84,31 @@ struct Profile {
     sync: Option<SyncService>,
 }
 
+#[derive(Default)]
+struct SetupOffer {
+    profile_hash: [u8; 32],
+    pending: Mutex<Option<(String, tokio::sync::oneshot::Sender<bool>)>>,
+    consumed: AtomicBool,
+}
+
+impl SetupOffer {
+    fn decide(&self, code: &str, allow: bool) -> Result<(), AppError> {
+        let mut pending = self.pending.lock().map_err(unavailable)?;
+        if pending.as_ref().is_none_or(|(value, _)| value != code) {
+            return Err(invalid());
+        }
+        let (_, reply) = pending.take().ok_or_else(invalid)?;
+        reply.send(allow).map_err(unavailable)
+    }
+}
+
 #[derive(Clone)]
 struct Lease {
     until: Instant,
     expires: SystemTime,
     cancelled: Arc<AtomicBool>,
+    setup: Option<Arc<SetupOffer>>,
+    media: bool,
 }
 
 impl Lease {
@@ -96,6 +117,8 @@ impl Lease {
             until: Instant::now() + LIFETIME,
             expires: SystemTime::now() + LIFETIME,
             cancelled: Arc::default(),
+            setup: None,
+            media: false,
         }
     }
     fn active(&self) -> bool {
@@ -137,7 +160,7 @@ impl Host {
         let cert = identity.cert.der().clone();
         let pin = format!("{:x}", Sha256::digest(&cert));
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key_pair.serialize_der());
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS12])
@@ -145,6 +168,7 @@ impl Host {
         .with_no_client_auth()
         .with_single_cert(vec![cert], key.into())
         .map_err(unavailable)?;
+        config.alpn_protocols = vec![MEDIA.to_vec()];
         let tls = TlsAcceptor::from(Arc::new(config));
         let mut random = [0; 24];
         SystemRandom::new().fill(&mut random).map_err(unavailable)?;
@@ -158,6 +182,16 @@ impl Host {
             address,
             pin,
         })
+    }
+
+    fn offer_setup(&mut self, lease: &mut Lease, sync: &SyncService) -> Result<(), AppError> {
+        let config = sync.mobile_setup()?;
+        lease.setup = Some(Arc::new(SetupOffer {
+            profile_hash: Sha256::digest(config.as_slice()).into(),
+            ..SetupOffer::default()
+        }));
+        self.invitation = self.invitation.replace("/#", "/?name=UClip-Setup-1#");
+        Ok(())
     }
 
     async fn serve(self, profile: Profile, lease: Lease, report: Arc<Mutex<Report>>) {
@@ -175,6 +209,7 @@ impl Host {
                     .map_err(unavailable)?
                     .map_err(unavailable)?;
                 let mut transfer = lease.clone();
+                transfer.media = stream.get_ref().1.alpn_protocol() == Some(MEDIA);
                 transfer.until = transfer.until.min(started + TRANSFER);
                 protocol::exchange(
                     &mut stream,
@@ -191,6 +226,16 @@ impl Host {
                 .and_then(|result| result);
             let Ok(mut report) = report.lock() else { break };
             match result {
+                Ok(_)
+                    if !report.setup_sent
+                        && lease
+                            .setup
+                            .as_ref()
+                            .is_some_and(|offer| offer.consumed.load(Ordering::Acquire)) =>
+                {
+                    report.setup_sent = true;
+                    report.error = None;
+                }
                 Ok((sent, merged)) => {
                     report.successes += 1;
                     report.sent = sent;
@@ -221,6 +266,8 @@ pub struct Report {
     added: usize,
     deferred: usize,
     error: Option<ErrorCode>,
+    setup_code: Option<String>,
+    setup_sent: bool,
 }
 
 struct Session {
@@ -258,6 +305,7 @@ pub fn start_device_sync(
     state: State<'_, AppState>,
     sessions: State<'_, Sessions>,
     ip: Option<Ipv4Addr>,
+    include_config: Option<bool>,
 ) -> Result<Invitation, AppError> {
     let mut slot = sessions.0.lock().map_err(unavailable)?;
     let profile = Profile::load(&state)?;
@@ -266,7 +314,11 @@ pub fn start_device_sync(
         .or_else(|| addresses.first().copied())
         .filter(|ip| addresses.contains(ip))
         .ok_or_else(|| AppError::new(ErrorCode::SyncConnection))?;
-    let host = Host::bind(ip)?;
+    let mut host = Host::bind(ip)?;
+    let mut lease = Lease::new();
+    if include_config == Some(true) {
+        host.offer_setup(&mut lease, profile.sync.as_ref().ok_or_else(invalid)?)?;
+    }
     let png = crate::sync_qr::render_png(&host.invitation)?;
     let invitation = Invitation {
         id: Uuid::new_v4().to_string(),
@@ -275,7 +327,6 @@ pub fn start_device_sync(
         addresses,
         pin: host.pin[..12].to_owned(),
     };
-    let lease = Lease::new();
     let report = Arc::default();
     let run = host.serve(profile, lease.clone(), Arc::clone(&report));
     let task = tauri::async_runtime::spawn(async move {
@@ -317,7 +368,30 @@ pub fn device_sync_status(
     }
     let mut report = session.report.lock().map_err(unavailable)?.clone();
     report.remaining = session.lease.remaining().as_secs() + 1;
+    if let Some(offer) = &session.lease.setup {
+        let pending = offer.pending.lock().map_err(unavailable)?;
+        report.setup_code = pending
+            .as_ref()
+            .filter(|(_, reply)| !reply.is_closed())
+            .map(|(code, _)| code.clone());
+    }
     Ok(Some(report))
+}
+
+#[tauri::command]
+pub fn review_device_setup(
+    sessions: State<'_, Sessions>,
+    id: String,
+    code: String,
+    allow: bool,
+) -> Result<(), AppError> {
+    let slot = sessions.0.lock().map_err(unavailable)?;
+    let offer = slot
+        .as_ref()
+        .filter(|session| session.id == id && session.lease.active())
+        .and_then(|session| session.lease.setup.as_ref())
+        .ok_or_else(invalid)?;
+    offer.decide(&code, allow)
 }
 
 #[tauri::command]

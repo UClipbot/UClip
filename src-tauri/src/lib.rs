@@ -207,6 +207,7 @@ pub fn run() {
             mobile_sync::start_device_sync,
             mobile_sync::device_sync_status,
             mobile_sync::stop_device_sync,
+            mobile_sync::review_device_setup,
             mobile_sync::client::connect_device_sync,
             sync_qr::save_sync_qr,
             sync_qr::arm_sync_camera,

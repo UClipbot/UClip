@@ -129,12 +129,13 @@ impl Peer {
         }
         lease.check()?;
         lease.until = lease.until.min(Instant::now() + TRANSFER);
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS12])
             .map_err(unavailable)?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(self.pin.clone()))
             .with_no_client_auth();
+        config.alpn_protocols = vec![super::MEDIA.to_vec()];
         let tls = TlsConnector::from(Arc::new(config));
         let stream = timeout(Duration::from_secs(5), TcpStream::connect(self.address))
             .await
@@ -154,6 +155,7 @@ impl Peer {
                     _ => AppError::new(ErrorCode::SyncConnection),
                 }
             })?;
+        lease.media = socket.get_ref().1.alpn_protocol() == Some(super::MEDIA);
         let (sent, merged) = protocol::exchange(
             &mut socket,
             &self.token,

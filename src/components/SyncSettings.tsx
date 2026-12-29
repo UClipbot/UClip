@@ -905,7 +905,16 @@ function SyncSettingsForm({
         </p>
       )}
 
-      {native && !joinPanelOpen && <DeviceSync busy={busy} />}
+      {native && !joinPanelOpen && (
+        <DeviceSync
+          busy={busy}
+          canShareSetup={
+            !!status?.paired &&
+            (remote?.kind === 'sftp' ||
+              (remote?.kind === 'webdav' && !remote.trustedCertificatePem))
+          }
+        />
+      )}
 
       {status && !status.paired && (
         <>
