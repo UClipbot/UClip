@@ -15,8 +15,9 @@ use unicode_width::UnicodeWidthStr;
 use crate::image_preview::ImagePreview;
 
 use super::{
-    history, i18n, messages, text, ClipKind, ClipPayload, HistoryItem, InputMode, PickerState,
-    SelectAction,
+    history, i18n, messages, text,
+    vi::{Feedback, Prefix},
+    ClipKind, ClipPayload, HistoryItem, InputMode, PickerState, SelectAction,
 };
 
 const MAX_DETAIL_BYTES: usize = 128 * 1024;
@@ -111,7 +112,7 @@ fn dimensions(item: &HistoryItem) -> String {
     )
 }
 
-fn list_row(item: &HistoryItem, selected: bool) -> String {
+fn list_row(item: &HistoryItem, position: u32, width: usize, selected: bool) -> String {
     let marker = if selected { '>' } else { ' ' };
     let tag = kind_label(item.kind);
     let pin = if item.pinned {
@@ -124,7 +125,7 @@ fn list_row(item: &HistoryItem, selected: bool) -> String {
         _ => sanitize_single_line(item.match_preview.as_ref().unwrap_or(&item.preview)),
     };
     let pad = if tag.width() < 5 { " " } else { "" };
-    format!("{marker} [{tag}]{pad} {pin}{preview}")
+    format!("{marker} {position:>width$} [{tag}]{pad} {pin}{preview}")
 }
 
 fn image_text_rows(height: u32) -> u32 {
@@ -459,6 +460,13 @@ impl PickerState {
         })
     }
 
+    fn list_cols(&self) -> usize {
+        usize::from(
+            self.split_layout()
+                .map_or(self.size.0, |split| split.left_cols),
+        )
+    }
+
     pub(super) fn image_scroll(&self) -> Option<u32> {
         let view = self
             .help
@@ -506,7 +514,12 @@ impl PickerState {
         (line, x)
     }
 
+    #[cfg(test)]
     pub(super) fn status(&self) -> String {
+        self.status_with(self.vi_feedback(), self.list_cols())
+    }
+
+    fn status_with(&self, feedback: Option<Feedback>, cols: usize) -> String {
         let step = self.page_size();
         let base = if let Some(detail) = self.help.as_ref().or(self.detail.as_ref()) {
             let mut title = text(if self.help.is_some() {
@@ -540,18 +553,30 @@ impl PickerState {
                 None => summary,
             }
         };
-        if let Some(pending) = self.pending_vi_key() {
-            let tag = match (pending, self.effective_action()) {
-                ('g', _) => text(messages::VI_PENDING_G),
-                (_, SelectAction::Copy) => text(messages::VI_PENDING_Y_COPY),
-                (_, SelectAction::PrintId) => text(messages::VI_PENDING_Y_PRINT),
-                (_, SelectAction::PrintText | SelectAction::ShellPrompt) => {
-                    text(messages::VI_PENDING_Y_TEXT)
+        let Some(feedback) = feedback else {
+            return base;
+        };
+        let tag = match feedback {
+            Feedback::Pending(pending) => match (pending, self.effective_action()) {
+                (Prefix::Count(n), _) => format!("{n}… ({})", text(messages::VI_PENDING_COUNT)),
+                (Prefix::G(Some(n)), _) => {
+                    format!("{n}g… ({})", text(messages::VI_PENDING_COUNT_G))
                 }
-            };
+                (Prefix::G(None), _) => text(messages::VI_PENDING_G).to_owned(),
+                (Prefix::Y, SelectAction::Copy) => text(messages::VI_PENDING_Y_COPY).to_owned(),
+                (Prefix::Y, SelectAction::PrintId) => text(messages::VI_PENDING_Y_PRINT).to_owned(),
+                (Prefix::Y, SelectAction::PrintText | SelectAction::ShellPrompt) => {
+                    text(messages::VI_PENDING_Y_TEXT).to_owned()
+                }
+            },
+            Feedback::Command(Some(n), name) => format!("[{n}{name}]"),
+            Feedback::Command(None, name) => format!("[{name}]"),
+        };
+        // Don't leave a fragment of the page count after a long key hint.
+        if tag.width() + 5 + base.width() <= cols {
             format!("{tag}  |  {base}")
         } else {
-            base
+            tag
         }
     }
 
@@ -615,10 +640,7 @@ impl PickerState {
                 .map(|line| (fit(line, cols), false))
                 .collect();
         }
-        let cols = usize::from(
-            self.split_layout()
-                .map_or(self.size.0, |split| split.left_cols),
-        );
+        let cols = self.list_cols();
         let Some(page) = &self.page else {
             return Vec::new();
         };
@@ -631,13 +653,50 @@ impl PickerState {
             return vec![(fit(text(hint), cols), false)];
         }
         let selected_id = self.selected_item().map(|item| item.id.as_str());
+        let offset = self.offset();
+        let width = page.total.max(1).ilog10() as usize + 1;
         page.items
             .iter()
-            .map(|item| {
+            .enumerate()
+            .map(|(index, item)| {
                 let selected = selected_id == Some(item.id.as_str());
-                (fit(&list_row(item, selected), cols), selected)
+                let position = offset + index as u32 + 1;
+                (
+                    fit(&list_row(item, position, width, selected), cols),
+                    selected,
+                )
             })
             .collect()
+    }
+
+    fn write_status(&self, out: &mut impl Write, cols: usize) -> io::Result<()> {
+        let feedback = self.vi_feedback();
+        let status = fit(&self.status_with(feedback, cols), cols);
+        let pad = cols.saturating_sub(status.width());
+        queue!(out, cursor::MoveTo(0, 1))?;
+        if feedback.is_some() {
+            queue!(out, SetForegroundColor(Color::Cyan))?;
+        } else if self.help.is_none() && self.notice.is_some_and(|n| n.is_warning()) {
+            queue!(out, SetForegroundColor(Color::Yellow))?;
+        } else {
+            queue!(out, SetAttribute(Attribute::Dim))?;
+        }
+        queue!(
+            out,
+            Print(status),
+            Print(" ".repeat(pad)),
+            SetAttribute(Attribute::Reset)
+        )
+    }
+
+    pub(super) fn render_status(&self, out: &mut impl Write) -> io::Result<()> {
+        if self.too_small() {
+            return Ok(());
+        }
+        let cols = self.list_cols();
+        let mut buf = io::BufWriter::new(out);
+        self.write_status(&mut buf, cols)?;
+        buf.flush()
     }
 
     pub(super) fn render(&self, out: &mut impl Write) -> io::Result<()> {
@@ -670,22 +729,10 @@ impl PickerState {
             buf,
             SetAttribute(Attribute::Bold),
             Print(header),
-            SetAttribute(Attribute::Reset),
-            cursor::MoveTo(0, 1)
-        )?;
-        if self.pending_vi_key().is_some() {
-            queue!(buf, SetForegroundColor(Color::Cyan))?;
-        } else if self.help.is_none() && self.notice.is_some_and(|n| n.is_warning()) {
-            queue!(buf, SetForegroundColor(Color::Yellow))?;
-        } else {
-            queue!(buf, SetAttribute(Attribute::Dim))?;
-        }
-        let row_cols = usize::from(split.map_or(width, |split| split.left_cols));
-        queue!(
-            buf,
-            Print(fit(&self.status(), row_cols)),
             SetAttribute(Attribute::Reset)
         )?;
+        let row_cols = usize::from(split.map_or(width, |split| split.left_cols));
+        self.write_status(&mut buf, row_cols)?;
         if let Some(split) = split {
             queue!(
                 buf,

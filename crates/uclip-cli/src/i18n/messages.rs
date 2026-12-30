@@ -89,10 +89,11 @@ pub const INTERACTIVE_KEYS: Message = (
         "uclip i browses and searches text, images, and files by default (--print-text lists text only).\n",
         "Start in Vi normal mode by default. Use --no-vi to type a search directly.\n",
         "j/k or ↑/↓ move/scroll, h/l, ←/→, or Ctrl+B/F page, Ctrl+U/D move half a page, gg/G or Home/End jump to ends.\n",
+        "Results are numbered from 1. In Vi normal mode, NG or Ngg jumps to result N and Nj/Nk moves down/up N results. In preview, these keys move by line.\n",
         "/ starts a new search. i edits the query. Esc returns to the list and keeps the query.\n",
         "In search, Enter selects the match with Zsh integration or --print-text. Otherwise it returns to the list.\n",
         "v or Tab toggles preview, including images. yy or Enter copies, prints the UUID (--print-id), or prints text (--print-text).\n",
-        "Esc cancels a pending g/y prefix, closes preview, clears the search, or quits when empty. q closes preview or quits.\n",
+        "Esc cancels a pending count or g/y prefix, closes preview, clears the search, or quits when empty. q closes preview or quits.\n",
         "With --no-vi, type or paste directly in the list (←/→ move cursor, Ctrl+U clears, PgUp/PgDn page).\n",
         "Ctrl+R refreshes. Ctrl+C quits anytime. F1 opens scrollable key help (? also works in preview or Vi normal mode).\n",
         "Run source <(command uclip shell zsh) for Tab completion and editable text in the Zsh prompt. Images and files go to the clipboard. Use 'command uclip i' to copy text too."
@@ -101,10 +102,11 @@ pub const INTERACTIVE_KEYS: Message = (
         "uclip i 默认浏览和搜索文本、图片和文件（--print-text 仅限文本）。\n",
         "默认进入 Vi 普通模式。使用 --no-vi 可以直接输入搜索词。\n",
         "j/k 或 ↑/↓ 移动或滚动，h/l、←/→ 或 Ctrl+B/F 翻页，Ctrl+U/D 翻半页，gg/G 或 Home/End 跳到首尾。\n",
+        "列表按当前结果从 1 开始连续编号。Vi 普通模式下，NG 或 Ngg 跳到第 N 条，Nj/Nk 下移或上移 N 条（全屏预览按行）。\n",
         "/ 开始新搜索，i 编辑当前搜索词。按 Esc 保留搜索词并返回列表。\n",
         "启用 Zsh 集成或使用 --print-text 时，Vi 搜索中按 Enter 直接选中并退出。其他情况下按 Enter 返回列表。\n",
         "v 或 Tab 切换预览，支持查看图片。yy 或 Enter 复制、输出 UUID（--print-id）或输出文本（--print-text）。\n",
-        "Esc 依次取消等待中的 g/y、关闭预览、清空搜索词，搜索为空时退出。q 关闭预览或在列表中退出。\n",
+        "Esc 依次取消数字前缀或等待中的 g/y、关闭预览、清空搜索词，搜索为空时退出。q 关闭预览或在列表中退出。\n",
         "使用 --no-vi 时在列表中直接输入或粘贴搜索词（←/→ 移动光标，Ctrl+U 清空，PgUp/PgDn 翻页）。\n",
         "Ctrl+R 刷新，Ctrl+C 随时退出，F1 在所有模式打开可滚动快捷键帮助（预览与 Vi 普通模式也支持 ?）。\n",
         "在 Zsh 中运行 source <(command uclip shell zsh) 启用 Tab 补全和文本回填。图片和文件复制到系统剪贴板。要复制文本，请运行 command uclip i。"
@@ -121,6 +123,11 @@ pub const INTERACTIVE_NO_VI: Message = (
 pub const VI_NORMAL: Message = ("Vi [NORMAL]", "Vi [普通]");
 pub const VI_SEARCH: Message = ("Vi [SEARCH]", "Vi [搜索]");
 pub const VI_PENDING_G: Message = ("g… (gg top, Esc cancel)", "g… (gg 顶部，Esc 取消)");
+pub const VI_PENDING_COUNT: Message = (
+    "G/gg jump, j/k move, Esc cancel",
+    "G/gg 跳转，j/k 移动，Esc 取消",
+);
+pub const VI_PENDING_COUNT_G: Message = ("g jump, Esc cancel", "g 跳转，Esc 取消");
 pub const VI_PENDING_Y_COPY: Message = ("y… (yy copy, Esc cancel)", "y… (yy 复制，Esc 取消)");
 pub const VI_PENDING_Y_PRINT: Message = ("y… (yy ID, Esc cancel)", "y… (yy 输出 ID，Esc 取消)");
 pub const VI_PENDING_Y_TEXT: Message = (
@@ -288,8 +295,22 @@ pub const HELP_VI: &[(&str, Message)] = &[
     ("Ctrl+B/F", ("Same as PgUp/PgDn", "同 PgUp/PgDn")),
     ("Ctrl+U/D", ("Half page up / down", "上翻 / 下翻半页")),
     ("gg/G, Home/End", ("First / last", "跳到首尾")),
+    (
+        "NG, Ngg",
+        (
+            "Jump to result N (from 1) or preview line N",
+            "跳到第 N 条（从 1 开始）或预览第 N 行",
+        ),
+    ),
+    (
+        "Nj/Nk",
+        (
+            "Move down / up N (lines in preview)",
+            "下移 / 上移 N 条（全屏预览按行）",
+        ),
+    ),
     ("q", ("Close preview or quit", "关闭预览或退出列表")),
-    ("Esc", ("Cancel pending g/y", "优先取消等待中的 g/y")),
+    ("Esc", ("Cancel count or g/y", "优先取消数字前缀或 g/y")),
     ("Esc", ("Back, clear, then quit", "返回、清空搜索、退出")),
     ("?", ("Show help", "打开帮助")),
     ("", ("While searching", "搜索中")),

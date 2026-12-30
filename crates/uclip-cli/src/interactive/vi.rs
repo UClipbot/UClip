@@ -2,7 +2,9 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-const PREFIX_TIMEOUT: Duration = Duration::from_millis(1000);
+use super::Motion;
+
+const KEY_TIMEOUT: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Action {
@@ -14,32 +16,53 @@ pub(super) enum Action {
     Help,
     Quit,
     HalfPage(KeyCode),
+    Move(Motion),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Prefix {
+    Count(u32),
+    G(Option<u32>),
+    Y,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Feedback {
+    Pending(Prefix),
+    Command(Option<u32>, &'static str),
 }
 
 #[derive(Default)]
 pub(super) struct ViKeys {
-    pending: Option<(char, Instant)>,
+    feedback: Option<(Feedback, Instant)>,
 }
 
 impl ViKeys {
     pub(super) fn clear(&mut self) {
-        self.pending = None;
+        self.feedback = None;
     }
 
-    pub(super) fn pending(&self, now: Instant) -> Option<char> {
-        self.pending_remaining(now).map(|(ch, _)| ch)
+    pub(super) fn feedback(&self, now: Instant) -> Option<Feedback> {
+        self.remaining(now)?;
+        self.feedback.map(|(feedback, _)| feedback)
     }
 
-    pub(super) fn pending_remaining(&self, now: Instant) -> Option<(char, Duration)> {
-        let (ch, at) = self.pending?;
-        let elapsed = now.checked_duration_since(at)?;
-        let remaining = PREFIX_TIMEOUT.checked_sub(elapsed)?;
-        (!remaining.is_zero()).then_some((ch, remaining))
+    pub(super) fn pending(&self, now: Instant) -> Option<Prefix> {
+        match self.feedback(now)? {
+            Feedback::Pending(prefix) => Some(prefix),
+            Feedback::Command(..) => None,
+        }
+    }
+
+    pub(super) fn remaining(&self, now: Instant) -> Option<Duration> {
+        let (_, at) = self.feedback?;
+        let remaining = KEY_TIMEOUT.checked_sub(now.checked_duration_since(at)?)?;
+        (!remaining.is_zero()).then_some(remaining)
     }
 
     pub(super) fn expire(&mut self, now: Instant) -> bool {
-        if self.pending.is_some() && self.pending_remaining(now).is_none() {
-            self.pending = None;
+        if self.feedback.is_some() && self.remaining(now).is_none() {
+            self.clear();
             true
         } else {
             false
@@ -48,52 +71,100 @@ impl ViKeys {
 
     pub(super) fn decode(&mut self, key: KeyEvent, now: Instant) -> Action {
         use KeyCode::Char;
+        use Prefix::{Count, G, Y};
 
         if key.kind == KeyEventKind::Release {
             return Action::Ignore;
         }
         let repeat = key.kind == KeyEventKind::Repeat;
-        let oneshot = |a| if repeat { Action::Ignore } else { a };
-        let active = self.pending.take().filter(|&(_, at)| {
-            now.checked_duration_since(at)
-                .is_some_and(|d| d < PREFIX_TIMEOUT)
-        });
-        let prefix = active.map(|(p, _)| p);
-
+        let prefix = self.pending(now);
+        if repeat && matches!(key.code, Char('g' | 'y' | '0'..='9')) {
+            if !matches!(
+                (key.code, prefix),
+                (Char('g'), Some(G(_))) | (Char('y'), Some(Y)) | (Char('0'..='9'), Some(Count(_)))
+            ) {
+                self.clear();
+            }
+            return Action::Ignore;
+        }
+        self.clear();
         if key.code == KeyCode::Esc && prefix.is_some() {
             return Action::Ignore;
         }
 
-        match (key.modifiers, key.code) {
-            (KeyModifiers::CONTROL, Char('f')) => Action::Key(KeyCode::PageDown),
-            (KeyModifiers::CONTROL, Char('b')) => Action::Key(KeyCode::PageUp),
-            (KeyModifiers::CONTROL, Char('d')) => Action::HalfPage(KeyCode::PageDown),
-            (KeyModifiers::CONTROL, Char('u')) => Action::HalfPage(KeyCode::PageUp),
-            (KeyModifiers::NONE, Char(ch @ ('g' | 'y'))) if repeat => {
-                self.pending = active.filter(|&(p, _)| p == ch);
-                Action::Ignore
+        let count = match prefix {
+            Some(Count(n)) => Some(n),
+            _ => None,
+        };
+        let mut wait = |prefix| {
+            self.feedback = Some((Feedback::Pending(prefix), now));
+            Action::Ignore
+        };
+        let oneshot = |a| if repeat { Action::Ignore } else { a };
+        let (name, action) = match (key.modifiers, key.code) {
+            (KeyModifiers::NONE, Char(ch @ '0'..='9')) => {
+                let digit = u32::from(ch) - u32::from('0');
+                let n = count.unwrap_or(0).saturating_mul(10).saturating_add(digit);
+                return wait(Count(n));
             }
-            (KeyModifiers::NONE, Char('g')) if prefix == Some('g') => Action::Key(KeyCode::Home),
-            (KeyModifiers::NONE, Char('y')) if prefix == Some('y') => Action::Key(KeyCode::Enter),
-            (KeyModifiers::NONE, Char(ch @ ('g' | 'y'))) => {
-                self.pending = Some((ch, now));
-                Action::Ignore
+            (KeyModifiers::NONE, Char('g')) => match prefix {
+                Some(G(n)) => {
+                    self.feedback = Some((Feedback::Command(n, "gg"), now));
+                    return n.map_or(Action::Key(KeyCode::Home), jump);
+                }
+                _ => return wait(G(count)),
+            },
+            (KeyModifiers::NONE, Char('y')) if prefix == Some(Y) => {
+                ("yy", Action::Key(KeyCode::Enter))
             }
-            (KeyModifiers::NONE, Char('j')) => Action::Key(KeyCode::Down),
-            (KeyModifiers::NONE, Char('k')) => Action::Key(KeyCode::Up),
-            (KeyModifiers::NONE, Char('h') | KeyCode::Left) => Action::Key(KeyCode::PageUp),
-            (KeyModifiers::NONE, Char('l') | KeyCode::Right) => Action::Key(KeyCode::PageDown),
+            (KeyModifiers::NONE, Char('y')) => return wait(Y),
             (KeyModifiers::NONE | KeyModifiers::SHIFT, Char('G')) => {
-                oneshot(Action::Key(KeyCode::End))
+                ("G", oneshot(count.map_or(Action::Key(KeyCode::End), jump)))
             }
-            (KeyModifiers::NONE | KeyModifiers::SHIFT, Char('/')) => oneshot(Action::NewSearch),
-            (KeyModifiers::NONE, Char('i')) => oneshot(Action::EditSearch),
-            (KeyModifiers::NONE | KeyModifiers::SHIFT, Char('?')) => oneshot(Action::Help),
-            (KeyModifiers::NONE, Char('v')) => oneshot(Action::Key(KeyCode::Tab)),
-            (KeyModifiers::NONE, Char('q')) => oneshot(Action::Quit),
-            _ => Action::Pass,
+            (KeyModifiers::NONE, Char('j')) => (
+                "j",
+                count.map_or(Action::Key(KeyCode::Down), |n| {
+                    Action::Move(Motion::Down(n))
+                }),
+            ),
+            (KeyModifiers::NONE, Char('k')) => (
+                "k",
+                count.map_or(Action::Key(KeyCode::Up), |n| Action::Move(Motion::Up(n))),
+            ),
+            (KeyModifiers::CONTROL, Char('f')) => ("Ctrl+F", Action::Key(KeyCode::PageDown)),
+            (KeyModifiers::CONTROL, Char('b')) => ("Ctrl+B", Action::Key(KeyCode::PageUp)),
+            (KeyModifiers::CONTROL, Char('d')) => ("Ctrl+D", Action::HalfPage(KeyCode::PageDown)),
+            (KeyModifiers::CONTROL, Char('u')) => ("Ctrl+U", Action::HalfPage(KeyCode::PageUp)),
+            (KeyModifiers::NONE, Char('h')) => ("h", Action::Key(KeyCode::PageUp)),
+            (KeyModifiers::NONE, Char('l')) => ("l", Action::Key(KeyCode::PageDown)),
+            (KeyModifiers::NONE, KeyCode::Left) => ("←", Action::Key(KeyCode::PageUp)),
+            (KeyModifiers::NONE, KeyCode::Right) => ("→", Action::Key(KeyCode::PageDown)),
+            (KeyModifiers::NONE | KeyModifiers::SHIFT, Char('/')) => {
+                return oneshot(Action::NewSearch)
+            }
+            (KeyModifiers::NONE, Char('i')) => return oneshot(Action::EditSearch),
+            (KeyModifiers::NONE | KeyModifiers::SHIFT, Char('?')) => return oneshot(Action::Help),
+            (KeyModifiers::NONE, Char('v')) => ("v", oneshot(Action::Key(KeyCode::Tab))),
+            (KeyModifiers::NONE, Char('q')) => ("q", oneshot(Action::Quit)),
+            (_, KeyCode::Up) => ("↑", Action::Pass),
+            (_, KeyCode::Down) => ("↓", Action::Pass),
+            (_, KeyCode::Home) => ("Home", Action::Pass),
+            (_, KeyCode::End) => ("End", Action::Pass),
+            (_, KeyCode::PageDown) => ("PgDn", Action::Pass),
+            (_, KeyCode::PageUp) => ("PgUp", Action::Pass),
+            (_, KeyCode::Tab) => ("Tab", Action::Pass),
+            _ => return Action::Pass,
+        };
+        if action != Action::Ignore {
+            let number = count.filter(|_| matches!(action, Action::Move(_)));
+            self.feedback = Some((Feedback::Command(number, name), now));
         }
+        action
     }
+}
+
+fn jump(n: u32) -> Action {
+    Action::Move(Motion::To(n.saturating_sub(1)))
 }
 
 #[cfg(test)]
@@ -141,16 +212,36 @@ mod tests {
     }
 
     #[test]
+    fn numeric_prefix_expires_and_large_counts_do_not_wrap() {
+        let (mut vi, t) = (ViKeys::default(), Instant::now());
+        for ch in "12g".chars() {
+            assert_eq!(dec(&mut vi, ch, M::NONE, Press, t), Ignore);
+        }
+        assert_eq!(vi.pending(t), Some(Prefix::G(Some(12))));
+        let t = t + KEY_TIMEOUT;
+        assert!(vi.expire(t));
+        assert_eq!(dec(&mut vi, 'g', M::NONE, Press, t), Ignore);
+        assert_eq!(vi.pending(t), Some(Prefix::G(None)));
+        for _ in 0..30 {
+            assert_eq!(dec(&mut vi, '9', M::NONE, Press, t), Ignore);
+        }
+        assert_eq!(
+            dec(&mut vi, 'G', M::SHIFT, Press, t),
+            Move(Motion::To(u32::MAX - 1))
+        );
+        assert_eq!(vi.pending(t), None);
+        assert!(vi.expire(t + KEY_TIMEOUT));
+        assert_eq!(vi.feedback(t + KEY_TIMEOUT), None);
+    }
+
+    #[test]
     fn prefixes_repeat_and_release() {
         let (mut vi, t) = (ViKeys::default(), Instant::now());
         let (n, s, c) = (M::NONE, M::SHIFT, M::CONTROL);
         let ms = |d| t + Duration::from_millis(d);
         assert_eq!(dec(&mut vi, 'g', n, Press, ms(0)), Ignore);
-        assert_eq!(vi.pending(ms(10)), Some('g'));
-        assert_eq!(
-            vi.pending_remaining(ms(250)),
-            Some(('g', Duration::from_millis(750)))
-        );
+        assert_eq!(vi.pending(ms(10)), Some(Prefix::G(None)));
+        assert_eq!(vi.remaining(ms(250)), Some(Duration::from_millis(750)));
         assert_eq!(dec(&mut vi, 'g', n, Release, ms(10)), Ignore);
         assert_eq!(dec(&mut vi, 'g', n, Repeat, ms(20)), Ignore);
         assert_eq!(dec(&mut vi, 'g', n, Press, ms(999)), Key(Home));

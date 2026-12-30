@@ -329,16 +329,20 @@ uclip i 'meeting' --collection 'Work'
 uclip i --regex 'https?://'
 ```
 
+Results are numbered from 1 across pages. Each search or collection has its own numbering. In Vi normal mode, the status line below the search box shows the keys as you type and briefly displays the completed command.
+
 | Vi keys (default) | Action |
 | --- | --- |
 | `j` / `k`, `gg` / `G` | Move down or up, jump to the first or last result |
+| `12G` or `12gg` | Jump to result 12 or to line 12 in full-screen preview |
+| `3j` / `3k` | Move down or up 3 results or preview lines |
 | `h` / `l`, ← / → or Ctrl+B / Ctrl+F | Page backward or forward |
 | Ctrl+U / Ctrl+D | Move up or down half a page |
 | `/` | Clear the previous query and start a new search |
 | `i` | Edit the existing query. While searching, ← / → move the cursor, Ctrl+U clears the query, and Esc returns to the list and keeps the query |
 | `v` or Tab | Toggle full-screen preview. Use the same movement keys to scroll, or Esc or `q` to return to the list |
 | `yy` or Enter | Copy the selection to the system clipboard and exit. With Zsh integration, text goes to the prompt |
-| Esc | Cancel a pending `g` or `y` first. In the normal-mode list, clear the query or exit if it is empty |
+| Esc | Cancel a pending count, `g`, or `y` first. In the normal-mode list, clear the query or exit if it is empty |
 | `q` | Quit from the normal-mode list. Ctrl+C cancels at any time |
 
 Arrow keys, PgUp / PgDn, Home / End, Tab, and Ctrl+R also work in Vi mode.

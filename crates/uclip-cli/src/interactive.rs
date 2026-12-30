@@ -123,8 +123,12 @@ pub async fn run(core: &CoreService, args: Args) -> Result<(), AppError> {
             initial_size,
         );
         let mut events = CrosstermEvents::default();
-        run_session(core, &mut state, &mut events, |state| {
-            state.render(&mut io::stderr().lock())
+        run_session(core, &mut state, &mut events, |state, redraw| {
+            let mut out = io::stderr().lock();
+            match redraw {
+                Redraw::Full => state.render(&mut out),
+                Redraw::Status => state.render_status(&mut out),
+            }
         })
         .await
     }?;
@@ -366,7 +370,7 @@ impl PickerState {
         core: &CoreService,
         notice: Option<Notice>,
     ) -> Result<(), AppError> {
-        self.clear_vi_prefix();
+        self.clear_vi_feedback();
         self.side = None;
         self.detail = None;
         // A changed query starts a new result set, even if the first load races a write.
@@ -410,24 +414,15 @@ impl PickerState {
         Ok(())
     }
 
-    async fn navigate(
-        &mut self,
-        core: &CoreService,
-        key: KeyCode,
-        step: u32,
-    ) -> Result<(), AppError> {
+    async fn navigate(&mut self, core: &CoreService, motion: Motion) -> Result<(), AppError> {
         let height = self.page_size();
         if let Some(detail) = &mut self.detail {
-            detail.scroll = moved(key, detail.scroll, step, detail.max_scroll(height));
+            detail.scroll = motion.apply(detail.scroll, detail.max_scroll(height));
         } else if let Some(page) = &self.page {
             if page.total == 0 {
                 return Ok(());
             }
-            let next = if self.selected_id.is_none() && matches!(key, KeyCode::Up | KeyCode::Down) {
-                0
-            } else {
-                moved(key, self.position, step, page.total - 1)
-            };
+            let next = motion.apply(self.position, page.total - 1);
             let offset = next / height * height;
             // Commit the move only after the read succeeds. A conflict must restore
             // the item the user actually saw, even when crossing a page boundary.
@@ -537,15 +532,32 @@ async fn verify_revision(core: &CoreService, page: &HistoryPage) -> Result<(), A
     Ok(())
 }
 
-fn moved(key: KeyCode, current: u32, step: u32, last: u32) -> u32 {
-    match key {
-        KeyCode::Up => current.saturating_sub(1),
-        KeyCode::Down => current.saturating_add(1).min(last),
-        KeyCode::PageUp => current.saturating_sub(step),
-        KeyCode::PageDown => current.saturating_add(step).min(last),
-        KeyCode::Home => 0,
-        KeyCode::End => last,
-        _ => current,
+#[derive(Debug, PartialEq, Eq)]
+enum Motion {
+    Up(u32),
+    Down(u32),
+    To(u32),
+}
+
+impl Motion {
+    fn from_key(key: KeyCode, step: u32) -> Option<Self> {
+        match key {
+            KeyCode::Up => Some(Self::Up(1)),
+            KeyCode::Down => Some(Self::Down(1)),
+            KeyCode::PageUp => Some(Self::Up(step)),
+            KeyCode::PageDown => Some(Self::Down(step)),
+            KeyCode::Home => Some(Self::To(0)),
+            KeyCode::End => Some(Self::To(u32::MAX)),
+            _ => None,
+        }
+    }
+
+    fn apply(self, current: u32, last: u32) -> u32 {
+        match self {
+            Self::Up(n) => current.saturating_sub(n),
+            Self::Down(n) => current.saturating_add(n).min(last),
+            Self::To(index) => index.min(last),
+        }
     }
 }
 
@@ -560,33 +572,33 @@ impl PickerState {
         self.help.is_none() && self.detail.is_none() && !matches!(self.mode, InputMode::Normal(_))
     }
 
-    pub(super) fn pending_vi_key(&self) -> Option<char> {
+    pub(super) fn vi_feedback(&self) -> Option<vi::Feedback> {
         if self.help.is_some() {
             return None;
         }
         match &self.mode {
-            InputMode::Normal(keys) => keys.pending(Instant::now()),
+            InputMode::Normal(keys) => keys.feedback(Instant::now()),
             _ => None,
         }
     }
 
-    fn pending_vi_timeout(&self, now: Instant) -> Option<Duration> {
+    fn vi_feedback_timeout(&self, now: Instant) -> Option<Duration> {
         if self.help.is_some() {
             return None;
         }
         match &self.mode {
-            InputMode::Normal(keys) => keys.pending_remaining(now).map(|(_, wait)| wait),
+            InputMode::Normal(keys) => keys.remaining(now),
             _ => None,
         }
     }
 
-    fn clear_vi_prefix(&mut self) {
+    fn clear_vi_feedback(&mut self) {
         if let InputMode::Normal(keys) = &mut self.mode {
             keys.clear();
         }
     }
 
-    fn expire_vi_prefix(&mut self, now: Instant) -> bool {
+    fn expire_vi_feedback(&mut self, now: Instant) -> bool {
         match &mut self.mode {
             InputMode::Normal(keys) => keys.expire(now),
             _ => false,
@@ -594,7 +606,7 @@ impl PickerState {
     }
 
     fn open_help(&mut self) {
-        self.clear_vi_prefix();
+        self.clear_vi_feedback();
         self.help = Some(TextView::help(
             &self.mode,
             self.action,
@@ -638,7 +650,9 @@ impl PickerState {
             }
             (_, code) => (code, height),
         };
-        help.scroll = moved(key, help.scroll, step, help.max_scroll(height));
+        if let Some(motion) = Motion::from_key(key, step) {
+            help.scroll = motion.apply(help.scroll, help.max_scroll(height));
+        }
         None
     }
 
@@ -717,7 +731,7 @@ impl PickerState {
 
     async fn handle(&mut self, core: &CoreService, ev: Event) -> Result<Option<Outcome>, AppError> {
         let Event::Key(k) = ev else {
-            self.clear_vi_prefix();
+            self.clear_vi_feedback();
             if let Event::Resize(w, h) = ev {
                 self.resize(core, (w, h)).await?;
             }
@@ -771,6 +785,10 @@ impl PickerState {
                     return Ok(Some(Outcome::Cancel));
                 }
                 Action::Key(mapped) => code = mapped,
+                Action::Move(motion) => {
+                    self.navigate(core, motion).await?;
+                    return Ok(None);
+                }
                 Action::NewSearch => {
                     self.detail = None;
                     self.mode = InputMode::Search;
@@ -824,15 +842,15 @@ impl PickerState {
             KeyCode::Right if self.can_edit() => self.cursor = self.next_boundary(),
             KeyCode::Tab | KeyCode::BackTab => self.toggle_detail(core).await?,
             KeyCode::Enter if !self.too_small() => return self.confirm(core).await,
-            KeyCode::Up
-            | KeyCode::Down
-            | KeyCode::PageUp
-            | KeyCode::PageDown
-            | KeyCode::Home
-            | KeyCode::End => {
-                self.navigate(core, code, step).await?;
+            // After a lost selection, the first arrow key selects the first item.
+            KeyCode::Up | KeyCode::Down if self.selected_id.is_none() => {
+                self.navigate(core, Motion::To(0)).await?;
             }
-            _ => {}
+            _ => {
+                if let Some(motion) = Motion::from_key(code, step) {
+                    self.navigate(core, motion).await?;
+                }
+            }
         }
         Ok(None)
     }
@@ -865,15 +883,22 @@ impl PickerState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Redraw {
+    Full,
+    Status,
+}
+
 async fn run_session(
     core: &CoreService,
     state: &mut PickerState,
     events: &mut impl EventSource,
-    mut draw: impl FnMut(&PickerState) -> io::Result<()>,
+    mut draw: impl FnMut(&PickerState, Redraw) -> io::Result<()>,
 ) -> Result<Outcome, AppError> {
     let mut result = state.load(core).await.map(|_| None);
     let mut pending = None;
     let mut last_image = None;
+    let mut last_feedback = None;
     loop {
         match result {
             Ok(Some(outcome)) => return Ok(outcome),
@@ -905,7 +930,7 @@ async fn run_session(
                 if is_image {
                     // Paint the list immediately, but don't decode images
                     // scrolled past while a navigation key is repeating.
-                    draw(state).map_err(|_| crate::unavailable())?;
+                    draw(state, Redraw::Full).map_err(|_| crate::unavailable())?;
                     last_image = None;
                     scrolling = events
                         .poll_event(COALESCE_IDLE)
@@ -930,11 +955,11 @@ async fn run_session(
             (
                 state.detail.is_some(),
                 scroll,
-                state.pending_vi_key(),
                 state.can_edit().then_some(state.cursor),
                 state.notice,
             )
         });
+        let feedback = state.vi_feedback();
         if !scrolling && (image.is_none() || image != last_image) {
             if let Some(image) = state
                 .help
@@ -945,8 +970,12 @@ async fn run_session(
             {
                 events.prepare_image(image);
             }
-            draw(state).map_err(|_| crate::unavailable())?;
+            draw(state, Redraw::Full).map_err(|_| crate::unavailable())?;
+        } else if !scrolling && feedback != last_feedback {
+            // Entering or clearing a command doesn't change the preview raster.
+            draw(state, Redraw::Status).map_err(|_| crate::unavailable())?;
         }
+        last_feedback = feedback;
         last_image = image;
         let original = state.query.clone();
         let mut started: Option<Instant> = None;
@@ -957,9 +986,13 @@ async fn run_session(
                     break;
                 }
             } else if pending.is_none() {
-                if let Some(wait) = state.pending_vi_timeout(Instant::now()) {
+                let now = Instant::now();
+                if state.expire_vi_feedback(now) {
+                    break;
+                }
+                if let Some(wait) = state.vi_feedback_timeout(now) {
                     if !events.poll_event(wait).map_err(|_| crate::unavailable())? {
-                        state.clear_vi_prefix();
+                        state.clear_vi_feedback();
                         break;
                     }
                 }
@@ -969,9 +1002,6 @@ async fn run_session(
                 None => events.read_event().map_err(|_| crate::unavailable())?,
             };
             if matches!(&ev, Event::Key(k) if k.kind == KeyEventKind::Release) {
-                if state.expire_vi_prefix(Instant::now()) {
-                    break;
-                }
                 continue;
             }
             if state.cancelled(&ev) {

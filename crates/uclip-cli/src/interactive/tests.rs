@@ -69,7 +69,7 @@ async fn select(
     state: &mut PickerState,
     events: impl IntoIterator<Item = Event>,
 ) -> Outcome {
-    run_session(core, state, &mut ScriptedEvents::new(events), |_| Ok(()))
+    run_session(core, state, &mut ScriptedEvents::new(events), |_, _| Ok(()))
         .await
         .unwrap()
 }
@@ -119,6 +119,9 @@ async fn paging_resize_and_scope_preserve_desktop_order() {
     assert_eq!(page.items[0].id, pinned);
     assert!(screen(&state).contains(text(messages::INTERACTIVE_PIN_TAG)));
     assert!(state.status().contains("1/3"));
+    let rows = state.rows();
+    assert!(rows[0].0.starts_with(">  1 ["));
+    assert!(rows[4].0.starts_with("   5 ["));
     for (command, position) in [
         (KeyCode::PageDown, 5),
         (KeyCode::Up, 4),
@@ -133,15 +136,21 @@ async fn paging_resize_and_scope_preserve_desktop_order() {
         assert_eq!(state.position, position);
     }
     assert_eq!(state.page.as_ref().unwrap().items.len(), 4);
+    let rows = state.rows();
+    assert!(rows[0].0.starts_with("  11 ["));
+    assert!(rows[3].0.starts_with("> 14 ["));
     let id = state.selected_item().unwrap().id.clone();
     state.resize(&core, (80, 12)).await.unwrap();
     assert_eq!(state.offset(), 9);
+    assert!(state.rows()[0].0.starts_with("  10 ["));
+    assert!(state.rows()[4].0.starts_with("> 14 ["));
     assert_eq!(state.selected_item().unwrap().id, id);
 
     let mut search = picker("needle");
     search.load(&core).await.unwrap();
     assert_eq!(search.selected_item().unwrap().id, deep);
     assert!(screen(&search).contains("NEEDLE_TOKEN"));
+    assert!(screen(&search).starts_with("> 1 ["));
 
     for selector in ["Notes", notes.id.as_str()] {
         let mut state = picker("");
@@ -151,6 +160,7 @@ async fn paging_resize_and_scope_preserve_desktop_order() {
         state.load(&core).await.unwrap();
         assert_eq!(state.page.as_ref().unwrap().total, 1);
         assert_eq!(state.selected_item().unwrap().id, pinned);
+        assert!(screen(&state).starts_with("> 1 ["));
     }
     core.shutdown().await.unwrap();
 }
@@ -315,6 +325,7 @@ async fn image_detail_respects_snapshot_note_paging_resize_help_and_selection() 
         state.render(&mut out).unwrap();
         String::from_utf8(out).unwrap()
     };
+    state.clear_vi_feedback();
     let frame = render(&state);
     assert_eq!(render(&state), frame);
     state.handle(&core, key(KeyCode::F(1))).await.unwrap();
@@ -371,20 +382,36 @@ async fn image_redraw_skips_idle_keys_but_restores_after_help_and_resize() {
         key(KeyCode::Enter),
     ]);
     let mut frames = Vec::new();
+    let mut statuses = Vec::new();
     let result = run_session(
         &core,
         &mut vi_picker(""),
         &mut ScriptedEvents::new(events),
-        |state| {
-            if state.image_scroll().is_some() {
-                frames.push(state.pending_vi_key());
+        |state, redraw| {
+            if redraw == Redraw::Status {
+                statuses.push(state.status());
+                #[cfg(unix)]
+                {
+                    let mut out = Vec::new();
+                    state.render_status(&mut out)?;
+                    let line = String::from_utf8(out).unwrap();
+                    assert!(line.contains(&state.status()));
+                    assert!(!line.contains('▀'));
+                }
+            } else if state.image_scroll().is_some() {
+                frames.push(state.vi_feedback());
             }
             Ok(())
         },
     )
     .await
     .unwrap();
-    assert_eq!(frames, [None, None, None, Some('g'), None]);
+    assert_eq!(frames, [Some(vi::Feedback::Command(None, "v")), None, None]);
+    assert_eq!(statuses.len(), 4);
+    assert!(statuses[0].contains("[j]"));
+    assert!(statuses[1].contains("[k]"));
+    assert!(statuses[2].contains("g…"));
+    assert!(!statuses[3].contains("g…"));
     assert_eq!(result, Outcome::PrintId(clip.id));
     core.shutdown().await.unwrap();
 }
@@ -665,7 +692,7 @@ async fn queued_enter_cannot_confirm_the_first_item_after_a_conflict() {
         key(KeyCode::Esc),
     ]);
     let mut changed = false;
-    let outcome = run_session(&core, &mut picker(""), &mut events, |_| {
+    let outcome = run_session(&core, &mut picker(""), &mut events, |_, _| {
         if !changed {
             other.create_text("unexpected".into()).unwrap();
             changed = true;
@@ -926,6 +953,120 @@ async fn vi_search_accepts_command_letters_and_returns_without_copying() {
 }
 
 #[tokio::test]
+async fn vi_counts_follow_numbered_results_and_show_the_command() {
+    let (_dir, core) = open_temp_core().await;
+    for i in 1..=14 {
+        core.create_text(format!("item {i:02}")).await.unwrap();
+    }
+    core.create_text("excluded".into()).await.unwrap();
+    let mut state = vi_picker("item");
+    state.load(&core).await.unwrap();
+    for (ch, prefix) in [('1', "1…"), ('2', "12…"), ('g', "12g…")] {
+        state.handle(&core, key(KeyCode::Char(ch))).await.unwrap();
+        assert!(state.status().starts_with(prefix));
+        assert_eq!(state.position, 0);
+    }
+    state.handle(&core, key(KeyCode::Esc)).await.unwrap();
+    assert_eq!(state.query, "item");
+    assert_eq!(state.vi_feedback(), None);
+    for (command, number) in [("12gg", 12), ("4k", 8), ("3j", 11), ("2G", 2), ("99G", 14)] {
+        for ev in chars(command) {
+            assert!(state.handle(&core, ev).await.unwrap().is_none());
+        }
+        assert_eq!(state.position + 1, number);
+        assert!(state.status().starts_with(&format!("[{command}]")));
+        let row = state
+            .rows()
+            .into_iter()
+            .find(|(_, selected)| *selected)
+            .unwrap()
+            .0;
+        assert!(row.starts_with(&format!("> {number:>2} [")));
+    }
+    state.resize(&core, (16, 5)).await.unwrap();
+    assert!(state.rows()[1].0.starts_with("> 14 ["));
+    state.action = SelectAction::PrintText;
+    assert_eq!(
+        select(&core, &mut state, chars("12Gyy")).await,
+        Outcome::PrintText("item 03".into())
+    );
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn vi_jump_handles_empty_results_and_conflicting_history() {
+    let (_dir, core) = open_temp_core().await;
+    let mut state = vi_picker("");
+    state.size = (76, 8);
+    state.load(&core).await.unwrap();
+    for ev in chars("12Gyy") {
+        assert!(state.handle(&core, ev).await.unwrap().is_none());
+    }
+    assert_eq!(state.rows(), [(text(messages::VI_EMPTY).to_owned(), false)]);
+    for i in 1..=7 {
+        core.create_text(format!("item {i}")).await.unwrap();
+    }
+    state.refresh(&core, None).await.unwrap();
+    let id = state.selected_item().unwrap().id.clone();
+    state.handle(&core, key(KeyCode::Char('6'))).await.unwrap();
+    core.create_text("new".into()).await.unwrap();
+    let err = state
+        .handle(&core, key(KeyCode::Char('G')))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    state.recover(&core, err).await.unwrap();
+    assert_eq!(state.selected_item().unwrap().id, id);
+    assert!(state.rows()[1].0.starts_with("> 2 ["));
+    assert!(state.vi_feedback().is_none());
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn numbers_in_search_remain_literal_and_preview_counts_only_scroll() {
+    let (_dir, core) = open_temp_core().await;
+    let id = core
+        .create_text(format!("12gg\n{}", "line\n".repeat(20)))
+        .await
+        .unwrap();
+    core.create_text("other".into()).await.unwrap();
+    let mut direct = picker("");
+    assert_eq!(
+        select(
+            &core,
+            &mut direct,
+            chars("12gg").chain([key(KeyCode::Enter)])
+        )
+        .await,
+        Outcome::PrintId(id.clone())
+    );
+    assert_eq!(direct.query, "12gg");
+    let mut state = vi_picker("");
+    let events = chars("/12gg")
+        .chain([key(KeyCode::Esc)])
+        .chain(chars("v10G2kqyy"));
+    let mut scrolls = Vec::new();
+    let outcome = run_session(
+        &core,
+        &mut state,
+        &mut ScriptedEvents::new(events),
+        |s, _| {
+            if let Some(view) = &s.detail {
+                scrolls.push(view.scroll);
+                assert_eq!(s.position, 0);
+            }
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(scrolls.ends_with(&[9, 9, 7]));
+    assert_eq!(state.query, "12gg");
+    assert_eq!(outcome, Outcome::PrintId(id));
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn vi_navigation_scrolls_preview_and_yanks_the_selected_record() {
     let (_dir, core) = open_temp_core().await;
     for i in 0..15 {
@@ -1170,7 +1311,7 @@ async fn vi_pending_prefix_is_visible_canceled_by_esc_and_auto_dismisses_with_si
     ]);
     let mut statuses = Vec::new();
     let mut detail_open_after_esc = false;
-    let outcome = run_session(&core, &mut state, &mut events, |s| {
+    let outcome = run_session(&core, &mut state, &mut events, |s, _| {
         let status = s.status();
         if statuses
             .last()
@@ -1192,12 +1333,12 @@ async fn vi_pending_prefix_is_visible_canceled_by_esc_and_auto_dismisses_with_si
     // After the timeout redraw, `y…` disappears before the second `y` is read.
     let first_y = statuses.iter().position(|s| s.contains("y…")).unwrap();
     assert!(!statuses[first_y + 1].contains("y…"));
-    // Polls only occur when a Vi prefix is pending (never persistently idle-polling).
+    // Only active key feedback needs a timer. Idle sessions block until input.
     assert!(events
         .polls
         .iter()
         .all(|&d| !d.is_zero() && d <= Duration::from_millis(1000)));
-    assert_eq!(events.polls.len(), 3);
+    assert_eq!(events.polls.len(), 4);
     core.shutdown().await.unwrap();
 }
 
@@ -1325,7 +1466,7 @@ async fn side_preview_tracks_the_selection_without_taking_keyboard_focus() {
         Event::Paste("example".into()),
         key(KeyCode::Enter),
     ]);
-    let outcome = run_session(&core, &mut state, &mut events, |s| {
+    let outcome = run_session(&core, &mut state, &mut events, |s, _| {
         if s.side.is_some() && s.help.is_none() {
             assert!(s.can_edit());
             assert!(
@@ -1407,8 +1548,8 @@ async fn side_images_wait_for_idle_and_repaint_only_for_changes() {
     ]);
     let mut images = Vec::new();
     let mut state = vi_picker("");
-    let outcome = run_session(&core, &mut state, &mut events, |s| {
-        if s.image_scroll().is_some() {
+    let outcome = run_session(&core, &mut state, &mut events, |s, redraw| {
+        if redraw == Redraw::Full && s.image_scroll().is_some() {
             let item = s.selected_item().unwrap();
             assert!(s.side.is_some() && s.split_layout().is_some());
             #[cfg(unix)]

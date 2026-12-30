@@ -849,6 +849,8 @@ fn interactive_help_alias_and_non_tty_errors_preserve_cli_contract() {
             "--vi",
             "--no-vi",
             "gg/G",
+            "Ngg",
+            "Nj/Nk",
             "yy",
             "PgUp/PgDn",
             "Tab",
