@@ -1,5 +1,3 @@
-pub(crate) mod legacy_host;
-
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashSet},
@@ -1601,10 +1599,9 @@ impl Storage {
 
     pub(crate) fn receive_replica_entry(
         &mut self,
-        mut incoming: ReplicaEntry,
+        incoming: ReplicaEntry,
     ) -> Result<ReplicaApply, AppError> {
         incoming.stamp.validate()?;
-        let repair = legacy_host::recover(&mut incoming);
         if let Err(field) = incoming.validate_body() {
             return Ok(ReplicaApply::Rejected(field));
         }
@@ -1615,9 +1612,6 @@ impl Storage {
         let IncomingAction::Apply { replacing } = incoming_action(&tx, &incoming.stamp)? else {
             return Ok(ReplicaApply::Unchanged);
         };
-        if repair.is_some() {
-            legacy_host::advance(&tx, &mut incoming.stamp)?;
-        }
         let id = &incoming.stamp.id;
         tx.execute(
             "DELETE FROM replica_entities WHERE kind=?1 AND id=?2",
@@ -1630,9 +1624,6 @@ impl Storage {
         save_head(&tx, &incoming)?;
         tx.execute("UPDATE replica_state SET applying=1 WHERE singleton=1", [])?;
         project_entry(&tx, &incoming, replacing, ClipProjectionSchema::Current)?;
-        if let Some(repair) = repair {
-            repair.backup(&tx, &id.id)?;
-        }
         if id.kind == ReplicaType::Collection {
             if incoming
                 .body
@@ -1827,6 +1818,45 @@ mod tests {
                 rmp_serde::from_slice::<Option<super::ReplicaBody>>(&compact).unwrap()
                     == first.body
             );
+        }
+    }
+
+    #[test]
+    fn invalid_labels_are_rejected_even_when_they_look_like_a_hostname() {
+        use super::{ReplicaApply, ReplicaBody, SyncRecordField};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut source = Storage::open(&directory.path().join("source")).unwrap();
+        let mut receiver = Storage::open(&directory.path().join("receiver")).unwrap();
+        source.enroll_replica().unwrap();
+        receiver.enroll_replica().unwrap();
+        source.create_text("example".into()).unwrap();
+        let stamp = source.replica_inventory().unwrap().pop().unwrap();
+        for (raw, host) in [
+            ("MacBook1", None),
+            ("MacBook1", Some("Existing")),
+            ("not-json", None),
+            (r#"{"title":"MacBook1"}"#, None),
+            ("MacBook1\n", None),
+            ("-MacBook1", None),
+            ("null", None),
+        ] {
+            let mut entry = source.replica_entry(&stamp).unwrap().unwrap();
+            let Some(ReplicaBody::Clip {
+                labels,
+                source_host,
+                ..
+            }) = &mut entry.body
+            else {
+                panic!()
+            };
+            *labels = Some(raw.into());
+            *source_host = host.map(str::to_owned);
+            assert!(matches!(
+                receiver.receive_replica_entry(entry).unwrap(),
+                ReplicaApply::Rejected(SyncRecordField::Labels)
+            ));
+            assert!(receiver.replica_inventory().unwrap().is_empty());
         }
     }
 

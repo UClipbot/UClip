@@ -342,7 +342,7 @@ impl Storage {
             tx.pragma_update(None, "user_version", 33)?;
         }
         if version < 34 {
-            crate::replica::legacy_host::migrate(&tx)?;
+            // Version 34 was a one-time metadata repair in 0.9.0. Keep any existing backups.
             tx.pragma_update(None, "user_version", 34)?;
         }
         tx.commit()?;
