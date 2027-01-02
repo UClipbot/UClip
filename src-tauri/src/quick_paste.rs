@@ -1376,7 +1376,9 @@ pub async fn select_quick_paste(
             return Err(target_lost());
         }
         let persistent = search.is_none() && (continuous || session.continuous);
-        let target = if !paste.unwrap_or(true) {
+        // Continuous editors accept text only. Copying an image or file must
+        // neither consume the binding nor report a failed delivery.
+        let target = if !paste.unwrap_or(true) || (persistent && item.kind != ClipKind::Text) {
             None
         } else if persistent {
             session.editor.clone().map(QuickTarget::Continuous)

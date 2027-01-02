@@ -499,9 +499,13 @@ export function QuickPasteWindow() {
       try {
         while (series.current === queue && queue.slots.length) {
           const slot = queue.slots.shift()!;
+          const item = session.items[slot];
+          if (!item) break;
           setQueuedCount(queue.slots.length);
           const delivered = await selectQuickPaste(queue.token, slot, undefined, true, true);
-          if (delivered.warning || (!delivered.pasteRequested && !session.copyOnly)) break;
+          const copyOnly = session.copyOnly || item.kind !== 'text';
+          if (delivered.warning || !delivered.copied || (!delivered.pasteRequested && !copyOnly))
+            break;
         }
       } finally {
         if (series.current === queue) {
@@ -1092,9 +1096,11 @@ export function QuickPasteWindow() {
             const time = formatQuickPasteTimestamp(item.capturedAt);
             const hostTooltip = sourceHost && t('detail_source_host') + ' · ' + sourceHost;
             const isMenuOpen = menu?.slot === index;
+            const copyOnly = continuous && !view.copyOnly && item.kind !== 'text';
             const rowAriaLabel = [
               `${index + 1}.`,
               kindLabel(item.kind),
+              copyOnly && t('quick_paste_copy_only'),
               !replaceSummary && (filePath || summary),
               fileCount > 1 && t('0_file_references', { 0: fileCount }),
               hitLabel,
@@ -1185,12 +1191,19 @@ export function QuickPasteWindow() {
                   <div className="quick-panel-card-main" aria-hidden="true">
                     {item.kind === 'text' ? (
                       <div className="quick-panel-text">{replaceSummary ? match : summary}</div>
-                    ) : fileCount > 1 ? (
+                    ) : fileCount > 1 || copyOnly ? (
                       <div className="quick-panel-media-heading">
                         <span className="quick-panel-media-title">{summary}</span>
-                        <span className="quick-panel-pill quick-panel-file-count">
-                          +{fileCount - 1}
-                        </span>
+                        {fileCount > 1 && (
+                          <span className="quick-panel-pill quick-panel-file-count">
+                            +{fileCount - 1}
+                          </span>
+                        )}
+                        {copyOnly && (
+                          <span className="quick-panel-pill quick-panel-file-count">
+                            {t('quick_paste_copy_only')}
+                          </span>
+                        )}
                       </div>
                     ) : (
                       <span className="quick-panel-media-title">{summary}</span>

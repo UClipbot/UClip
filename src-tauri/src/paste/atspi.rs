@@ -1,5 +1,7 @@
 //! AT-SPI editor binding for continuous text paste on X11 and Wayland.
 //! Only a single Wayland paste returns focus before inserting.
+mod chromium;
+
 use super::*;
 use gtk::{gio, glib, prelude::*};
 use std::time::{Duration, Instant};
@@ -128,18 +130,22 @@ impl Node {
         .ok_or_else(lost)
     }
 
+    fn toolkit(&self, conn: &gio::DBusConnection) -> Result<String, AppError> {
+        let root = Node {
+            bus: self.bus.clone(),
+            path: "/org/a11y/atspi/accessible/root".into(),
+        };
+        root.property(conn, "org.a11y.atspi.Application", "ToolkitName")?
+            .get::<String>()
+            .ok_or_else(lost)
+    }
+
     fn insertion(&self, conn: &gio::DBusConnection, text: &str) -> Result<Insertion, AppError> {
         let multiline = text.contains("\r\n") && self.states(conn)? & MULTI_LINE != 0;
         let toolkit = if text.is_ascii() && !multiline {
             String::new()
         } else {
-            let root = Node {
-                bus: self.bus.clone(),
-                path: "/org/a11y/atspi/accessible/root".into(),
-            };
-            root.property(conn, "org.a11y.atspi.Application", "ToolkitName")?
-                .get::<String>()
-                .ok_or_else(lost)?
+            self.toolkit(conn)?
         };
         Insertion::new(&toolkit, text, multiline)
             .ok_or_else(|| AppError::new(ErrorCode::Restricted))
@@ -160,21 +166,23 @@ impl Node {
             .ok_or_else(lost)
     }
 
-    fn insert(
+    fn dispatch(
         &self,
         conn: &gio::DBusConnection,
         clipboard: Option<&Wayland>,
+        interface: &str,
+        method: &str,
         args: glib::Variant,
     ) -> Result<(), AppError> {
-        // PasteText crashes GTK3 TextView and can deadlock on the clipboard
-        // actor. Send our own bytes once and serve Wayland requests meanwhile.
+        // Serve Wayland requests while the editor handles InsertText or a
+        // native menu action. Avoid EditableText.PasteText (crashes GTK3 TextView).
         let reply = std::thread::scope(|scope| {
             let call = scope.spawn(|| {
                 conn.call_sync(
                     Some(&self.bus),
                     &self.path,
-                    EDITABLE,
-                    "InsertText",
+                    interface,
+                    method,
                     Some(&args),
                     None,
                     gio::DBusCallFlags::NO_AUTO_START,
@@ -208,35 +216,52 @@ impl Node {
         states.first().copied().ok_or_else(lost)
     }
 
-    fn focused_child(&self, conn: &gio::DBusConnection) -> Option<Node> {
-        // GTK can activate a document window before the focused event arrives.
-        // Ask only that active window for a unique focused object, never its text.
-        if self.states(conn).ok()? & ACTIVE == 0 {
-            return None;
+    fn matches(
+        &self,
+        conn: &gio::DBusConnection,
+        states: u32,
+        role: Option<usize>,
+        limit: i32,
+    ) -> Option<Vec<Node>> {
+        let mut roles = vec![0i32; 4];
+        if let Some(role) = role {
+            *roles.get_mut(role / 32)? = 1 << (role % 32);
         }
         let rule = (
-            vec![FOCUSED as i32, 0],
+            vec![states as i32, 0],
             1i32,
             std::collections::HashMap::<String, String>::new(),
             1i32,
-            vec![0i32; 4],
+            roles,
             1i32,
             Vec::<String>::new(),
             1i32,
             false,
         );
-        let args = (rule, 1u32, 2i32, true).to_variant();
+        let args = (rule, 1u32, limit, true).to_variant();
         let (matches,) = self
             .call(conn, "org.a11y.atspi.Collection", "GetMatches", Some(&args))
             .ok()?
             .get::<(Vec<(String, glib::variant::ObjectPath)>,)>()?;
-        let [(bus, path)] = matches.as_slice() else {
+        matches
+            .into_iter()
+            .map(|(bus, path)| {
+                (bus == self.bus).then(|| Node {
+                    bus,
+                    path: path.into(),
+                })
+            })
+            .collect()
+    }
+
+    fn focused_child(&self, conn: &gio::DBusConnection, role: Option<usize>) -> Option<Node> {
+        // GTK can activate a document window before the focused event arrives.
+        // Ask only that active window for a unique focused object, never its text.
+        if self.states(conn).ok()? & ACTIVE == 0 {
             return None;
-        };
-        (bus == &self.bus).then(|| Node {
-            bus: bus.clone(),
-            path: path.as_str().into(),
-        })
+        }
+        let [node] = self.matches(conn, FOCUSED, role, 2)?.try_into().ok()?;
+        Some(node)
     }
 
     fn editor(&self, conn: &gio::DBusConnection, require_focus: bool) -> Result<bool, AppError> {
@@ -256,11 +281,16 @@ impl Node {
     }
 }
 
+enum Method {
+    Insert { caret: i32 },
+    Omnibox { frame: Node },
+}
+
 struct Target {
     id: u64,
     node: Node,
     at: Instant,
-    caret: i32,
+    method: Method,
 }
 
 pub struct Desktop {
@@ -386,12 +416,29 @@ impl Desktop {
         {
             return None;
         }
+        let (node, method) = self.capture_editor(x11_pid).or_else(|| {
+            if x11_pid.is_some() {
+                return None;
+            }
+            self.capture_omnibox()
+        })?;
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        *self.target.lock().ok()? = Some(Target {
+            id,
+            node,
+            at: Instant::now(),
+            method,
+        });
+        Some(id)
+    }
+
+    fn capture_editor(&self, x11_pid: Option<u32>) -> Option<(Node, Method)> {
         let last = self.focus.lock().ok()?.clone();
         let node = match last {
             Some(node) if node.editor(&self.bus, true).ok()? => node,
             _ => {
                 let frame = self.active_window.lock().ok()?.clone()?;
-                let node = frame.focused_child(&self.bus)?;
+                let node = frame.focused_child(&self.bus, None)?;
                 if !node.editor(&self.bus, true).ok()? {
                     return None;
                 }
@@ -424,14 +471,13 @@ impl Desktop {
             return None;
         }
         let caret = node.caret(&self.bus).ok()?;
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        *self.target.lock().ok()? = Some(Target {
-            id,
-            node,
-            at: Instant::now(),
-            caret,
-        });
-        Some(id)
+        Some((node, Method::Insert { caret }))
+    }
+
+    pub fn continuous_editor(&self, id: u64) -> Option<Editor> {
+        let guard = self.target.lock().ok()?;
+        let target = guard.as_ref()?;
+        (target.id == id && matches!(target.method, Method::Insert { .. })).then_some(Editor { id })
     }
 
     pub fn current(&self) -> Option<u64> {
@@ -458,14 +504,19 @@ impl Desktop {
             .map_err(|_| lost())?
             .take_if(|t| t.id == id)
             .ok_or_else(lost)?;
+        let Method::Insert { caret: expected } = &mut target.method else {
+            return Err(lost());
+        };
         let insertion = target.node.insertion(&self.bus, text)?;
         let caret = target.node.caret(&self.bus)?;
-        let next = insertion.next_caret(caret, Some(target.caret))?;
+        let next = insertion.next_caret(caret, Some(*expected))?;
         let args = (caret, text, insertion.length).to_variant();
         if !target.node.editor(&self.bus, false)? || !valid() {
             return Err(lost());
         }
-        target.node.insert(&self.bus, clipboard, args)?;
+        target
+            .node
+            .dispatch(&self.bus, clipboard, EDITABLE, "InsertText", args)?;
         if target.node.caret(&self.bus).ok() != Some(next) {
             return Err(unconfirmed());
         }
@@ -476,7 +527,7 @@ impl Desktop {
         }
         let mut pending = self.target.lock().map_err(|_| unconfirmed())?;
         if pending.is_none() {
-            target.caret = next;
+            *expected = next;
             target.at = Instant::now();
             *pending = Some(target);
         }
@@ -500,9 +551,8 @@ impl Desktop {
             .ok_or_else(lost)?;
         let bytes = clipboard.owned_text()?.ok_or_else(lost)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| lost())?;
-        let insertion = target.node.insertion(&self.bus, text)?;
         let node = &target.node;
-        {
+        let return_focus = || -> Result<Instant, AppError> {
             let can_hide = window.label() == "quick-paste"
                 || self
                     .app
@@ -515,19 +565,23 @@ impl Desktop {
             }
             .map_err(|_| lost())?;
 
-            let deadline = Instant::now() + Duration::from_millis(750);
-
-            loop {
-                if Instant::now() >= deadline || !clipboard.owns_selection()? {
-                    return Err(lost());
-                }
-                if self.focus.lock().map_err(|_| lost())?.as_ref() == Some(node)
-                    && node.editor(&self.bus, true)?
-                {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
+            Ok(Instant::now() + Duration::from_millis(750))
+        };
+        if let Method::Omnibox { frame } = &target.method {
+            return self.paste_omnibox(frame, node, clipboard, return_focus()?);
+        }
+        let insertion = node.insertion(&self.bus, text)?;
+        let deadline = return_focus()?;
+        loop {
+            if Instant::now() >= deadline || !clipboard.owns_selection()? {
+                return Err(lost());
             }
+            if self.focus.lock().map_err(|_| lost())?.as_ref() == Some(node)
+                && node.editor(&self.bus, true)?
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
         let caret = node.caret(&self.bus)?;
         let next = insertion.next_caret(caret, None)?;
@@ -538,7 +592,7 @@ impl Desktop {
         {
             return Err(lost());
         }
-        node.insert(&self.bus, Some(clipboard), args)?;
+        node.dispatch(&self.bus, Some(clipboard), EDITABLE, "InsertText", args)?;
         if node.caret(&self.bus).ok() != Some(next) {
             return Err(unconfirmed());
         }

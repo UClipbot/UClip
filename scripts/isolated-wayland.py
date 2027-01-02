@@ -82,6 +82,12 @@ def main():
                     except subprocess.TimeoutExpired:
                         os.killpg(server.pid, signal.SIGKILL)
                         server.wait()
+                # The document portal can outlive dbus-run-session briefly.
+                # Let its FUSE mount detach before TemporaryDirectory walks it.
+                for _ in range(40):
+                    if str(runtime / 'doc') not in Path('/proc/self/mountinfo').read_text():
+                        break
+                    time.sleep(.025)
 
 
 if __name__ == '__main__':

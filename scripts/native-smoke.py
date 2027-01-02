@@ -87,9 +87,10 @@ def main():
     def request(method, path, payload=None):
         data = None if payload is None else json.dumps(payload).encode()
         # Keep tauri-driver for launch and capability negotiation. Its proxy can
-        # reset the connection during long AI runs. Use the established WebKit
+        # reset the connection during AI and Wayland runs. Use the established WebKit
         # session directly so a failed click never has to be replayed.
-        endpoint = f'http://127.0.0.1:{native_port}' if args.ai_only and path.startswith('/session/') else base
+        direct = (args.ai_only or args.wayland_clipboard) and path.startswith('/session/')
+        endpoint = f'http://127.0.0.1:{native_port}' if direct else base
         req = urllib.request.Request(endpoint + path, data=data, method=method, headers={'Content-Type': 'application/json'})
         # The native driver can reset a connection during window switches. Only
         # reads and selecting the same handle are safe to replay.

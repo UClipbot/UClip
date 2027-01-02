@@ -92,7 +92,8 @@ To skip short copies, enable **Filter short text** in **Settings → Capture** a
 
 - **Capture and copy** work in the background with `ext-data-control` or `wlr-data-control`. These protocols support text, images, local file references and `uclip copy`. Without either protocol, focus the main window and choose **Import clipboard**, or select a record and press **Ctrl+C** to copy. Pausing capture disables import.
 - **Shortcuts** are assigned by the desktop through the GlobalShortcuts portal. Confirm the binding when prompted. If your desktop has no shortcut portal, start UClip and bind `uclip-desktop` to bring up the main window or `uclip-desktop --quick-paste` to open Quick Paste. Use the full executable path if needed.
-- **Automatic text paste** requires data control and a compatible AT-SPI editor. Invoke UClip from a text field. UClip requests a paste only when the original field regains focus and has no selection. Paste manually for images, files, password fields and unverified targets.
+- **Single text paste** requires data control and a compatible AT-SPI editor. Invoke UClip from a text field. UClip inserts text when the original field regains focus and has no selection. Paste manually for images, files, password fields and unverified targets.
+- **Chrome address bar**. With **Continuous** off, invoke UClip from the address bar. UClip briefly opens the address bar menu and chooses the browser's **Paste** command. This replaces a selected address and leaves navigation to you. English and Chinese menus are supported.
 
 ### Common Shortcuts
 
@@ -122,7 +123,7 @@ To skip short copies, enable **Filter short text** in **Settings → Capture** a
 
 - Open Quick Paste from a text field and select **Continuous**. The panel keeps keyboard focus and the original slot numbers, so you can press <kbd>2</kbd>, <kbd>1</kbd>, <kbd>2</kbd> in sequence. Press <kbd>Esc</kbd> to stop.
 - UClip inserts plain text into the original field and checks the caret after each edit. If the caret moves unexpectedly or an edit cannot be confirmed, the remaining requests are canceled. Check the field before trying again. To change fields, focus the new field and press the Quick Paste shortcut again.
-- Continuous insertion requires an accessible editor on Linux or macOS, or a supported native edit control on Windows. For unsupported fields, images and files, paste manually from the clipboard or turn off **Continuous** for normal paste.
+- Continuous insertion requires an accessible editor on Linux or macOS, or a supported native edit control on Windows. Images and files go to the clipboard. The next text item still goes to the original field. To paste an image or file manually, do so before selecting the next item.
 - Select records in the main window and right-click **Add to paste queue**. Adding items leaves the clipboard unchanged. The queue survives restarts. Opening a nonempty queue from **More → Paste queue** or **Filters → Queue** starts sequential paste and immediately copies the first item to the clipboard.
 - The window stays visible and shows the current and remaining items. In the receiving app, hold Ctrl and tap V, or use Shift+Insert (⌘V on macOS). Wait for the next item to appear between presses. Automatic mode advances on the shortcut and cannot verify insertion in another app. Replacing the clipboard pauses the queue until you reload the item. On native Wayland or when key monitoring is unavailable, click **Pasted, next item** after each paste.
 - Choose **Manage queue** to end the session and reorder the remaining items, paste the next item or merge text into one paste. Items stay in place if UClip cannot send the paste request. Choose **Sequential paste** to start again in the new order.

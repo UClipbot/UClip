@@ -282,8 +282,8 @@ impl PasteService {
     pub(crate) fn capture_editor(&self, target: InvocationTarget) -> Option<Editor> {
         #[cfg(target_os = "linux")]
         {
-            let id = match target.window {
-                LinuxTarget::Wayland(id) => id,
+            match target.window {
+                LinuxTarget::Wayland(id) => self.wayland()?.continuous_editor(id),
                 LinuxTarget::X11((window, pid, _)) => {
                     let bus = self.atspi.as_ref()?;
                     let same_window = || {
@@ -308,8 +308,7 @@ impl PasteService {
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
                 }
-            };
-            Some(Editor { id })
+            }
         }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
